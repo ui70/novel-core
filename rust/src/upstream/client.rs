@@ -770,20 +770,22 @@ impl UpstreamClient {
 }
 
 pub fn substitute_device(raw_url: &str, dev: &Device) -> String {
-    // Pools written before `openudid` was tracked have an empty value, so fall
-    // back to this device's own id rather than emitting an empty query
-    // parameter, which upstream would read as a malformed request.
-    let openudid = if dev.openudid.is_empty() {
-        &dev.device_id
-    } else {
-        &dev.openudid
+    let openudid = match dev.openudid.as_str() {
+        "" => dev.device_id.as_str(),
+        value => value,
     };
-    raw_url
-        .replace("{device_id}", &dev.device_id)
-        .replace("{install_id}", &dev.install_id)
-        .replace("{secret_key}", &dev.secret_key)
-        .replace("{cdid}", &dev.cdid)
-        .replace("{openudid}", openudid)
+    // Each stage also expands later tokens introduced by an earlier value.
+    [
+        ("{device_id}", dev.device_id.as_str()),
+        ("{install_id}", dev.install_id.as_str()),
+        ("{secret_key}", dev.secret_key.as_str()),
+        ("{cdid}", dev.cdid.as_str()),
+        ("{openudid}", openudid),
+    ]
+    .into_iter()
+    .fold(raw_url.to_owned(), |url, (token, value)| {
+        url.replace(token, value)
+    })
 }
 
 #[cfg(test)]
