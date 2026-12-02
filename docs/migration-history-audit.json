@@ -1,0 +1,43 @@
+{
+  "source_repository": "ch6vip/novel-sound",
+  "source_commit": "11f463a99b486b339192e5cdc8b9ff55d6ab5850",
+  "import_commit": "8b51716cdb0b17c0406fe337c6a3fd2abee6bb39",
+  "source_ancestor_commits": 1675,
+  "imported_ancestor_commits": 1675,
+  "source_rust_path_commits": 155,
+  "imported_rust_path_commits": 155,
+  "rust_authors": {
+    "AlphaCat <jinghao_chen@msn.com>": 3,
+    "Cicada0719 <Cicada0719@users.noreply.github.com>": 2,
+    "DavidHLP <lysf15520112973@163.com>": 4,
+    "Ethan <hxh203186@gmail.com>": 3,
+    "c940949574 <94094@users.noreply.github.com>": 2,
+    "cainiao0502 <186147030+cainiao0502@users.noreply.github.com>": 2,
+    "ch6vip <111047811+ch6vip@users.noreply.github.com>": 11,
+    "ch6vip <ch6vip@users.noreply.github.com>": 117,
+    "ch6vip <ch6vuo@gmail.com>": 1,
+    "dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>": 1,
+    "likou123 <110286786+likou123@users.noreply.github.com>": 1,
+    "macos-port <macos-port@local>": 1,
+    "wudilsr <wudilsr@gmail.com>": 3,
+    "李健 <186147030+cainiao0502@users.noreply.github.com>": 2,
+    "梓仁沐白 <2274540432@qq.com>": 1,
+    "野生虾米菌 <o677@163.com>": 1
+  },
+  "author_counts_identical": true,
+  "all_author_and_committer_metadata_identical": true,
+  "all_messages_identical": true,
+  "all_parent_topology_identical_under_mapping": true,
+  "all_selected_tip_blobs_and_trees_identical": true,
+  "selected_objects": {
+    "rust": "f48210889ecb28ff3468eb8e56e21097d5e9d24d",
+    "native/crypto_core": "3397ed71f3d50c14a2c3f4741690e686dfbd1e2f",
+    "native/third_party/tiny_aes": "c0e92fc051eac6e3213aed631e8720a3b5a56111",
+    "assets/config/config.json": "f12553e582acaa0868594e5a09c6119c2455e886",
+    ".cargo/config.toml": "d149c9342f365d915e6a2f9a6ac94713afa7dd48",
+    "rustfmt.toml": "69e6fd2382083e2777e185e2be71ea0cb59567f1",
+    "LICENSE": "f288702d2fa16d3cdf0035b15a9fcbc552cd88e7"
+  },
+  "original_signatures_removed_during_rewrite": 121,
+  "policy": "Path-filtered import preserves every ancestor and parent link, including commits rendered empty. Source SHA is mapped to private SHA; old cryptographic commit signatures cannot remain valid after changing trees."
+}
