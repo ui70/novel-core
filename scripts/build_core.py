@@ -69,9 +69,20 @@ def setup(platform):
     run("rustc", "--version", "--verbose")
 
 
+def check_format():
+    tracked = run("git", "ls-files", "-z", "--", "rust/", capture=True).split("\0")
+    files = [path for path in tracked if path.endswith(".rs")
+             and not re.search(r"(?:^|/)(?:third_party|build|target|node_modules)/", path)
+             and not re.search(r"(?:^|/)frb_generated[^/]*\.rs$", path)]
+    if not files:
+        raise ValueError("No tracked handwritten Rust files found")
+    # Match the App's formatter boundary without traversing generated FRB modules.
+    run("rustfmt", "--config-path", "rustfmt.toml", "--config", "skip_children=true", "--check", *files)
+
+
 def checks():
     validate()
-    run("cargo", "fmt", "--manifest-path", "rust/Cargo.toml", "--all", "--", "--check")
+    check_format()
     run("cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--locked", "--all-targets", "--", "-D", "warnings")
     run("cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked")
 
