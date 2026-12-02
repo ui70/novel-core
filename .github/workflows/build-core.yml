@@ -1,0 +1,98 @@
+name: Build core
+
+on:
+  push:
+    branches: [main]
+    tags: ['core-v*']
+    paths:
+      - 'rust/**'
+      - 'native/**'
+      - 'assets/**'
+      - '.cargo/**'
+      - 'rustfmt.toml'
+      - 'release.json'
+      - 'scripts/**'
+      - '.github/workflows/build-core.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: core-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    name: Rust checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: python3 scripts/build_core.py setup
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: rust
+          key: checks
+      - run: python3 scripts/build_core.py checks
+
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: android-arm64
+            runner: ubuntu-24.04
+          - platform: android-armv7
+            runner: ubuntu-24.04
+          - platform: windows-x64
+            runner: windows-latest
+            python: python
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+          - platform: macos-arm64
+            runner: macos-15
+          - platform: macos-x86_64
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: ${{ matrix.python || 'python3' }} scripts/build_core.py setup --platform ${{ matrix.platform }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: rust
+          key: ${{ matrix.platform }}
+      - run: ${{ matrix.python || 'python3' }} scripts/build_core.py build --platform ${{ matrix.platform }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: core-${{ matrix.platform }}
+          path: dist/${{ matrix.platform }}/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Private Release
+    if: startsWith(github.ref, 'refs/tags/core-v')
+    needs: [checks, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Download the six libraries from this run
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir incoming
+      - run: python3 scripts/build_core.py assemble
+      - run: python3 scripts/build_core.py publish
