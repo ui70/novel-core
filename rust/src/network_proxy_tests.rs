@@ -124,10 +124,16 @@ impl Drop for Server {
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 fn run<F: std::future::Future>(f: F) -> F::Output {
-    thread_local! {
-        static RUNTIME: tokio::runtime::Runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-    }
-    RUNTIME.with(|runtime| runtime.block_on(f))
+    // This test has its own process. A static runtime avoids joining worker
+    // threads from a Windows GNU TLS destructor while the loader lock is held.
+    static RUNTIME: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    });
+    RUNTIME.block_on(f)
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
