@@ -25,6 +25,8 @@ cargo test --manifest-path rust/Cargo.toml --locked
 
 本仓沿用已提交的 FRB `2.13.0` 绑定，不在发布时重新生成绑定，不需要拉取 Flutter 壳仓库。Cargo 包版本仍是原来的 `0.1.0`，不是 App 版本，也没有因为搬仓而升版。
 
+Rust 检查沿用公开仓的边界：全部已跟踪手写 `.rs` 参与 rustfmt 检查，生成的 `frb_generated*.rs` 不重新格式化；随后运行 Clippy（警告视为错误）和完整既有测试。`.gitattributes` 保持 Rust 文件以 LF 检出，避免 Windows 的自动换行转换产生格式误报。
+
 ## 自动编译与私有 Release
 
 GitHub Actions 的 **Build core** 工作流负责构建。推送 `main` 自动编译和验证；也可手动运行工作流。发布使用当前 App 完整版本对应的 tag，例如：

@@ -1,0 +1,2 @@
+# Keep Rust source line endings consistent across platforms.
+*.rs text eol=lf
