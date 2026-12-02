@@ -38,7 +38,7 @@ git push origin core-v1.0.207+212
 
 tag 中的版本必须与 `release.json` 的 `app_version` 完全一致。不为迁移改变公开仓版本，不复用旧 tag 覆盖另一份核心。工作流只有在 Rust 检查及全部平台编译成功后才向本私仓 Release 上传产物；不会向公开仓发包，也不修改公开仓 Release 或正式构建流程。
 
-每次 Release 含六个带版本号的原始共享库：
+每次 Release 仅含六个带版本号的原始共享库：
 
 | 平台 | Rust target | 产物后缀 |
 | --- | --- | --- |
@@ -51,12 +51,10 @@ tag 中的版本必须与 `release.json` 的 `app_version` 完全一致。不为
 
 文件名形如 `fqapi_core-1.0.207+212-android-arm64.so`。下载后，组装方按目标平台放置并恢复原加载名：Android/Linux 为 `libfqapi_core.so`，Windows 为 `fqapi_core.dll`，macOS 为 `libfqapi_core.dylib`。本阶段不实施公开仓的组装改造。
 
-Release 同时包含 `SHA256SUMS` 和 `manifest.json`。manifest 记录 App 版本/源码提交、私仓构建提交、工具链、target 和产物 SHA256；它们共同确定一份产物对应哪一版 App，不能只凭 Cargo 的包版本判断。
+各平台构建时生成的 `metadata.json` 仅用于工作流内部核对源码提交、版本、target、字节数和 SHA256，不作为 Release 附件发布。
 
 ```sh
 gh release download 'core-v1.0.207+212' --repo ch6vip/novel-core --dir downloaded-core
-cd downloaded-core
-sha256sum --check SHA256SUMS
 ```
 
 此仓和 Release 均为 private，下载需要有权限的 GitHub 身份。不要把访问令牌提交到 App 或公开仓。M3 的公开仓取包方案、正式发布切换和 M4 的真机验收均需后续单独确认。
