@@ -9,6 +9,7 @@ on:
       - 'native/**'
       - 'assets/**'
       - '.cargo/**'
+      - '.gitattributes'
       - 'rustfmt.toml'
       - 'release.json'
       - 'scripts/**'
