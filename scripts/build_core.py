@@ -132,7 +132,6 @@ def assemble():
     commit = run("git", "rev-parse", "HEAD", capture=True)
     out = ROOT / "release-assets"
     out.mkdir(exist_ok=False)
-    artifacts = []
     for platform in TARGETS:
         folder = ROOT / "incoming" / f"core-{platform}"
         item = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
@@ -143,17 +142,16 @@ def assemble():
                 META["rust_tree"], digest(source), source.stat().st_size):
             raise ValueError(f"Artifact identity or checksum mismatch: {platform}")
         shutil.copyfile(source, out / source.name)
-        artifacts.append(item)
-    manifest = {"schema": 1, **META, "core_commit": commit, "tag": TAG,
-                "workflow_run_id": os.environ["GITHUB_RUN_ID"], "artifacts": artifacts}
-    write_json(out / "manifest.json", manifest)
-    (out / "SHA256SUMS").write_text("".join(f"{item['sha256']}  {item['file']}\n" for item in artifacts), encoding="utf-8")
 
 
 def publish():
     validate()
     if os.environ.get("GITHUB_REF_TYPE") != "tag":
         raise ValueError("Publishing is restricted to exact version tags")
+    assets = [ROOT / "release-assets" / filename(platform) for platform in TARGETS]
+    for asset in assets:
+        if not asset.is_file():
+            raise ValueError(f"Missing Release library: {asset.name}")
     repo = os.environ["GITHUB_REPOSITORY"]
     details = json.loads(run("gh", "api", f"repos/{repo}", capture=True))
     if repo != "ch6vip/novel-core" or not details["private"]:
@@ -162,8 +160,8 @@ def publish():
     if any(item["tag_name"] == TAG for page in existing for item in page):
         raise ValueError("Refusing to overwrite an existing Release")
     run("gh", "release", "create", TAG, "--repo", repo, "--verify-tag", "--draft", "--latest=false",
-        "--title", f"Core for App {VERSION}", "--notes", f"Private native core for App {VERSION}. Source and checksums: manifest.json and SHA256SUMS.")
-    for asset in sorted((ROOT / "release-assets").iterdir()):
+        "--title", f"Core for App {VERSION}", "--notes", f"Private native core for App {VERSION}.")
+    for asset in assets:
         run("gh", "release", "upload", TAG, asset, "--repo", repo)
     run("gh", "release", "edit", TAG, "--repo", repo, "--draft=false", "--latest=false")
 
