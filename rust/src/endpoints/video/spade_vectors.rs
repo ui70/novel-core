@@ -6,7 +6,10 @@ use serde_json::json;
 
 fn expect_source(resolution: VideoSourceResolution) -> (String, Vec<u8>) {
     match resolution {
-        VideoSourceResolution::Found(url, key) => (url, key),
+        VideoSourceResolution::Found(url, key, codec) => {
+            assert_eq!(codec, "");
+            (url, key)
+        }
         other => panic!("expected a playable source, got {other:?}"),
     }
 }
@@ -125,7 +128,7 @@ fn reads_the_shortplay_shape_and_its_key() {
         }
     });
     let map = model.as_object().unwrap();
-    let (url, key) = expect_source(extract_shortplay_video_model_source(map));
+    let (url, key) = expect_source(extract_shortplay_video_model_source(map, false));
     assert_eq!(url, "https://v26-reading-video.fqnovelvod.com/example.mp4");
     assert_eq!(key.len(), 16);
 }
@@ -149,7 +152,7 @@ fn fallback_source_prefers_the_highest_quality_and_keeps_its_key() {
         } }
     });
     let map = root.as_object().unwrap();
-    let (url, key) = expect_source(extract_fallback_video_source(map));
+    let (url, key) = expect_source(extract_fallback_video_source(map, false));
     assert_eq!(url, "https://example.test/high.mp4");
     assert_eq!(hex::encode(key), "4990a92de837e29e18031a370ab744e6");
 }
@@ -174,7 +177,7 @@ fn fallback_source_skips_bytevc2_even_when_it_scores_highest() {
         } }
     });
     let map = root.as_object().unwrap();
-    let (url, _) = expect_source(extract_fallback_video_source(map));
+    let (url, _) = expect_source(extract_fallback_video_source(map, false));
     assert_eq!(url, "https://example.test/h264.mp4");
 }
 
@@ -194,7 +197,7 @@ fn fallback_source_never_serves_a_bytevc2_only_list() {
     });
     let map = root.as_object().unwrap();
     assert_eq!(
-        extract_fallback_video_source(map),
+        extract_fallback_video_source(map, false),
         VideoSourceResolution::CodecRejected
     );
 }
@@ -270,7 +273,7 @@ fn fallback_source_prefers_h264_on_equal_quality() {
         } }
     });
     let map = root.as_object().unwrap();
-    let (url, _) = expect_source(extract_fallback_video_source(map));
+    let (url, _) = expect_source(extract_fallback_video_source(map, false));
     assert_eq!(url, "https://example.test/h264.mp4");
 }
 
