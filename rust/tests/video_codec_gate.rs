@@ -129,6 +129,11 @@ async fn bytevc2_only_is_terminal_across_response_shapes_and_modes() {
                 let (status, body) = request_video(&server, mode).await;
                 assert_rejected(status, &body, &format!("{name}, {mode}"));
             }
+            let (status, body) = request_video(&server, "mode=stream&transcode=1").await;
+            assert_eq!(status, 200, "{name}: {body}");
+            assert_eq!(body["video_url"], REJECTED_URL, "{name}: {body}");
+            assert_eq!(body["codec"], "bytevc2", "{name}: {body}");
+            assert_eq!(body["variants"], json!([]), "{name}: {body}");
             assert!(upstream
                 .requests()
                 .iter()
@@ -164,7 +169,7 @@ async fn mixed_variants_keep_h264_preference_across_response_shapes() {
     let variants = vec![
         json!({"main_url": ALLOWED_URL, "codec_type": "h264", "vwidth": 720, "vheight": 1280}),
         json!({"main_url": "https://example.invalid/h265.mp4", "codec_type": "h265", "vwidth": 720, "vheight": 1280}),
-        json!({"main_url": REJECTED_URL, "codec_type": "bytevc2", "vwidth": 1080, "vheight": 1920}),
+        json!({"main_url": REJECTED_URL, "codec_type": "bytevc2", "vwidth": 1080, "vheight": 1920, "spade_a": SPADE_A}),
     ];
     for (name, payload) in response_shapes(variants) {
         let upstream = MockUpstream::start(move |_| MockReply::json(payload.clone())).await;
@@ -175,6 +180,15 @@ async fn mixed_variants_keep_h264_preference_across_response_shapes() {
         assert_eq!(status, 200, "{name}: {body}");
         assert_eq!(body["video_url"], ALLOWED_URL, "{name}: {body}");
         assert!(!body.to_string().contains(REJECTED_URL), "{name}: {body}");
+
+        let request_start = upstream.requests().len();
+        let (status, body) = request_video(&server, "mode=stream&transcode=1").await;
+        assert_eq!(status, 200, "{name}, transcode: {body}");
+        assert_eq!(body["video_url"], REJECTED_URL, "{name}: {body}");
+        assert_eq!(body["codec"], "bytevc2", "{name}: {body}");
+        assert_eq!(body["key_hex"], KEY_HEX, "{name}: {body}");
+        assert_eq!(body["variants"], json!([]), "{name}: {body}");
+        assert_eq!(upstream.requests().len() - request_start, 1, "{name}");
     }
 }
 
@@ -210,7 +224,7 @@ async fn unrecognized_payload_keeps_legacy_raw_response_compatibility() {
 async fn fallback_rejection_requires_a_conclusive_codec_decision() {
     let _guard = exclusive();
     let model = json!({
-        "fallback_api": "https://example.invalid/fallback",
+        "fallback_api": "https://example.invalid/fallback?codec_type=4&token=fixture",
         "video_list": [{
             "main_url": "https://example.invalid/original.mp4",
             "encrypt_info": {"encrypt": true}
@@ -238,8 +252,27 @@ async fn fallback_rejection_requires_a_conclusive_codec_decision() {
             let (status, body) = request_video(&server, mode).await;
             assert_rejected(status, &body, "fallback rejected");
         }
+        let request_start = upstream.requests().len();
+        let (status, body) = request_video(&server, "mode=stream&transcode=1").await;
+        assert_eq!(status, 200, "transcode fallback: {body}");
+        assert_eq!(body["video_url"], REJECTED_URL);
+        assert_eq!(body["codec"], "bytevc2");
         let requests = upstream.requests();
         assert!(requests.iter().any(|r| r.path == "/fallback"));
+        assert!(requests[..request_start]
+            .iter()
+            .any(|r| r.query.contains("codec_type=1")));
+        let capable_requests = &requests[request_start..];
+        assert_eq!(
+            capable_requests
+                .iter()
+                .filter(|r| r.path == "/fallback")
+                .count(),
+            1
+        );
+        assert!(capable_requests
+            .iter()
+            .all(|r| !r.query.contains("codec_type=1")));
         assert!(requests.iter().all(|r| !r.path.ends_with(".mp4")));
     }
 
@@ -465,6 +498,35 @@ async fn stream_variants_do_not_merge_bytevc2_tiers() {
         .collect();
     assert_eq!(names, ["1080P", "360P"], "{body}");
     assert!(!body.to_string().contains(REJECTED_URL), "{body}");
+
+    let upstream = MockUpstream::start(|req| {
+        if req.path == "/fallback" {
+            return MockReply::json(json!({"video_info": {"data": {
+                "video_list": {"video_1": {
+                    "main_url": REJECTED_URL, "vwidth": 1080, "vheight": 1920,
+                    "codec_type": "bytevc2", "spade_a": SPADE_A
+                }}
+            }}}));
+        }
+        MockReply::json(json!({"data": {"video_model": {
+            "fallback_api": "https://example.invalid/fallback?codec_type=4&token=original",
+            "video_list": [{
+                "main_url": ALLOWED_URL, "vwidth": 720, "vheight": 1280,
+                "codec_type": "h265", "spade_a": SPADE_A
+            }]
+        }}}))
+    })
+    .await;
+    let dir = TempDir::new("video-native-primary-bytevc2-fallback");
+    let server = build_server(&dir, Some(upstream.origin.clone()), &[], &[], &pool_json(5)).await;
+    let (status, body) = request_video(&server, "mode=stream&transcode=1").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["video_url"], ALLOWED_URL, "{body}");
+    assert_eq!(body["codec"], "", "{body}");
+    assert_eq!(body["variants"].as_array().unwrap().len(), 1, "{body}");
+    let requests = upstream.requests();
+    assert_eq!(requests.iter().filter(|r| r.path == "/fallback").count(), 1);
+    assert!(requests.iter().all(|r| !r.query.contains("codec_type=1")));
 }
 
 /// The official single-episode door (`/novel/player/video_model/v1/`) answers
