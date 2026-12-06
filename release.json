@@ -6,5 +6,7 @@
   "rust_toolchain": "1.99.1",
   "frb_version": "2.13.0",
   "ndk_version": "28.2.13676358",
-  "android_api": 21
+  "android_api": 21,
+  "ios_deployment_target": "15.0",
+  "ios_smoke_flutter_version": "3.50.0"
 }
