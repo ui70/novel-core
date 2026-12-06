@@ -260,6 +260,15 @@ def require_ios_validation(item, platform, items):
             or device.get("emulator") != platform.startswith("ios-sim-")
             or not device.get("id")):
         raise ValueError(f"iOS host load/version verification missing or stale: {platform}; Release blocked")
+    bindings = verification.get("shell_binding_sha256", {})
+    log = ROOT / "incoming" / f"core-{platform}" / "ios-validation.log"
+    if (verification.get("shell_commit") != META["app_commit"]
+            or verification.get("flutter", {}).get("frameworkVersion") != META["ios_smoke_flutter_version"]
+            or set(bindings) != {"api.dart", "frb_generated.dart", "frb_generated.io.dart"}
+            or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+                   for value in bindings.values())
+            or not log.is_file() or verification.get("log_sha256") != digest(log)):
+        raise ValueError(f"iOS host provenance or log checksum missing or mismatched: {platform}; Release blocked")
     return verification
 
 

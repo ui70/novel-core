@@ -44,10 +44,14 @@ def run_host(command, log, host):
                     break
                 output.write(line)
                 output.flush()
+                print(line.rstrip(), flush=True)
+                # Flutter also forwards early iOS stdout as plain lines before
+                # the VM service attaches, even when --machine is enabled.
+                host_log = line if app_id and line.startswith("flutter: " + MARKER) else None
                 try:
                     events = json.loads(line)
                 except json.JSONDecodeError:
-                    continue
+                    events = []
                 if not isinstance(events, list):
                     continue
                 for event in events:
@@ -60,10 +64,14 @@ def run_host(command, log, host):
                     # iOS device logs can retain Flutter's "flutter: " prefix.
                     if (event.get("event") == "app.log" and app_id
                             and params.get("appId") == app_id and MARKER in message):
-                        result = json.loads(message.split(MARKER, 1)[1])
-                        if result.get("ok") is not True:
-                            raise ValueError(f"iOS host rejected the core: {result}")
-                        return result
+                        host_log = message
+                    if event.get("event") == "app.stop" and params.get("appId") == app_id:
+                        raise ValueError(f"iOS host stopped before its handshake; see {log}: {params}")
+                if host_log:
+                    result = json.loads(host_log.split(MARKER, 1)[1])
+                    if result.get("ok") is not True:
+                        raise ValueError(f"iOS host rejected the core: {result}")
+                    return result
         raise ValueError(f"No successful iOS host handshake within 600 seconds; see {log}")
     finally:
         if process.poll() is None:
@@ -120,6 +128,9 @@ def verify(root, meta, archive, platform, shell, device_id, temporary, symbols, 
     frb_version = re.search(r"String get codegenVersion => '([^']+)';", generated)[1]
     if frb_version != meta["frb_version"]:
         raise ValueError("Shell FRB version differs from release.json")
+    shell_commit = run("git", "-C", shell, "rev-parse", "HEAD")
+    if shell_commit != meta["app_commit"]:
+        raise ValueError("Shell bindings must come from release.json.app_commit")
     cargo = tomllib.loads((root / "rust/Cargo.toml").read_text(encoding="utf-8"))
     expected_version = f"fqapi_core {cargo['package']['version']}"
     sha256 = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -174,6 +185,6 @@ def verify(root, meta, archive, platform, shell, device_id, temporary, symbols, 
     return {
         "method": "flutter-process-frb-version", "platform": platform, "sha256": sha256,
         "device": device, "result": result, "flutter": flutter_version,
-        "shell_commit": run("git", "-C", shell, "rev-parse", "HEAD"),
+        "shell_commit": shell_commit,
         "shell_binding_sha256": binding_hashes, "log_sha256": hashlib.sha256(log.read_bytes()).hexdigest(),
     }

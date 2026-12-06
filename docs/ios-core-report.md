@@ -30,10 +30,10 @@
 
 ## 3. CI 真实路径与组装护栏
 
-1. PR、main 和手动工作流构建九个平台。PR 检出实际 head SHA，使产物元数据与被检查提交一致。三个 iOS target 使用 `cargo rustc --lib --crate-type staticlib`，随后用 `lipo`、`nm`、`otool` 检查架构、必需符号及 iOS/模拟器平台。
+1. PR、main 和手动工作流构建九个平台。PR 检出实际 head SHA，使产物元数据与被检查提交一致。三个 iOS target 使用 `cargo rustc --lib --crate-type staticlib`，随后用 `lipo`、Rust 同版本 `llvm-nm`、`otool` 检查架构、必需符号及 iOS/模拟器平台。Rust 标准库 archive 成员含有 LLVM 23 bitcode，Xcode 16 自带的 `nm` 不能解析，因此通过固定工具链的 `llvm-tools-preview` 做完整符号检查；原有 LTO 优化、必需符号断言和 Xcode 真实宿主链接均保留。
 2. 两个模拟器 job 分别读取公开仓固定提交中的 `lib/src/rust`，安装固定 Flutter，启动 runner 已有且架构匹配的 iPhone 模拟器。临时 Flutter 宿主只链接本 job 刚生成的精确 `.a`，复用公开仓绑定执行 `ExternalLibrary.process()`、`RustLib.init()` 和真实 `version()`。成功结果与候选 SHA256、设备信息、绑定哈希和日志哈希一起写入元数据。
 3. 库、元数据和日志在同一 CI artifact 内传递。`Validate Release assembly` 每次下载本次 run 的九个 `core-*` artifact，核对身份和校验值，再实际组装，不调用发布命令。
-4. 组装和发布入口均要求两个模拟器运行记录匹配各自 `.a` SHA256、FRB hash、版本、架构和模拟器设备身份。真机库须通过自身编译/符号检查，并与两个模拟器具有同一源码提交、Rust 树、App 版本和部署下限。缺记录、错哈希或不同源码会停止整批组装/发布。
+4. 组装和发布入口均要求两个模拟器运行记录匹配各自 `.a` SHA256、FRB hash、版本、架构和模拟器设备身份，同时检查固定的壳侧提交、Flutter 版本、三份绑定哈希字段和下载后运行日志的 SHA256。真机库须通过自身编译/符号检查，并与两个模拟器具有同一源码提交、Rust 树、App 版本和部署下限。缺记录、错哈希或不同源码会停止整批组装/发布。
 5. 组装另上传 `assembly-verification`，其中 `assembly-metadata.json` 记录九库 SHA256、两个模拟器运行记录，以及真机的 `simulator-same-source` 替代证据，明确 `physical_device_runtime_verified: false`。tag Release 重新读取同批 artifact 并重复检查，只有 tag 事件可进入发布 job。本轮只运行 PR，不创建 tag。
 
 **真机库仅完成编译与符号检查，运行验证由模拟器同源代码代替。** 这是本轮明确接受的 CI 边界，不代表 iPhone 已加载真机 `.a`，也不能验证真机签名、输入输出、媒体播放或完整 App 启动。
