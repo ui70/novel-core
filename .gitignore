@@ -1,1 +1,7 @@
 /rust/target/
+/dist/
+/incoming/
+/release-assets/
+/scripts/__pycache__/
+/.ios-shell/
+/assembly-metadata.json

@@ -1,6 +1,8 @@
 name: Build core
 
 on:
+  pull_request:
+    branches: [main]
   push:
     branches: [main]
     tags: ['core-v*']
@@ -32,6 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - run: python3 scripts/build_core.py setup
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -43,7 +46,7 @@ jobs:
   build:
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -61,9 +64,16 @@ jobs:
             runner: macos-15
           - platform: macos-x86_64
             runner: macos-15-intel
+          - platform: ios-arm64
+            runner: macos-15
+          - platform: ios-sim-arm64
+            runner: macos-15
+          - platform: ios-sim-x86_64
+            runner: macos-15-intel
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - run: ${{ matrix.python || 'python3' }} scripts/build_core.py setup --platform ${{ matrix.platform }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -71,17 +81,73 @@ jobs:
           workspaces: rust
           key: ${{ matrix.platform }}
       - run: ${{ matrix.python || 'python3' }} scripts/build_core.py build --platform ${{ matrix.platform }}
+      - name: Read iOS host inputs
+        if: startsWith(matrix.platform, 'ios-sim-')
+        id: ios-host
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          metadata = json.loads(Path('release.json').read_text())
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              for key in ('app_repository', 'app_commit', 'ios_smoke_flutter_version'):
+                  output.write(f'{key}={metadata[key]}\n')
+          PY
+      - name: Read the shell's pinned FRB bindings
+        if: startsWith(matrix.platform, 'ios-sim-')
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ steps.ios-host.outputs.app_repository }}
+          ref: ${{ steps.ios-host.outputs.app_commit }}
+          path: .ios-shell
+          sparse-checkout: lib/src/rust
+          persist-credentials: false
+      - name: Install the pinned Flutter host toolchain
+        if: startsWith(matrix.platform, 'ios-sim-')
+        env:
+          FLUTTER_VERSION: ${{ steps.ios-host.outputs.ios_smoke_flutter_version }}
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
+          "$RUNNER_TEMP/flutter/bin/flutter" precache --ios
+      - name: Run the exact archive in an iOS simulator
+        if: startsWith(matrix.platform, 'ios-sim-')
+        run: python3 scripts/build_core.py verify-ios --platform ${{ matrix.platform }} --shell .ios-shell --device auto
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
         with:
           name: core-${{ matrix.platform }}
           path: dist/${{ matrix.platform }}/*
           if-no-files-found: error
           retention-days: 14
 
+  assemble:
+    name: Validate Release assembly
+    needs: [checks, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Download libraries and their validation records from this run
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'core-*' --dir incoming
+      - run: python3 scripts/build_core.py assemble
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: assembly-verification
+          path: assembly-metadata.json
+          if-no-files-found: error
+          retention-days: 14
+
   release:
     name: Private Release
     if: startsWith(github.ref, 'refs/tags/core-v')
-    needs: [checks, build]
+    needs: [checks, build, assemble]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -93,7 +159,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Download the six libraries from this run
-        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --dir incoming
+      - name: Download the nine libraries from this run
+        run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'core-*' --dir incoming
       - run: python3 scripts/build_core.py assemble
       - run: python3 scripts/build_core.py publish
