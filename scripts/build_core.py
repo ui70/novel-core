@@ -86,6 +86,8 @@ def setup(platform):
             "--component", "rustfmt", "--component", "clippy"]
     if platform:
         args += ["--target", TARGETS[platform][0]]
+    if platform and platform.startswith("ios-"):
+        args += ["--component", "llvm-tools-preview"]
     run(*args)
     run("rustc", "--version", "--verbose")
 
@@ -116,9 +118,6 @@ def build(platform):
     if ios:
         require_apple_host()
         env["IPHONEOS_DEPLOYMENT_TARGET"] = META["ios_deployment_target"]
-        # Xcode's older LLVM cannot read compiler_builtins bitcode retained by
-        # Rust 1.99 LTO archives; ship native Mach-O objects for the App linker.
-        env["CARGO_PROFILE_RELEASE_LTO"] = "false"
     toolchains = {"rustc": run("rustc", "--version", "--verbose", capture=True)}
     if ios:
         sdk = "iphonesimulator" if platform.startswith("ios-sim-") else "iphoneos"
@@ -127,7 +126,6 @@ def build(platform):
             "sdk": sdk,
             "sdk_version": run("xcrun", "--sdk", sdk, "--show-sdk-version", capture=True),
             "deployment_target": META["ios_deployment_target"],
-            "lto": False,
         })
     if platform.startswith("android-"):
         sdk = Path(env.get("ANDROID_HOME") or env["ANDROID_SDK_ROOT"])
@@ -154,7 +152,13 @@ def build(platform):
         arch = "x86_64" if platform == "ios-sim-x86_64" else "arm64"
         if run("xcrun", "lipo", "-archs", source, capture=True) != arch:
             raise ValueError(f"Unexpected iOS archive architecture: {platform}")
-        symbols = {line.split()[-1] for line in run("xcrun", "nm", "-gU", source, capture=True).splitlines() if line.split()}
+        # Match rustc's LLVM when inspecting compiler_builtins archive members;
+        # Xcode's nm cannot parse newer LLVM bitcode even with Rust LTO disabled.
+        sysroot = Path(run("rustc", "--print", "sysroot", capture=True))
+        host = re.search(r"^host: (.+)$", toolchains["rustc"], re.M)[1]
+        nm = sysroot / "lib/rustlib" / host / "bin/llvm-nm"
+        symbols = {line.split()[-1] for line in run(nm, "--extern-only", "--defined-only", source, capture=True).splitlines() if line.split()}
+        toolchains["llvm_nm"] = run(nm, "--version", capture=True)
         missing = [symbol for symbol in IOS_SYMBOLS if "_" + symbol not in symbols]
         if missing:
             raise ValueError(f"Missing iOS FFI symbols: {missing}")
