@@ -29,7 +29,7 @@ Rust 检查沿用公开仓的边界：全部已跟踪手写 `.rs` 参与 rustfmt
 
 ## 自动编译与私有 Release
 
-GitHub Actions 的 **Build core** 工作流负责构建。推送 `main` 自动编译和验证；也可手动运行工作流。发布使用当前 App 完整版本对应的 tag，例如：
+GitHub Actions 的 **Build core** 工作流负责构建。PR、推送 `main` 和手动运行都会编译、验证并检查 Release 组装；PR 不发布。发布使用当前 App 完整版本对应的 tag，例如：
 
 ```sh
 git tag core-v1.0.207+212
@@ -38,7 +38,7 @@ git push origin core-v1.0.207+212
 
 tag 中的版本必须与 `release.json` 的 `app_version` 完全一致。不为迁移改变公开仓版本，不复用旧 tag 覆盖另一份核心。工作流只有在 Rust 检查及全部平台编译成功后才向本私仓 Release 上传产物；不会向公开仓发包，也不修改公开仓 Release 或正式构建流程。
 
-每次 Release 仅含六个带版本号的原始共享库：
+Release 仅发布带版本号的原始成品库。现有六个共享库保持不变；新增三个 iOS 静态库，模拟器须通过精确产物的宿主验证，真机库使用同提交模拟器运行结果作为替代证据：
 
 | 平台 | Rust target | 产物后缀 |
 | --- | --- | --- |
@@ -48,10 +48,43 @@ tag 中的版本必须与 `release.json` 的 `app_version` 完全一致。不为
 | Linux x86_64 | `x86_64-unknown-linux-gnu` | `linux-x86_64.so` |
 | macOS Apple Silicon | `aarch64-apple-darwin` | `macos-arm64.dylib` |
 | macOS Intel | `x86_64-apple-darwin` | `macos-x86_64.dylib` |
+| iOS ARM64 真机 | `aarch64-apple-ios` | `ios-arm64.a` |
+| iOS Apple Silicon 模拟器 | `aarch64-apple-ios-sim` | `ios-sim-arm64.a` |
+| iOS Intel 模拟器 | `x86_64-apple-ios` | `ios-sim-x86_64.a` |
 
 文件名形如 `fqapi_core-1.0.207+212-android-arm64.so`。下载后，组装方按目标平台放置并恢复原加载名：Android/Linux 为 `libfqapi_core.so`，Windows 为 `fqapi_core.dll`，macOS 为 `libfqapi_core.dylib`。本阶段不实施公开仓的组装改造。
 
-各平台构建时生成的 `metadata.json` 仅用于工作流内部核对源码提交、版本、target、字节数和 SHA256，不作为 Release 附件发布。
+iOS 对应文件名如 `fqapi_core-1.0.207+212-ios-arm64.a`，链接输入名为 `libfqapi_core.a`，最低系统版本由 `release.json.ios_deployment_target` 统一设置为 iOS 15.0。三个 target 分开构建和发布，真机 ARM64 与模拟器 ARM64 不能混用；需要同时支持两种模拟器架构时，由组装方只合并两份模拟器库。静态库只参与 App 链接，不复制进 App 的运行时资源或 Embed Frameworks。
+
+两个模拟器构建 job 在同一 Mac 中使用固定版本 Flutter、公开仓 `release.json.app_commit` 的现有绑定和最小宿主，实际执行 `process()` 加载、FRB 初始化和 `version()`。成功记录及其对应的 `.a`、`ios-validation.log` 一起上传到 `core-ios-sim-arm64` / `core-ios-sim-x86_64` CI artifact。`core-ios-arm64` 只记录真机库的编译、架构、Mach-O 平台与符号检查。
+
+**真机库仅完成编译与符号检查，运行验证由模拟器同源代码代替。** 这不是真机运行验收。`assemble` 和 `publish` 要求两份模拟器记录分别匹配其 `.a` 的 SHA256、FRB hash、版本和架构，并与真机库具有相同源码提交、Rust 树、App 版本和部署下限。缺记录或不匹配就停止整批发布，不会只发原六库。每次 CI 都下载本次运行的九个 artifact 实际组装，并上传 `assembly-verification`，其中明确记录 `physical_device_runtime_verified: false`。tag 发布重新读取同批元数据并复核文件哈希；PR 与普通分支运行不会触发发布。
+
+在有 Xcode、iOS SDK、Flutter 的 Mac 上，先安装固定工具链，再构建和验证；`--shell` 只读取公开仓已有的 FRB Dart 绑定，创建的最小 Flutter 宿主位于临时目录，不修改公开仓：
+
+```sh
+python3 scripts/build_core.py setup --platform ios-arm64
+python3 scripts/build_core.py build --platform ios-arm64
+flutter devices --machine
+python3 scripts/build_core.py verify-ios --platform ios-arm64 \
+  --shell /path/to/novel-sound --device IPHONE_UDID --team APPLE_TEAM_ID
+
+python3 scripts/build_core.py setup --platform ios-sim-arm64
+python3 scripts/build_core.py build --platform ios-sim-arm64
+python3 scripts/build_core.py verify-ios --platform ios-sim-arm64 \
+  --shell /path/to/novel-sound --device ARM64_SIMULATOR_UDID
+
+python3 scripts/build_core.py setup --platform ios-sim-x86_64
+python3 scripts/build_core.py build --platform ios-sim-x86_64
+python3 scripts/build_core.py verify-ios --platform ios-sim-x86_64 \
+  --shell /path/to/novel-sound --device X64_SIMULATOR_UDID
+```
+
+模拟器可传 `--device auto`，自动启动该 Mac 上已有的可用 iPhone 模拟器；ARM64 和 Intel 模拟器分别使用对应架构的 Mac。Flutter 版本由 `release.json.ios_smoke_flutter_version` 固定，`--shell` 指向与核心兼容的现有绑定。手动真机验证另需已配对并开启开发者模式的 iPhone、可签名的 Apple 开发团队；使用 Release 模式运行宿主。成功记录写入该候选目录的 `metadata.json`，完整 Flutter 日志保留为 `ios-validation.log`。进入宿主重验流程前清除旧成功记录。构建本身不依赖 Flutter 或公开仓。
+
+产物形态、加载符号契约、公开仓接入事项及本次验证边界见 [`docs/ios-core-report.md`](docs/ios-core-report.md)。iOS 不支持运行时「导入核心库」；更换静态核心必须重新构建并签名整个 App。
+
+各平台构建时生成的 `metadata.json` 仅用于工作流内部核对源码提交、版本、target、字节数和 SHA256；iOS 还核对精确产物的宿主验证记录。该元数据及验证日志不作为 Release 附件发布。
 
 ```sh
 gh release download 'core-v1.0.207+212' --repo ch6vip/novel-core --dir downloaded-core
