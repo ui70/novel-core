@@ -116,6 +116,9 @@ def build(platform):
     if ios:
         require_apple_host()
         env["IPHONEOS_DEPLOYMENT_TARGET"] = META["ios_deployment_target"]
+        # Xcode's older LLVM cannot read compiler_builtins bitcode retained by
+        # Rust 1.99 LTO archives; ship native Mach-O objects for the App linker.
+        env["CARGO_PROFILE_RELEASE_LTO"] = "false"
     toolchains = {"rustc": run("rustc", "--version", "--verbose", capture=True)}
     if ios:
         sdk = "iphonesimulator" if platform.startswith("ios-sim-") else "iphoneos"
@@ -124,6 +127,7 @@ def build(platform):
             "sdk": sdk,
             "sdk_version": run("xcrun", "--sdk", sdk, "--show-sdk-version", capture=True),
             "deployment_target": META["ios_deployment_target"],
+            "lto": False,
         })
     if platform.startswith("android-"):
         sdk = Path(env.get("ANDROID_HOME") or env["ANDROID_SDK_ROOT"])
