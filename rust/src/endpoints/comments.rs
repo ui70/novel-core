@@ -860,13 +860,14 @@ fn handle_comment_replies<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a,
         // 即段评回复要用 `comment_type=1`，而这里原先写死 2/1，段评请求永远落进
         // 书评空间。三个值现在都由调用方透传，缺省仍是书评的 2/1（channel 由
         // `reading724_large_screen_params()` 给 7），老调用方行为完全不变。
+        let cursor = params.get_str("cursor");
         let source = int_default(&params.get_str("comment_source"), 501);
         let comment_type = int_default(&params.get_str("comment_type"), 2);
         let group_type = int_default(&params.get_str("group_type"), 1);
         let mut body = json!({
             "business_param": {
                 "book_id": book_id,
-                "need_count": true,
+                "need_count": cursor.is_empty(),
             },
             "comment_id": comment_id,
             "comment_source": source,
@@ -875,6 +876,9 @@ fn handle_comment_replies<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a,
             "group_id": group_id,
             "group_type": group_type,
         });
+        if !cursor.is_empty() {
+            body["cursor"] = json!(cursor);
+        }
         // 段评列表要 `server_channel=38`，官方宿主用 43 会拿到 total=0；
         // 回复接口同样认这个字段，调用方给了就透传。
         if let Ok(channel) = params.get_str("server_channel").trim().parse::<i64>() {
