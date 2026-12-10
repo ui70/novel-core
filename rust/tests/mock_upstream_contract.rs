@@ -376,3 +376,35 @@ async fn dh_content_failure_modes_fail_closed() {
         "invalid UTF-8 must not be reported as a readable chapter"
     );
 }
+
+#[tokio::test]
+async fn paragraph_reply_pages_forward_cursor_and_count() {
+    let upstream = MockUpstream::start(|_| MockReply::json(json!({"code":0,"data":{}}))).await;
+    let dir = TempDir::new("paragraph-reply-cursor");
+    let server = server_with(&dir, &upstream.origin).await;
+    for (cursor, expected_count) in [("", 3), ("opaque%2Bnext", 3), ("last", 50)] {
+        let count = if cursor == "last" { 99 } else { 3 };
+        let query = format!("book_id=b&group_id=g&comment_source=503&comment_type=1&group_type=1&server_channel=38&count={count}&cursor={cursor}");
+        let mut request = api_get("/api/v1/comments/c/replies", &query);
+        request.method = "POST".to_string();
+        let (status, _) = json_body(dispatch(&server, &request).await).await;
+        assert_eq!(status, 200);
+        let sent: Value =
+            serde_json::from_slice(&upstream.last_request().expect("reply request").body).unwrap();
+        assert_eq!(sent["count"], expected_count);
+        assert_eq!(sent["business_param"]["need_count"], cursor.is_empty());
+        if cursor.is_empty() {
+            assert!(sent.get("cursor").is_none());
+        } else {
+            assert_eq!(
+                sent["cursor"],
+                if cursor == "last" {
+                    "last"
+                } else {
+                    "opaque+next"
+                }
+            );
+        }
+    }
+    upstream.shutdown();
+}
