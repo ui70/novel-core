@@ -13,6 +13,7 @@ Linux 与 Windows 在 M2 上分别由 `cargo-zigbuild` 和 `cargo-xwin` 交叉�
 - 免费额度只覆盖 macOS M2。Codemagic 的 Linux 与 Windows 机器没有免费分钟，本配置因此用
   一台 M2 顺序构建九个平台：Linux 使用 `cargo-zigbuild`，Windows 使用 `cargo-xwin`，
   Android 使用 macOS NDK，三个 Apple target 原生或交叉编译。
+- Bootstrap 会分别安装 Homebrew 的 `llvm@20` 与 `lld@20`；后者提供独立的 `lld-link`。
 - `run_codemagic.py` 在机器不满足 Apple Silicon、CPU 品牌不是 `Apple M2` 时立即拒绝运行，
   避免任务意外落到收费机器。单次构建上限设为 120 分钟。
 - 工作流没有 `triggering` 配置，不会因 PR、push 或 tag webhook 自动运行，避免额外分钟消耗。
