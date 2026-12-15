@@ -1,6 +1,6 @@
 # novel-core
 
-什锦铺（`ch6vip/novel-sound`）的私有 Rust 核心源码与预编译产物仓库。Flutter 壳仍留在公开仓；本仓负责核心的独立编译和私有 Release。M2 只建立这条产物链路，不切换 App 的正式发布流程，也不删除公开仓源码。
+什锦铺（`ch6vip/novel-sound`）的内部 Rust 核心源码与预编译产物仓库。仓库默认私有，发布窗口可由维护者显式临时公开；Flutter 壳仍留在公开仓，本仓负责核心的独立编译和 Release。M2 只建立这条产物链路，不切换 App 的正式发布流程，也不删除公开仓源码。
 
 ## 源码与历史
 
@@ -60,7 +60,7 @@ gh workflow run build-core.yml --ref <branch> -f validate_release=true
 2. 核对本 tag 的 `release.json`、九库文件名、公开 `master` 当前版本与公开 `v*` tag 单调性；旧 Release 不会覆盖较新的公开版本。公开 `lib/src/rust` 目录树和 FRB 版本必须与 `release.json.app_commit` 一致，否则在开 PR 前停止，不携带绑定源码越过这个门。
 3. 只更新九份 `prebuilt/core/` 成品及三个生成式版本载体：`pubspec.yaml`、`lib/services/app_build_info.dart` 和公开仓已有 `scripts/prepare_ios_core.sh` 里的版本/SHA-256 pin。公开仓没有校验清单或 sidecar；该 pin 区块是现有 iOS CI 的版本/哈希门，必须随新成品更新。`rust/`、`native/`、FRB Dart 绑定和工作流不在同步 allow-list 中。
 4. 使用稳定分支 `automation/core-sync-<semver>-build-<build>`。若公开 `master` 已字节级一致，或同一版本已有任意状态 PR，则零改动退出；若另一版本的同步 PR 仍开着，则报错等待维护者处理，不叠加第二张 PR。目标同版本但成品字节不同会被拒绝，避免覆盖已发布版本。
-5. PR 标题包含完整核心版本；正文包含 tag、核心提交、FRB 版本、公开绑定基线、九库大小/SHA-256 与变更说明。将可公开的说明写入 `docs/releases/<version>.md`；缺省只列版本和成品变更，不转发私仓提交标题或 Release 正文。`release.json` 设置 `"prerelease": true` 时发布测试版并注明请勿合并；正式发布时移除该字段。
+5. PR 标题包含完整核心版本；正文包含 tag、核心提交、FRB 版本、公开绑定基线、九库大小/SHA-256 与变更说明。将可公开的说明写入 `docs/releases/<version>.md`；缺省只列版本和成品变更，不转发核心仓提交标题或 Release 正文。`release.json` 设置 `"prerelease": true` 时发布测试版并注明请勿合并；正式发布时移除该字段。
 6. 只创建待审 PR，不覆盖已存在的分支，不启用自动合并。PR 会触发公开仓现有 Android、iOS、Linux、macOS、Windows 和 Dart CI；保留文件名版本、FRB content hash 与各平台加载/打包检查，正式版等待维护者确认全绿后合并。
 
 本地定向验证：
