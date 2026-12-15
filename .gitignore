@@ -5,3 +5,5 @@
 /scripts/__pycache__/
 /.ios-shell/
 /assembly-metadata.json
+/.ci-state/
+/codemagic-report.json
