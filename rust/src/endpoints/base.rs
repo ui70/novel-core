@@ -154,6 +154,57 @@ impl Upstream {
         let raw = self.raw(spec).await?;
         crate::endpoints::util::raw_json(&raw)
     }
+
+    pub(crate) async fn device_get(
+        &self,
+        host: &str,
+        path: &str,
+        params: Vec<(String, String)>,
+    ) -> ApiResult<Value> {
+        self.json(&UpstreamRequestSpec {
+            mode: UpstreamMode::DeviceSigned,
+            host: host.to_string(),
+            path: path.to_string(),
+            params,
+            headers: dragon_read_headers(),
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub(crate) async fn device_post_json(
+        &self,
+        path: String,
+        params: Vec<(String, String)>,
+        body: &Value,
+    ) -> ApiResult<Value> {
+        let bytes = serde_json::to_vec(body).map_err(|e| ApiError::Internal(e.to_string()))?;
+        self.json(&UpstreamRequestSpec {
+            mode: UpstreamMode::DeviceSigned,
+            method: Some("POST".to_string()),
+            host: HOST_FQNOVEL.to_string(),
+            path,
+            params,
+            body: Some(bytes),
+            headers: dragon_read_json_headers(),
+            ..Default::default()
+        })
+        .await
+    }
+
+    pub(crate) async fn device_raw_url(
+        &self,
+        raw_url: String,
+        headers: Vec<(String, String)>,
+    ) -> ApiResult<Value> {
+        self.json(&UpstreamRequestSpec {
+            mode: UpstreamMode::DeviceSigned,
+            raw_url: Some(raw_url),
+            headers,
+            ..Default::default()
+        })
+        .await
+    }
 }
 
 pub fn map_client_error(err: ClientError) -> ApiError {
@@ -239,6 +290,24 @@ pub(crate) fn reading724_params() -> Vec<(String, String)> {
     .iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect()
+}
+
+pub(crate) fn set_param(params: &mut Vec<(String, String)>, key: &str, value: impl Into<String>) {
+    let value = value.into();
+    params.retain(|(k, _)| k != key);
+    params.push((key.to_string(), value));
+}
+
+pub(crate) fn reading724_with(overrides: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut params = reading724_params();
+    for &(key, value) in overrides {
+        set_param(&mut params, key, value);
+    }
+    params
+}
+
+pub(crate) fn reading724_large_screen_params() -> Vec<(String, String)> {
+    reading724_with(&[("resolution", "1280*2772")])
 }
 
 #[cfg(test)]

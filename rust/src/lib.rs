@@ -18,6 +18,7 @@
 // docs/rust-migration-progress.md for the current verification state.
 
 pub mod api;
+pub(crate) mod cenc;
 pub mod config;
 pub mod core_log;
 pub mod crypto;

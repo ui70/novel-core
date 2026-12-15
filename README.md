@@ -4,8 +4,7 @@
 
 ## 源码与历史
 
-- `rust/`：原 Rust 工程、FRB 绑定、测试和测试数据，路径与内容保持不变。
-- `native/crypto_core/`、`native/third_party/tiny_aes/`：桌面核心需要的 C 实现及原有许可文件。
+- `rust/`：原 Rust 工程、FRB 绑定、统一纯 Rust CENC 流解密（已移除历史 `native/` C 栈与 `tiny_aes`）、测试和测试数据。
 - `assets/config/config.json`：既有 Rust 配置回归测试使用的 App 配置。
 - `.cargo/config.toml`：Android 16 KiB ELF 对齐参数；请从仓库根目录调用 Cargo。
 - `release.json`：产物对应的 App 版本、公开源码基线及固定工具链，是本仓发布元数据的唯一来源。
@@ -29,7 +28,7 @@ Rust 检查沿用公开仓的边界：全部已跟踪手写 `.rs` 参与 rustfmt
 
 ## 自动编译与 Release
 
-GitHub Actions 的 **Build core** 工作流负责构建。PR 和推送 `main` 只在 `rust/`、`native/`、`release.json`、`scripts/` 及其他核心构建输入变化时运行 `Rust checks`；同一 PR 的新提交会取消旧运行。默认手动运行也只执行检查。九平台编译、iOS 模拟器运行验证和 Release 组装只在 `core-v*` tag 或显式手动预检时运行；PR 不构建平台产物、不发布。发布使用当前 App 完整版本对应的 tag，例如：
+GitHub Actions 的 **Build core** 工作流负责构建。PR 和推送 `main` 只在 `rust/`、`release.json`、`scripts/` 及其他核心构建输入变化时运行 `Rust checks`；同一 PR 的新提交会取消旧运行。默认手动运行也只执行检查。九平台编译、iOS 模拟器运行验证和 Release 组装只在 `core-v*` tag 或显式手动预检时运行；PR 不构建平台产物、不发布。发布使用当前 App 完整版本对应的 tag，例如：
 
 ```sh
 git tag core-v1.0.207+212

@@ -89,6 +89,12 @@ impl Params {
         self.items.push((key.to_string(), value));
     }
 
+    pub fn set_all(&mut self, pairs: &[(&str, &str)]) {
+        for &(k, v) in pairs {
+            self.set(k, v);
+        }
+    }
+
     pub fn remove(&mut self, key: &str) {
         self.items.retain(|(k, _)| k != key);
     }
