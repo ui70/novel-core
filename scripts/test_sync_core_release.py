@@ -15,6 +15,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import core_repository
 import sync_core_release as sync
 
 
@@ -570,6 +571,24 @@ class SyncFlowTests(unittest.TestCase):
 
 
 class WorkflowContractTests(unittest.TestCase):
+    def test_release_requires_private_transferred_repository(self):
+        repo = "ui70/novel-core"
+        details = {"id": 1476369233, "full_name": repo, "private": True}
+        self.assertEqual(sync.CORE_REPOSITORY, repo)
+        with (mock.patch.dict(core_repository.os.environ, GITHUB_REPOSITORY=repo),
+              mock.patch.object(subprocess, "check_output") as query):
+            query.return_value = json.dumps(details)
+            self.assertEqual(core_repository.require_private_core(), repo)
+            query.assert_called_once_with(["gh", "api", "repos/ui70/novel-core"])
+            for change in ({"private": False}, {"id": 1}, {"full_name": "other/novel-core"}):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    query.return_value = json.dumps(details | change)
+                    core_repository.require_private_core()
+            with mock.patch.dict(core_repository.os.environ, GITHUB_REPOSITORY="other/novel-core"):
+                query.return_value = json.dumps(details)
+                with self.assertRaises(ValueError):
+                    core_repository.require_private_core()
+
     def test_tag_release_runs_private_isolated_sync_job(self):
         workflow = (ROOT / ".github/workflows/build-core.yml").read_text(
             encoding="utf-8"
@@ -586,6 +605,10 @@ class WorkflowContractTests(unittest.TestCase):
             "GH_TOKEN: ${{ secrets.NOVEL_SOUND_SYNC_TOKEN }}", sync_job
         )
         self.assertIn("scripts/sync_core_release.py fetch", sync_job)
+        self.assertLess(sync_job.index("scripts/sync_core_release.py fetch"),
+                        sync_job.rindex("python3 scripts/core_repository.py"))
+        self.assertLess(sync_job.rindex("python3 scripts/core_repository.py"),
+                        sync_job.index("${{ secrets.NOVEL_SOUND_SYNC_TOKEN }}"))
         self.assertIn("scripts/sync_core_release.py sync", sync_job)
         self.assertNotIn("types: [published]", workflow)
         self.assertNotRegex(workflow, r"gh\s+pr\s+merge|--auto-merge")
