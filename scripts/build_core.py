@@ -13,7 +13,7 @@ import sys
 import tempfile
 import tomllib
 
-from core_repository import require_private_core
+from core_repository import require_core_repository
 
 ROOT = Path(__file__).resolve().parents[1]
 os.chdir(ROOT)
@@ -311,7 +311,7 @@ def publish():
         item = items[platform]
         if digest(asset) != item["sha256"]:
             raise ValueError(f"Release library changed after assembly: {asset.name}")
-    repo = require_private_core()
+    repo = require_core_repository()
     existing = json.loads(run("gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100", capture=True))
     if any(item["tag_name"] == TAG for page in existing for item in page):
         raise ValueError("Refusing to overwrite an existing Release")
