@@ -284,6 +284,68 @@ class CodemagicRunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "free-minute policy"):
                 run_codemagic.assert_free_machine()
 
+    def test_homebrew_bootstrap_installs_separate_lld_formula(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            brew = root / "brew"
+            brew.write_text("#!/bin/sh\n", encoding="utf-8")
+            llvm_bin = root / "llvm/bin"
+            lld_bin = root / "lld/bin"
+            llvm_bin.mkdir(parents=True)
+            lld_bin.mkdir(parents=True)
+            for tool in ("clang-cl", "llvm-lib"):
+                (llvm_bin / tool).write_text("", encoding="utf-8")
+            (lld_bin / "lld-link").write_text("", encoding="utf-8")
+            listed = [
+                subprocess.CompletedProcess(
+                    [], 0, stdout="llvm@20 20.1.8\n", stderr=""
+                ),
+                subprocess.CompletedProcess([], 1, stdout="", stderr="not installed"),
+            ]
+            with (
+                mock.patch.object(run_codemagic, "LLVM_BIN", llvm_bin),
+                mock.patch.object(run_codemagic, "LLD_BIN", lld_bin),
+                mock.patch.object(
+                    run_codemagic.shutil, "which", return_value=str(brew)
+                ),
+                mock.patch.object(subprocess, "run", side_effect=listed),
+                mock.patch.object(run_codemagic, "run") as run,
+            ):
+                run_codemagic.ensure_llvm()
+                env = run_codemagic.tool_env()
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], [str(brew), "install", "lld@20"])
+            paths = env["PATH"].split(os.pathsep)
+            self.assertIn(str(lld_bin), paths)
+            self.assertIn(str(llvm_bin), paths)
+
+    def test_homebrew_bootstrap_rejects_missing_lld_link(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            brew = root / "brew"
+            brew.write_text("#!/bin/sh\n", encoding="utf-8")
+            llvm_bin = root / "llvm/bin"
+            lld_bin = root / "lld/bin"
+            llvm_bin.mkdir(parents=True)
+            lld_bin.mkdir(parents=True)
+            for tool in ("clang-cl", "llvm-lib"):
+                (llvm_bin / tool).write_text("", encoding="utf-8")
+            installed = subprocess.CompletedProcess(
+                [], 0, stdout="20.1.8\n", stderr=""
+            )
+            with (
+                mock.patch.object(run_codemagic, "LLVM_BIN", llvm_bin),
+                mock.patch.object(run_codemagic, "LLD_BIN", lld_bin),
+                mock.patch.object(
+                    run_codemagic.shutil, "which", return_value=str(brew)
+                ),
+                mock.patch.object(
+                    subprocess, "run", side_effect=[installed, installed]
+                ),
+            ):
+                with self.assertRaisesRegex(ValueError, "lld@20 did not provide"):
+                    run_codemagic.ensure_llvm()
+
     def test_secret_env_is_captured_before_child_processes(self):
         home = str(Path.home())
         initial = {

@@ -31,6 +31,7 @@ REPORT_PATH = ROOT / "codemagic-report.json"
 TOOLS_ROOT = Path.home() / ".codemagic-tools"
 VENV = TOOLS_ROOT / "venv"
 LLVM_BIN = Path("/opt/homebrew/opt/llvm@20/bin")
+LLD_BIN = Path("/opt/homebrew/opt/lld@20/bin")
 RUSTUP_INIT_URL = (
     "https://static.rust-lang.org/rustup/archive/1.29.3/"
     "aarch64-apple-darwin/rustup-init"
@@ -74,6 +75,7 @@ def tool_env(extra=None):
     paths = [
         str(Path.home() / ".cargo" / "bin"),
         str(VENV / "bin"),
+        str(LLD_BIN),
         str(LLVM_BIN),
         "/opt/homebrew/bin",
     ]
@@ -402,27 +404,34 @@ def download_rustup():
 def ensure_llvm():
     brew = shutil.which("brew") or "/opt/homebrew/bin/brew"
     if not Path(brew).is_file():
-        raise ValueError("Homebrew is required to install llvm@20")
+        raise ValueError("Homebrew is required to install llvm@20 and lld@20")
     env = tool_env({
         "HOMEBREW_NO_AUTO_UPDATE": "1",
         "HOMEBREW_NO_INSTALL_CLEANUP": "1",
         "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK": "1",
     })
-    listed = subprocess.run(
-        [brew, "list", "--versions", "llvm@20"],
-        env=env,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    if listed.returncode != 0 or not listed.stdout.strip():
-        run([brew, "install", "llvm@20"], env=env)
-    for tool in ("clang-cl", "llvm-lib", "lld-link"):
-        if not (LLVM_BIN / tool).is_file():
-            raise ValueError(f"llvm@20 did not provide {tool}")
+    for formula in ("llvm@20", "lld@20"):
+        listed = subprocess.run(
+            [brew, "list", "--versions", formula],
+            env=env,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if listed.returncode != 0 or not listed.stdout.strip():
+            run([brew, "install", formula], env=env)
+    for formula, tools_dir, tools in (
+        ("llvm@20", LLVM_BIN, ("clang-cl", "llvm-lib")),
+        ("lld@20", LLD_BIN, ("lld-link",)),
+    ):
+        for tool in tools:
+            if not (tools_dir / tool).is_file():
+                raise ValueError(
+                    f"{formula} did not provide {tools_dir / tool}"
+                )
 
 
 def ensure_python_tools():
@@ -472,6 +481,7 @@ def bootstrap():
         "cargo_zigbuild": run(["cargo-zigbuild", "--version"], env=env, capture=True),
         "zig": run(["zig", "version"], env=env, capture=True),
         "clang_cl": run(["clang-cl", "--version"], env=env, capture=True),
+        "lld_link": run(["lld-link", "--version"], env=env, capture=True),
     }
     targets = [target for target, _, _ in build_core.TARGETS.values()]
     run(
