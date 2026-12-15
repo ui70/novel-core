@@ -317,6 +317,7 @@ def publish():
     if any(item["tag_name"] == TAG for page in existing for item in page):
         raise ValueError("Refusing to overwrite an existing Release")
     run("gh", "release", "create", TAG, "--repo", repo, "--verify-tag", "--draft", "--latest=false",
+        f"--prerelease={str(META.get('prerelease', False)).lower()}",
         "--title", f"Core for App {VERSION}", "--notes", f"Private native core for App {VERSION}.")
     for asset in assets:
         run("gh", "release", "upload", TAG, asset, "--repo", repo)

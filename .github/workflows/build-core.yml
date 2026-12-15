@@ -41,6 +41,7 @@ jobs:
         with:
           workspaces: rust
           key: checks
+      - run: python3 scripts/test_sync_core_release.py
       - run: python3 scripts/build_core.py checks
 
   build:
@@ -163,3 +164,38 @@ jobs:
         run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'core-*' --dir incoming
       - run: python3 scripts/build_core.py assemble
       - run: python3 scripts/build_core.py publish
+
+  sync-novel-sound:
+    name: Sync novel-sound PR
+    needs: [release]
+    if: startsWith(github.ref, 'refs/tags/core-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    concurrency:
+      group: novel-sound-core-sync
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify and download the published private Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/sync_core_release.py fetch --tag "$GITHUB_REF_NAME" --output incoming-sync
+      - name: Open the public sync PR
+        env:
+          GH_TOKEN: ${{ secrets.NOVEL_SOUND_SYNC_TOKEN }}
+        run: |
+          test -n "$GH_TOKEN" || {
+            echo '::error::Configure NOVEL_SOUND_SYNC_TOKEN in the private novel-core repository secrets.' >&2
+            exit 1
+          }
+          python3 scripts/sync_core_release.py sync \
+            --tag "$GITHUB_REF_NAME" \
+            --metadata incoming-sync/release-metadata.json \
+            --assets incoming-sync/assets \
+            --core-root .
