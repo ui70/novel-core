@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish a private core Release as a reviewable novel-sound pull request."""
+"""Publish a core Release as a reviewable novel-sound pull request."""
 
 import argparse
 from dataclasses import dataclass
@@ -962,7 +962,7 @@ def sync_release(tag, metadata_path, assets_dir, core_root, dry_run=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    fetch = commands.add_parser("fetch", help="verify and download a private Release")
+    fetch = commands.add_parser("fetch", help="verify and download a core Release")
     fetch.add_argument("--tag", required=True)
     fetch.add_argument("--output", required=True)
     sync = commands.add_parser("sync", help="prepare and open the public sync PR")

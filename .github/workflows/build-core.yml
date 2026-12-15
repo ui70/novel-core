@@ -216,7 +216,7 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify and download the published private Release
+      - name: Verify and download the published core Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -228,7 +228,7 @@ jobs:
           GH_TOKEN: ${{ secrets.NOVEL_SOUND_SYNC_TOKEN }}
         run: |
           test -n "$GH_TOKEN" || {
-            echo '::error::Configure NOVEL_SOUND_SYNC_TOKEN in the private novel-core repository secrets.' >&2
+            echo '::error::Configure NOVEL_SOUND_SYNC_TOKEN in the novel-core repository secrets.' >&2
             exit 1
           }
           python3 scripts/sync_core_release.py sync \

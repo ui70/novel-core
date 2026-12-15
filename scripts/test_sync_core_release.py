@@ -571,25 +571,40 @@ class SyncFlowTests(unittest.TestCase):
 
 
 class WorkflowContractTests(unittest.TestCase):
-    def test_release_requires_private_transferred_repository(self):
+    def test_release_requires_verified_core_repository(self):
         repo = "ch6vip/novel-core"
-        details = {"id": 1476369233, "full_name": repo, "private": True}
+        alias = "ui70/novel-core"
+        details = {"id": 1476369233, "full_name": repo}
         self.assertEqual(sync.CORE_REPOSITORY, repo)
+        self.assertEqual(core_repository.CORE_REPOSITORY_ALIASES, {repo, alias})
+        for environment_repo, full_name in (
+            (repo, repo),
+            (repo, alias),
+            (alias, repo),
+            (alias, alias),
+        ):
+            with (self.subTest(environment_repo=environment_repo, full_name=full_name),
+                  mock.patch.dict(core_repository.os.environ, GITHUB_REPOSITORY=environment_repo),
+                  mock.patch.object(subprocess, "check_output") as query):
+                query.return_value = json.dumps(details | {"full_name": full_name})
+                self.assertEqual(core_repository.require_core_repository(), repo)
+                query.assert_called_once_with(["gh", "api", "repos/ch6vip/novel-core"])
         with (mock.patch.dict(core_repository.os.environ, GITHUB_REPOSITORY=repo),
               mock.patch.object(subprocess, "check_output") as query):
-            query.return_value = json.dumps(details)
-            self.assertEqual(core_repository.require_private_core(), repo)
-            query.assert_called_once_with(["gh", "api", "repos/ch6vip/novel-core"])
-            for change in ({"private": False}, {"id": 1}, {"full_name": "other/novel-core"}):
+            for visibility in (True, False, None):
+                with self.subTest(visibility=visibility):
+                    payload = details if visibility is None else details | {"private": visibility}
+                    query.return_value = json.dumps(payload)
+                    self.assertEqual(core_repository.require_core_repository(), repo)
+            for change in ({"id": 1}, {"full_name": "other/novel-core"}):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     query.return_value = json.dumps(details | change)
-                    core_repository.require_private_core()
-            with mock.patch.dict(core_repository.os.environ, GITHUB_REPOSITORY="other/novel-core"):
-                query.return_value = json.dumps(details)
-                with self.assertRaises(ValueError):
-                    core_repository.require_private_core()
+                    core_repository.require_core_repository()
+        with mock.patch.dict(core_repository.os.environ, GITHUB_REPOSITORY="other/novel-core"):
+            with self.assertRaises(ValueError):
+                core_repository.require_core_repository()
 
-    def test_tag_release_runs_private_isolated_sync_job(self):
+    def test_tag_release_runs_isolated_sync_job(self):
         workflow = (ROOT / ".github/workflows/build-core.yml").read_text(
             encoding="utf-8"
         )
