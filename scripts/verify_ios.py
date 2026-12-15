@@ -101,23 +101,35 @@ def verify(root, meta, archive, platform, shell, device_id, temporary, symbols, 
         raise ValueError("verify-ios requires Flutter on PATH")
     simulator = platform.startswith("ios-sim-")
     arch = "x86_64" if platform == "ios-sim-x86_64" else "arm64"
+    device = None
     if device_id == "auto":
         if not simulator or host_platform.machine() != arch:
             raise ValueError(f"Automatic simulator selection requires a matching {arch} Mac")
         available = json.loads(run("xcrun", "simctl", "list", "devices", "available", "--json"))
-        iphones = [device for runtime, devices in available["devices"].items()
+        iphones = [(runtime, device) for runtime, devices in available["devices"].items()
                    if ".iOS-" in runtime for device in devices
                    if device.get("isAvailable") and device["name"].startswith("iPhone")]
         if not iphones:
             raise ValueError("No available iPhone simulator in this Xcode installation")
-        selected = next((device for device in iphones if device["state"] == "Booted"), iphones[0])
+        runtime, selected = next(((runtime, device) for runtime, device in iphones
+                                  if device["state"] == "Booted"), iphones[0])
         device_id = selected["udid"]
         if selected["state"] != "Booted":
             run("xcrun", "simctl", "boot", device_id)
         run("xcrun", "simctl", "bootstatus", device_id, "-b")
-    devices = json.loads(run("flutter", "devices", "--machine", "--device-timeout", "60"))
-    device = next((item for item in devices if item["id"] == device_id), None)
-    if not device or device.get("targetPlatform") != "ios" or device.get("emulator") != simulator:
+        device = {
+            "id": device_id,
+            "name": selected["name"],
+            "runtime": runtime,
+            "targetPlatform": "ios",
+            "emulator": True,
+            "isSupported": True,
+        }
+    else:
+        devices = json.loads(run("flutter", "devices", "--machine", "--device-timeout", "60"))
+        device = next((item for item in devices if item["id"] == device_id), None)
+    if (not device or device.get("targetPlatform") != "ios"
+            or device.get("emulator") != simulator):
         raise ValueError(f"Select an existing {'simulator' if simulator else 'physical iPhone'} for {platform}")
     if (team and not re.fullmatch(r"[A-Z0-9]{10}", team)) or (not simulator and not team):
         raise ValueError("Physical-device validation requires --team with an Apple development team ID")

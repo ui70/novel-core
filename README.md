@@ -29,7 +29,7 @@ Rust 检查沿用公开仓的边界：全部已跟踪手写 `.rs` 参与 rustfmt
 
 ## 自动编译与私有 Release
 
-GitHub Actions 的 **Build core** 工作流负责构建。PR、推送 `main` 和手动运行都会编译、验证并检查 Release 组装；PR 不发布。发布使用当前 App 完整版本对应的 tag，例如：
+GitHub Actions 的 **Build core** 工作流负责构建。PR 和推送 `main` 只在 `rust/`、`native/`、`release.json`、`scripts/` 及其他核心构建输入变化时运行 `Rust checks`；同一 PR 的新提交会取消旧运行。默认手动运行也只执行检查。九平台编译、iOS 模拟器运行验证和 Release 组装只在 `core-v*` tag 或显式手动预检时运行；PR 不构建平台产物、不发布。发布使用当前 App 完整版本对应的 tag，例如：
 
 ```sh
 git tag core-v1.0.207+212
@@ -37,6 +37,14 @@ git push origin core-v1.0.207+212
 ```
 
 tag 中的版本必须与 `release.json` 的 `app_version` 完全一致。不为迁移改变公开仓版本，不复用旧 tag 覆盖另一份核心。工作流只有在 Rust 检查及全部平台编译成功后才向本私仓 Release 上传产物；不会向公开仓发包，也不修改公开仓 Release 或正式构建流程。
+
+需要在不创建 tag 的情况下跑完整发版级校验时，可显式选择分支预检：
+
+```sh
+gh workflow run build-core.yml --ref <branch> -f validate_release=true
+```
+
+该预检会构建九库、执行两份 iOS 模拟器验证并检查组装，但 `release` job 仍只接受精确的版本 tag，因此不会发布。`build` 依赖 `Rust checks`，检查失败时不会启动九个 macOS/Linux/Windows 构建任务。
 
 Release 仅发布带版本号的原始成品库。现有六个共享库保持不变；新增三个 iOS 静态库，模拟器须通过精确产物的宿主验证，真机库使用同提交模拟器运行结果作为替代证据：
 
@@ -56,9 +64,9 @@ Release 仅发布带版本号的原始成品库。现有六个共享库保持不
 
 iOS 对应文件名如 `fqapi_core-1.0.207+212-ios-arm64.a`，链接输入名为 `libfqapi_core.a`，最低系统版本由 `release.json.ios_deployment_target` 统一设置为 iOS 15.0。三个 target 分开构建和发布，真机 ARM64 与模拟器 ARM64 不能混用；需要同时支持两种模拟器架构时，由组装方只合并两份模拟器库。静态库只参与 App 链接，不复制进 App 的运行时资源或 Embed Frameworks。
 
-两个模拟器构建 job 在同一 Mac 中使用固定版本 Flutter、公开仓 `release.json.app_commit` 的现有绑定和最小宿主，实际执行 `process()` 加载、FRB 初始化和 `version()`。成功记录及其对应的 `.a`、`ios-validation.log` 一起上传到 `core-ios-sim-arm64` / `core-ios-sim-x86_64` CI artifact。`core-ios-arm64` 只记录真机库的编译、架构、Mach-O 平台与符号检查。
+两个模拟器构建 job 在同一 Mac 中使用固定版本 Flutter、公开仓 `release.json.app_commit` 的现有绑定和最小宿主，实际执行 `process()` 加载、FRB 初始化和 `version()`。工作流按 Flutter 版本和 runner 架构缓存 SDK；`--device auto` 通过 `simctl` 选择并启动模拟器，不再执行只用于枚举设备的 `flutter devices`。成功记录及其对应的 `.a`、`ios-validation.log` 一起上传到 `core-ios-sim-arm64` / `core-ios-sim-x86_64` CI artifact。`core-ios-arm64` 只记录真机库的编译、架构、Mach-O 平台与符号检查。
 
-**真机库仅完成编译与符号检查，运行验证由模拟器同源代码代替。** 这不是真机运行验收。`assemble` 和 `publish` 要求两份模拟器记录分别匹配其 `.a` 的 SHA256、FRB hash、版本和架构，并与真机库具有相同源码提交、Rust 树、App 版本和部署下限。缺记录或不匹配就停止整批发布，不会只发原六库。每次 CI 都下载本次运行的九个 artifact 实际组装，并上传 `assembly-verification`，其中明确记录 `physical_device_runtime_verified: false`。tag 发布重新读取同批元数据并复核文件哈希；PR 与普通分支运行不会触发发布。
+**真机库仅完成编译与符号检查，运行验证由模拟器同源代码代替。** 这不是真机运行验收。`assemble` 和 `publish` 要求两份模拟器记录分别匹配其 `.a` 的 SHA256、FRB hash、版本和架构，并与真机库具有相同源码提交、Rust 树、App 版本和部署下限。缺记录或不匹配就停止整批发布，不会只发原六库。每次发版预检和 tag 运行都下载本次运行的九个 artifact 实际组装，并上传 `assembly-verification`，其中明确记录 `physical_device_runtime_verified: false`。tag 发布重新读取同批元数据并复核文件哈希；PR 与普通 `main` 运行不构建平台库，不触发组装或发布。
 
 在有 Xcode、iOS SDK、Flutter 的 Mac 上，先安装固定工具链，再构建和验证；`--shell` 只读取公开仓已有的 FRB Dart 绑定，创建的最小 Flutter 宿主位于临时目录，不修改公开仓：
 
