@@ -4,6 +4,8 @@
 
 本机为 Windows，真实 Apple 编译和运行均交给 GitHub macOS runner。验收以 PR 当前提交的完整 CI、可下载产物和运行日志为准；本地静态分析不能作为 iOS 成功证据。
 
+> 2026-12-16 成本调整：日常 PR 与 `push main` 现只运行 `Rust checks`；下文九平台构建、模拟器验证和组装现由 `core-v*` tag 或 `workflow_dispatch` 的 `validate_release=true` 显式预检执行。模拟器验证的产出门槛与产物不变。
+
 ## 1. 产物形态与文件清单
 
 选择 Rust `staticlib`，按现有 `fqapi_core-{app_version}-{platform}{extension}` 命名原始 `.a`。没有引入 framework、XCFramework、Rust API 或 Cargo 依赖。最低 iOS 版本 15.0、Rust 1.99.1、FRB 2.13.0 和宿主 Flutter 3.50.0 均由 `release.json` 管理；App 版本和 Cargo 包版本不变。
