@@ -40,6 +40,8 @@ tag 中的版本必须与 `release.json` 的 `app_version` 完全一致。不为
 
 ### 自动同步到 novel-sound
 
+核心仓已迁至 `ui70/novel-core`（ID `1476369233`），目标仍为 `ch6vip/novel-sound`。发布和同步前均向 GitHub 核验当前仓名、ID 和私有状态。公开状态允许构建，但会阻止发布和跨仓同步。恢复私有后，确认同步密钥仍已配置，再在原 tag 的运行页重跑失败任务；不要移动已推送的 tag。
+
 同一 **Build core** 工作流在私有 Release 成功后运行 tag-only 的 `sync-novel-sound` job。它直接依赖 `release`，不使用 `release` 事件触发，因为用默认 `GITHUB_TOKEN` 创建的 Release 不会递归触发另一条工作流。
 
 同步凭据只从本私仓 repository secret `NOVEL_SOUND_SYNC_TOKEN` 读取，并且只放进最终同步步骤的 `GH_TOKEN`。该 fine-grained PAT 仅授权 `ch6vip/novel-sound` 的 `Contents: Read and write`、`Pull requests: Read and write` 与 `Metadata: Read`。下载私仓 Release 仍用当前工作流的只读默认令牌；同步脚本只保留在私仓，公开仓不保存密钥，也不会收到私仓访问令牌。首次启用前由维护者在私仓配置此 secret。重跑失败 job 可以安全续跑，不会因上次已创建分支或 PR 而重复开 PR。
@@ -110,7 +112,7 @@ python3 scripts/build_core.py verify-ios --platform ios-sim-x86_64 \
 各平台构建时生成的 `metadata.json` 仅用于工作流内部核对源码提交、版本、target、字节数和 SHA256；iOS 还核对精确产物的宿主验证记录。该元数据及验证日志不作为 Release 附件发布。
 
 ```sh
-gh release download 'core-v1.0.207+212' --repo ch6vip/novel-core --dir downloaded-core
+gh release download 'core-v1.0.207+213' --repo ui70/novel-core --dir downloaded-core
 ```
 
 此仓和 Release 均为 private，下载需要有权限的 GitHub 身份。不要把访问令牌提交到 App 或公开仓。公开仓的正式发布切换、分支保护策略和 M4 的真机验收仍需单独确认。

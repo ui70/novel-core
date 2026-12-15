@@ -13,6 +13,8 @@ import sys
 import tempfile
 import tomllib
 
+from core_repository import require_private_core
+
 ROOT = Path(__file__).resolve().parents[1]
 os.chdir(ROOT)
 META = json.loads((ROOT / "release.json").read_text(encoding="utf-8"))
@@ -309,10 +311,7 @@ def publish():
         item = items[platform]
         if digest(asset) != item["sha256"]:
             raise ValueError(f"Release library changed after assembly: {asset.name}")
-    repo = os.environ["GITHUB_REPOSITORY"]
-    details = json.loads(run("gh", "api", f"repos/{repo}", capture=True))
-    if repo != "ch6vip/novel-core" or not details["private"]:
-        raise ValueError("Release destination must be the private novel-core repository")
+    repo = require_private_core()
     existing = json.loads(run("gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases?per_page=100", capture=True))
     if any(item["tag_name"] == TAG for page in existing for item in page):
         raise ValueError("Refusing to overwrite an existing Release")

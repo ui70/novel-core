@@ -14,9 +14,10 @@ import sys
 import tempfile
 from urllib.parse import quote
 
+from core_repository import CORE_REPOSITORY
+
 
 ROOT = Path(__file__).resolve().parents[1]
-CORE_REPOSITORY = "ch6vip/novel-core"
 TARGET_BRANCH = "master"
 PLATFORM_EXTENSIONS = {
     "android-arm64": "so",
@@ -206,7 +207,7 @@ def load_bundle(metadata_path, assets_dir, expected_tag):
     return release, validate_downloaded_assets(release, assets_dir)
 
 
-def fetch_release(tag, output_dir, release_repo=CORE_REPOSITORY):
+def fetch_release(tag, output_dir):
     parse_tag(tag)
     output_dir = Path(output_dir)
     if output_dir.exists() and any(output_dir.iterdir()):
@@ -216,7 +217,7 @@ def fetch_release(tag, output_dir, release_repo=CORE_REPOSITORY):
             [
                 "gh",
                 "api",
-                f"repos/{release_repo}/releases/tags/{quote(tag, safe='')}",
+                f"repos/{CORE_REPOSITORY}/releases/tags/{quote(tag, safe='')}",
             ]
         )
     )
@@ -231,7 +232,7 @@ def fetch_release(tag, output_dir, release_repo=CORE_REPOSITORY):
             "download",
             tag,
             "--repo",
-            release_repo,
+            CORE_REPOSITORY,
             "--dir",
             assets_dir,
         ]
@@ -964,7 +965,6 @@ def main(argv=None):
     fetch = commands.add_parser("fetch", help="verify and download a private Release")
     fetch.add_argument("--tag", required=True)
     fetch.add_argument("--output", required=True)
-    fetch.add_argument("--release-repo", default=CORE_REPOSITORY)
     sync = commands.add_parser("sync", help="prepare and open the public sync PR")
     sync.add_argument("--tag", required=True)
     sync.add_argument("--metadata", required=True)
@@ -974,7 +974,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "fetch":
-            fetch_release(args.tag, args.output, args.release_repo)
+            fetch_release(args.tag, args.output)
         else:
             sync_release(
                 args.tag,
