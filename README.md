@@ -97,7 +97,7 @@ Release 仅发布带版本号的原始成品库。现有六个共享库保持不
 
 iOS 对应文件名如 `fqapi_core-1.0.207+212-ios-arm64.a`，链接输入名为 `libfqapi_core.a`，最低系统版本由 `release.json.ios_deployment_target` 统一设置为 iOS 15.0。三个 target 分开构建和发布，真机 ARM64 与模拟器 ARM64 不能混用；需要同时支持两种模拟器架构时，由组装方只合并两份模拟器库。静态库只参与 App 链接，不复制进 App 的运行时资源或 Embed Frameworks。
 
-三个 iOS 构建 job 都先读取公开仓 `release.json.app_commit` 固定的三份 FRB Dart 绑定，再运行 `verify-ios-static`。静态校验核对 archive 的唯一架构、每个 Mach-O 成员的平台和最低系统版本不高于 iOS 15.0、18 个必需 FFI 符号、Rust 与壳侧 FRB codegen 版本／content hash 一致性，并实际把精确 `.a` 以 `-force_load` 与 `-export_dynamic` 链接进对应 `iphoneos`／`iphonesimulator` SDK 的最小可执行探针，确认目标平台、最低版本、SDK 版本、导出符号和动态依赖只来自 `/usr/lib/` 与 `/System/Library/Frameworks/`。证据写入 `metadata.json`，摘要写入 `ios-static-validation.log` 并绑定 SHA-256，随 `.a` 一起上传。
+三个 iOS 构建 job 都先读取公开仓 `release.json.app_commit` 固定的三份 FRB Dart 绑定，再运行 `verify-ios-static`。静态校验核对 archive 的唯一架构、每个 Mach-O 成员的平台和最低系统版本不高于 iOS 15.0、18 个必需 FFI 符号、Rust 与壳侧 FRB codegen 版本／content hash 一致性，并实际把精确 `.a` 以 `-force_load` 与 `-export_dynamic` 链接进对应 `iphoneos`／`iphonesimulator` SDK 的最小可执行探针，确认目标平台、最低版本、SDK 版本、导出符号和动态依赖只来自 `/usr/lib/` 与 `/System/Library/Frameworks/`。证据写入 `metadata.json`，摘要写入 `ios-static-validation.log` 并绑定 SHA-256，随 `.a` 一起上传。默认静态路径中五个 macOS job 都使用 `macos-15`：`macos-x86_64` 与 `ios-sim-x86_64` 在 Apple Silicon 上按显式 Rust target 交叉编译和静态链接；只有手动 `verify_ios_runtime=true` 时，x86 模拟器 job 才切到 `macos-15-intel` 真加载。
 
 **默认 tag 发版不启动模拟器，也不运行 Flutter 宿主。** 手动设置 `verify_ios_runtime=true` 时，两个模拟器 job 才安装固定 Flutter、通过 `simctl` 启动匹配架构的模拟器，并在临时宿主中实际执行 `process()`、FRB 初始化和 `version()`。成功记录与 `ios-validation.log` 写入元数据；组装阶段用 `--require-ios-runtime` 强制要求两份记录分别匹配精确 `.a` 的 SHA256、FRB hash、版本和架构。真机库仍不做真机运行验证。
 
@@ -129,7 +129,7 @@ python3 scripts/build_core.py verify-ios --platform ios-sim-x86_64 \
   --shell /path/to/novel-sound --device X64_SIMULATOR_UDID
 ```
 
-`verify-ios-static` 是默认门禁，不依赖 Flutter；`verify-ios` 是保留的手动真加载选项，执行前必须已有通过静态校验的候选，适合桥接层或绑定变更时使用。模拟器可传 `--device auto`，自动启动该 Mac 上已有的可用 iPhone 模拟器；ARM64 和 Intel 模拟器分别使用对应架构的 Mac。Flutter 版本由 `release.json.ios_smoke_flutter_version` 固定，`--shell` 指向与核心兼容的现有绑定。手动真机验证另需已配对并开启开发者模式的 iPhone、可签名的 Apple 开发团队；使用 Release 模式运行宿主。静态与运行成功记录写入该候选目录的 `metadata.json`，日志分别保留为 `ios-static-validation.log` 与 `ios-validation.log`。进入重验流程前会清除旧的成功记录。
+`verify-ios-static` 是默认门禁，不依赖 Flutter，可在 `macos-15` 上交叉验证 Intel 目标；`verify-ios` 是保留的手动真加载选项，执行前必须已有通过静态校验的候选，适合桥接层或绑定变更时使用。模拟器可传 `--device auto`，自动启动该 Mac 上已有的可用 iPhone 模拟器；ARM64 和 Intel 模拟器分别使用对应架构的 Mac。Flutter 版本由 `release.json.ios_smoke_flutter_version` 固定，`--shell` 指向与核心兼容的现有绑定。手动真机验证另需已配对并开启开发者模式的 iPhone、可签名的 Apple 开发团队；使用 Release 模式运行宿主。静态与运行成功记录写入该候选目录的 `metadata.json`，日志分别保留为 `ios-static-validation.log` 与 `ios-validation.log`。进入重验流程前会清除旧的成功记录。
 
 产物形态、加载符号契约、公开仓接入事项及本次验证边界见 [`docs/ios-core-report.md`](docs/ios-core-report.md)。iOS 不支持运行时「导入核心库」；更换静态核心必须重新构建并签名整个 App。
 
