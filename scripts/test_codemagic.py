@@ -293,7 +293,14 @@ class CodemagicRunnerTests(unittest.TestCase):
             lld_bin = root / "lld/bin"
             llvm_bin.mkdir(parents=True)
             lld_bin.mkdir(parents=True)
-            for tool in ("clang-cl", "llvm-lib"):
+            for tool in (
+                "clang",
+                "clang-cl",
+                "llvm-ar",
+                "llvm-dlltool",
+                "llvm-lib",
+                "llvm-ranlib",
+            ):
                 (llvm_bin / tool).write_text("", encoding="utf-8")
             (lld_bin / "lld-link").write_text("", encoding="utf-8")
             listed = [
@@ -328,7 +335,14 @@ class CodemagicRunnerTests(unittest.TestCase):
             lld_bin = root / "lld/bin"
             llvm_bin.mkdir(parents=True)
             lld_bin.mkdir(parents=True)
-            for tool in ("clang-cl", "llvm-lib"):
+            for tool in (
+                "clang",
+                "clang-cl",
+                "llvm-ar",
+                "llvm-dlltool",
+                "llvm-lib",
+                "llvm-ranlib",
+            ):
                 (llvm_bin / tool).write_text("", encoding="utf-8")
             installed = subprocess.CompletedProcess(
                 [], 0, stdout="20.1.8\n", stderr=""
@@ -345,6 +359,123 @@ class CodemagicRunnerTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(ValueError, "lld@20 did not provide"):
                     run_codemagic.ensure_llvm()
+
+    def test_homebrew_bootstrap_reports_all_missing_tools_together(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            brew = root / "brew"
+            brew.write_text("#!/bin/sh\n", encoding="utf-8")
+            llvm_bin = root / "llvm/bin"
+            lld_bin = root / "lld/bin"
+            llvm_bin.mkdir(parents=True)
+            lld_bin.mkdir(parents=True)
+            listed = subprocess.CompletedProcess(
+                [], 0, stdout="20.1.8\n", stderr=""
+            )
+            with (
+                mock.patch.object(run_codemagic, "LLVM_BIN", llvm_bin),
+                mock.patch.object(run_codemagic, "LLD_BIN", lld_bin),
+                mock.patch.object(
+                    run_codemagic.shutil, "which", return_value=str(brew)
+                ),
+                mock.patch.object(
+                    subprocess, "run", side_effect=[listed, listed]
+                ),
+            ):
+                with self.assertRaises(ValueError) as raised:
+                    run_codemagic.ensure_llvm()
+            detail = str(raised.exception)
+            self.assertIn("llvm@20 did not provide", detail)
+            self.assertIn("llvm-lib", detail)
+            self.assertIn("lld@20 did not provide", detail)
+            self.assertIn("lld-link", detail)
+
+    def test_python_bootstrap_exposes_zig_and_cargo_tool_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            venv = root / "venv"
+            bin_dir = venv / "bin"
+            bin_dir.mkdir(parents=True)
+            for tool in ("python", "python3", "cargo-xwin", "cargo-zigbuild"):
+                (bin_dir / tool).write_text("", encoding="utf-8")
+            with (
+                mock.patch.object(run_codemagic, "VENV", venv),
+                mock.patch.object(
+                    run_codemagic,
+                    "python_tool_versions",
+                    return_value=run_codemagic.PYTHON_TOOLS,
+                ),
+            ):
+                run_codemagic.ensure_python_tools()
+                content = (bin_dir / "zig").read_text(encoding="utf-8")
+                self.assertIn("#!", content.splitlines()[0])
+                self.assertIn(str(bin_dir / "python"), content)
+                self.assertIn('-m ziglang "$@"', content)
+                env = run_codemagic.tool_env()
+            self.assertEqual(
+                env["CARGO_ZIGBUILD_PYTHON_PATH"],
+                str(bin_dir / "python3"),
+            )
+            self.assertEqual(
+                env["CARGO_ZIGBUILD_ZIG_PATH"],
+                str(bin_dir / "zig"),
+            )
+
+    def test_bootstrap_resolution_reports_every_missing_command(self):
+        with (
+            mock.patch.object(
+                run_codemagic,
+                "BOOTSTRAP_COMMANDS",
+                ("zig", "cargo-zigbuild", "lld-link"),
+            ),
+            mock.patch.object(run_codemagic, "PINNED_TOOL_DIRS", {}),
+            mock.patch.object(run_codemagic.shutil, "which", return_value=None),
+        ):
+            with self.assertRaises(ValueError) as raised:
+                run_codemagic.resolve_bootstrap_commands({"PATH": "/unused"})
+        detail = str(raised.exception)
+        for command in ("zig", "cargo-zigbuild", "lld-link"):
+            self.assertIn(command, detail)
+
+    def test_bootstrap_resolution_reports_unexpected_tool_locations(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            actual = root / "actual/zig"
+            expected = root / "expected"
+            with (
+                mock.patch.object(
+                    run_codemagic, "BOOTSTRAP_COMMANDS", ("zig",)
+                ),
+                mock.patch.object(
+                    run_codemagic, "PINNED_TOOL_DIRS", {"zig": expected}
+                ),
+                mock.patch.object(
+                    run_codemagic.shutil,
+                    "which",
+                    return_value=str(actual),
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    ValueError, "Unexpected bootstrap tool locations"
+                ):
+                    run_codemagic.resolve_bootstrap_commands({"PATH": "/unused"})
+
+    def test_bootstrap_probes_continue_after_failures_and_report_all(self):
+        commands = {
+            "zig": ["zig", "version"],
+            "lld_link": ["lld-link", "--version"],
+        }
+        with mock.patch.object(
+            run_codemagic,
+            "run",
+            side_effect=[RuntimeError("zig broken"), RuntimeError("lld broken")],
+        ) as run:
+            with self.assertRaises(ValueError) as raised:
+                run_codemagic.probe_tool_commands({}, commands)
+        self.assertEqual(run.call_count, 2)
+        detail = str(raised.exception)
+        self.assertIn("zig broken", detail)
+        self.assertIn("lld broken", detail)
 
     def test_secret_env_is_captured_before_child_processes(self):
         home = str(Path.home())

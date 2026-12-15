@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -83,6 +84,8 @@ def tool_env(extra=None):
     env["PATH"] = os.pathsep.join(paths + ([existing] if existing else []))
     env.setdefault("RUSTUP_HOME", str(Path.home() / ".rustup"))
     env.setdefault("CARGO_HOME", str(Path.home() / ".cargo"))
+    env["CARGO_ZIGBUILD_PYTHON_PATH"] = str(VENV / "bin" / "python3")
+    env["CARGO_ZIGBUILD_ZIG_PATH"] = str(VENV / "bin" / "zig")
     if extra:
         env.update(extra)
     return env
@@ -423,26 +426,39 @@ def ensure_llvm():
         )
         if listed.returncode != 0 or not listed.stdout.strip():
             run([brew, "install", formula], env=env)
+    missing_tools = {}
     for formula, tools_dir, tools in (
-        ("llvm@20", LLVM_BIN, ("clang-cl", "llvm-lib")),
+        (
+            "llvm@20",
+            LLVM_BIN,
+            (
+                "clang",
+                "clang-cl",
+                "llvm-ar",
+                "llvm-dlltool",
+                "llvm-lib",
+                "llvm-ranlib",
+            ),
+        ),
         ("lld@20", LLD_BIN, ("lld-link",)),
     ):
         for tool in tools:
             if not (tools_dir / tool).is_file():
-                raise ValueError(
-                    f"{formula} did not provide {tools_dir / tool}"
-                )
+                missing_tools.setdefault(formula, []).append(str(tools_dir / tool))
+    if missing_tools:
+        detail = "; ".join(
+            f"{formula} did not provide {', '.join(paths)}"
+            for formula, paths in missing_tools.items()
+        )
+        raise ValueError(detail)
 
 
-def ensure_python_tools():
-    if not (VENV / "bin" / "python").is_file():
-        run([sys.executable, "-m", "venv", str(VENV)])
+def python_tool_versions():
     script = (
         "import importlib.metadata as m, json; "
         "names=('cargo-xwin','cargo-zigbuild','ziglang'); "
         "print(json.dumps({n: m.version(n) for n in names}))"
     )
-    installed = {}
     check = subprocess.run(
         [str(VENV / "bin" / "python"), "-c", script],
         text=True,
@@ -450,8 +466,32 @@ def ensure_python_tools():
         stderr=subprocess.DEVNULL,
         check=False,
     )
-    if check.returncode == 0:
-        installed = json.loads(check.stdout)
+    if check.returncode != 0:
+        return {}
+    return json.loads(check.stdout)
+
+
+def ensure_zig_command():
+    python = VENV / "bin" / "python"
+    python3 = VENV / "bin" / "python3"
+    zig = VENV / "bin" / "zig"
+    missing = [str(path) for path in (python, python3) if not path.is_file()]
+    if missing:
+        raise ValueError(f"Python venv is incomplete: {', '.join(missing)}")
+    zig.write_text(
+        "#!/bin/sh\n"
+        f"exec {shlex.quote(str(python))} -m ziglang \"$@\"\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    zig.chmod(0o755)
+    return zig
+
+
+def ensure_python_tools():
+    if not (VENV / "bin" / "python").is_file():
+        run([sys.executable, "-m", "venv", str(VENV)])
+    installed = python_tool_versions()
     if installed != PYTHON_TOOLS:
         run(
             [
@@ -467,6 +507,254 @@ def ensure_python_tools():
             ],
             env=tool_env(),
         )
+    installed = python_tool_versions()
+    if installed != PYTHON_TOOLS:
+        raise ValueError(f"Unexpected Python tool versions: {installed!r}")
+    missing_commands = [
+        name
+        for name in ("cargo-xwin", "cargo-zigbuild")
+        if not (VENV / "bin" / name).is_file()
+    ]
+    if missing_commands:
+        raise ValueError(
+            "Python tools did not install commands: " + ", ".join(missing_commands)
+        )
+    ensure_zig_command()
+
+
+BOOTSTRAP_COMMANDS = (
+    "brew",
+    "curl",
+    "git",
+    "gh",
+    "xcrun",
+    "xcodebuild",
+    "rustup",
+    "cargo",
+    "rustc",
+    "rustfmt",
+    "cargo-xwin",
+    "cargo-zigbuild",
+    "zig",
+    "clang",
+    "clang-cl",
+    "llvm-ar",
+    "llvm-dlltool",
+    "llvm-lib",
+    "llvm-ranlib",
+    "lld-link",
+    "python3",
+)
+PINNED_TOOL_DIRS = {
+    "cargo-xwin": VENV / "bin",
+    "cargo-zigbuild": VENV / "bin",
+    "zig": VENV / "bin",
+    "python3": VENV / "bin",
+    "clang": LLVM_BIN,
+    "clang-cl": LLVM_BIN,
+    "llvm-ar": LLVM_BIN,
+    "llvm-dlltool": LLVM_BIN,
+    "llvm-lib": LLVM_BIN,
+    "llvm-ranlib": LLVM_BIN,
+    "lld-link": LLD_BIN,
+}
+
+
+def resolve_bootstrap_commands(env):
+    resolved = {}
+    missing = []
+    for command in BOOTSTRAP_COMMANDS:
+        path = shutil.which(command, path=env.get("PATH"))
+        if path is None:
+            missing.append(command)
+        else:
+            resolved[command] = path
+    if missing:
+        raise ValueError(
+            "Bootstrap commands missing from PATH: " + ", ".join(missing)
+        )
+    mismatches = []
+    for command, expected_dir in PINNED_TOOL_DIRS.items():
+        actual_dir = Path(resolved[command]).parent.resolve()
+        if actual_dir != expected_dir.resolve():
+            mismatches.append(
+                f"{command} resolved to {resolved[command]} "
+                f"instead of {expected_dir}"
+            )
+    if mismatches:
+        raise ValueError("Unexpected bootstrap tool locations: " + "; ".join(mismatches))
+    return resolved
+
+
+def first_output_line(output, fallback):
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    return lines[0] if lines else fallback
+
+
+def probe_tool_commands(env, commands):
+    tools = {}
+    failures = []
+    for name, command in commands.items():
+        try:
+            tools[name] = first_output_line(
+                run(command, env=env, capture=True), "available"
+            )
+        except RuntimeError as error:
+            failures.append(f"{name} ({' '.join(command)}): {error}")
+    if failures:
+        raise ValueError(
+            "Bootstrap tool availability checks failed:\n"
+            + "\n".join(f"- {failure}" for failure in failures)
+        )
+    return tools
+
+
+def verify_android_toolchain(env):
+    sdk_value = env.get("ANDROID_HOME") or env.get("ANDROID_SDK_ROOT")
+    if not sdk_value:
+        raise ValueError("ANDROID_HOME or ANDROID_SDK_ROOT is required for Android builds")
+    sdk = Path(sdk_value)
+    ndk = sdk / "ndk" / build_core.META["ndk_version"]
+    properties_path = ndk / "source.properties"
+    properties = (
+        properties_path.read_text(encoding="utf-8")
+        if properties_path.is_file()
+        else ""
+    )
+    expected_revision = re.compile(
+        r"^Pkg.Revision\s*=\s*"
+        + re.escape(build_core.META["ndk_version"])
+        + r"\s*$",
+        re.M,
+    )
+    if not expected_revision.search(properties):
+        raise ValueError(
+            f"Android NDK {build_core.META['ndk_version']} is not installed at {ndk}"
+        )
+    tools_dir, ndk_host = build_core.ndk_tools_dir(ndk, "darwin")
+    api = build_core.META["android_api"]
+    required = {
+        "clang_arm64": tools_dir / f"aarch64-linux-android{api}-clang",
+        "clang_armv7": tools_dir / f"armv7a-linux-androideabi{api}-clang",
+        "llvm_ar": tools_dir / "llvm-ar",
+    }
+    missing = [
+        str(path)
+        for path in required.values()
+        if not path.is_file() or not os.access(path, os.X_OK)
+    ]
+    if missing:
+        raise ValueError(
+            "Android NDK tools missing or not executable: " + ", ".join(missing)
+        )
+    return {
+        "ndk_revision": build_core.META["ndk_version"],
+        "ndk_host": ndk_host,
+        "ndk_clang_arm64": first_output_line(
+            run([required["clang_arm64"], "--version"], env=env, capture=True),
+            "available",
+        ),
+        "ndk_clang_armv7": first_output_line(
+            run([required["clang_armv7"], "--version"], env=env, capture=True),
+            "available",
+        ),
+        "ndk_llvm_ar": first_output_line(
+            run([required["llvm_ar"], "--version"], env=env, capture=True),
+            "available",
+        ),
+    }
+
+
+def verify_bootstrap_toolchain(env, targets):
+    resolved = resolve_bootstrap_commands(env)
+    commands = {
+        "python3": ["python3", "--version"],
+        "brew": ["brew", "--version"],
+        "curl": ["curl", "--version"],
+        "git": ["git", "--version"],
+        "gh": ["gh", "--version"],
+        "xcrun": ["xcrun", "--version"],
+        "xcodebuild": ["xcodebuild", "-version"],
+        "rustup": ["rustup", "--version"],
+        "cargo": ["cargo", "--version"],
+        "rustc": ["rustc", "--version"],
+        "rustfmt": ["rustfmt", "--version"],
+        "clippy": ["cargo", "clippy", "--version"],
+        "cargo_xwin": ["cargo-xwin", "--version"],
+        "cargo_zigbuild": ["cargo-zigbuild", "--version"],
+        "zig": ["zig", "version"],
+        "clang": ["clang", "--version"],
+        "clang_cl": ["clang-cl", "--version"],
+        "llvm_ar": ["llvm-ar", "--version"],
+        "llvm_dlltool": ["llvm-dlltool", "--version"],
+        "llvm_lib": ["llvm-lib", "/?"],
+        "llvm_ranlib": ["llvm-ranlib", "--version"],
+        "lld_link": ["lld-link", "--version"],
+    }
+    tools = probe_tool_commands(env, commands)
+    rustc_verbose = run(["rustc", "--version", "--verbose"], env=env, capture=True)
+    tools["rustc"] = rustc_verbose
+    rustc_first = first_output_line(rustc_verbose, "available")
+    expected_rust = build_core.META["rust_toolchain"]
+    if not rustc_first.startswith(f"rustc {expected_rust} "):
+        raise ValueError(
+            f"Expected rustc {expected_rust}, bootstrap resolved {rustc_first!r}"
+        )
+    if tools["zig"] != PYTHON_TOOLS["ziglang"]:
+        raise ValueError(
+            f"Expected zig {PYTHON_TOOLS['ziglang']}, bootstrap resolved {tools['zig']!r}"
+        )
+    for name, key in (
+        ("cargo_xwin", "cargo-xwin"),
+        ("cargo_zigbuild", "cargo-zigbuild"),
+    ):
+        if PYTHON_TOOLS[key] not in tools[name]:
+            raise ValueError(
+                f"Expected {key} {PYTHON_TOOLS[key]}, bootstrap resolved {tools[name]!r}"
+            )
+    installed_targets = {
+        line.split()[0]
+        for line in run(
+            ["rustup", "target", "list", "--installed"],
+            env=env,
+            capture=True,
+        ).splitlines()
+        if line.strip()
+    }
+    missing_targets = [
+        target for target in targets if target not in installed_targets
+    ]
+    if missing_targets:
+        raise ValueError(
+            "Rust targets missing after bootstrap: " + ", ".join(missing_targets)
+        )
+    host_match = re.search(r"^host: (.+)$", rustc_verbose, re.M)
+    if host_match is None:
+        raise ValueError("rustc did not report its host toolchain")
+    sysroot = Path(
+        run(["rustc", "--print", "sysroot"], env=env, capture=True)
+    )
+    llvm_nm = sysroot / "lib" / "rustlib" / host_match.group(1) / "bin" / "llvm-nm"
+    if not llvm_nm.is_file():
+        raise ValueError(
+            "Rust llvm-tools-preview did not provide llvm-nm: " + str(llvm_nm)
+        )
+    tools["rust_llvm_nm"] = str(llvm_nm)
+    tools["rust_llvm_nm_version"] = first_output_line(
+        run([str(llvm_nm), "--version"], env=env, capture=True), "available"
+    )
+    tools["xcrun_lipo"] = run(["xcrun", "--find", "lipo"], env=env, capture=True)
+    tools["xcrun_otool"] = run(["xcrun", "--find", "otool"], env=env, capture=True)
+    for sdk in ("iphoneos", "iphonesimulator"):
+        tools[f"{sdk}_sdk_path"] = run(
+            ["xcrun", "--sdk", sdk, "--show-sdk-path"], env=env, capture=True
+        )
+        tools[f"{sdk}_sdk_version"] = run(
+            ["xcrun", "--sdk", sdk, "--show-sdk-version"], env=env, capture=True
+        )
+    tools.update(verify_android_toolchain(env))
+    tools["resolved_paths"] = resolved
+    return tools
 
 
 def bootstrap():
@@ -475,14 +763,6 @@ def bootstrap():
     ensure_llvm()
     ensure_python_tools()
     env = tool_env()
-    tools = {
-        "rustup": run(["rustup", "--version"], env=env, capture=True),
-        "cargo_xwin": run(["cargo-xwin", "--version"], env=env, capture=True),
-        "cargo_zigbuild": run(["cargo-zigbuild", "--version"], env=env, capture=True),
-        "zig": run(["zig", "version"], env=env, capture=True),
-        "clang_cl": run(["clang-cl", "--version"], env=env, capture=True),
-        "lld_link": run(["lld-link", "--version"], env=env, capture=True),
-    }
     targets = [target for target, _, _ in build_core.TARGETS.values()]
     run(
         [
@@ -502,7 +782,7 @@ def bootstrap():
         ],
         env=env,
     )
-    tools["rustc"] = run(["rustc", "--version", "--verbose"], env=env, capture=True)
+    tools = verify_bootstrap_toolchain(env, targets)
     return {"machine": machine, "tools": tools}
 
 
