@@ -38,6 +38,29 @@ git push origin core-v1.0.207+212
 
 tag 中的版本必须与 `release.json` 的 `app_version` 完全一致。不为迁移改变公开仓版本，不复用旧 tag 覆盖另一份核心。工作流只有在 Rust 检查及全部平台编译成功后才向本私仓 Release 上传产物；不会向公开仓发包，也不修改公开仓 Release 或正式构建流程。
 
+### 自动同步到 novel-sound
+
+同一 **Build core** 工作流在私有 Release 成功后运行 tag-only 的 `sync-novel-sound` job。它直接依赖 `release`，不使用 `release` 事件触发，因为用默认 `GITHUB_TOKEN` 创建的 Release 不会递归触发另一条工作流。
+
+同步凭据只从本私仓 repository secret `NOVEL_SOUND_SYNC_TOKEN` 读取，并且只放进最终同步步骤的 `GH_TOKEN`。该 fine-grained PAT 仅授权 `ch6vip/novel-sound` 的 `Contents: Read and write`、`Pull requests: Read and write` 与 `Metadata: Read`。下载私仓 Release 仍用当前工作流的只读默认令牌；同步脚本只保留在私仓，公开仓不保存密钥，也不会收到私仓访问令牌。首次启用前由维护者在私仓配置此 secret。重跑失败 job 可以安全续跑，不会因上次已创建分支或 PR 而重复开 PR。
+
+同步 job 的行为：
+
+1. 只接受已发布、非草稿的 `core-v*` Release，下载前核对资产白名单与元数据，下载后逐件核对 GitHub Release 大小与 SHA-256。
+2. 核对本 tag 的 `release.json`、九库文件名、公开 `master` 当前版本与公开 `v*` tag 单调性；旧 Release 不会覆盖较新的公开版本。公开 `lib/src/rust` 目录树和 FRB 版本必须与 `release.json.app_commit` 一致，否则在开 PR 前停止，不携带绑定源码越过这个门。
+3. 只更新九份 `prebuilt/core/` 成品及三个生成式版本载体：`pubspec.yaml`、`lib/services/app_build_info.dart` 和公开仓已有 `scripts/prepare_ios_core.sh` 里的版本/SHA-256 pin。公开仓没有校验清单或 sidecar；该 pin 区块是现有 iOS CI 的版本/哈希门，必须随新成品更新。`rust/`、`native/`、FRB Dart 绑定和工作流不在同步 allow-list 中。
+4. 使用稳定分支 `automation/core-sync-<semver>-build-<build>`。若公开 `master` 已字节级一致，或同一版本已有任意状态 PR，则零改动退出；若另一版本的同步 PR 仍开着，则报错等待维护者处理，不叠加第二张 PR。目标同版本但成品字节不同会被拒绝，避免覆盖已发布版本。
+5. PR 标题包含完整核心版本；正文包含 tag、核心提交、FRB 版本、公开绑定基线、九库大小/SHA-256 与变更说明。将可公开的说明写入 `docs/releases/<version>.md`；缺省只列版本和成品变更，不转发私仓提交标题或 Release 正文。`release.json` 设置 `"prerelease": true` 时发布测试版并注明请勿合并；正式发布时移除该字段。
+6. 只创建待审 PR，不覆盖已存在的分支，不启用自动合并。PR 会触发公开仓现有 Android、iOS、Linux、macOS、Windows 和 Dart CI；保留文件名版本、FRB content hash 与各平台加载/打包检查，正式版等待维护者确认全绿后合并。
+
+本地定向验证：
+
+```sh
+python scripts/test_sync_core_release.py
+```
+
+测试覆盖 Release 资产白名单与哈希、九库替换、旧版本清理、公开版本回退防护、同版本字节漂移、分支/既有 PR 去重、allow-list 变更范围与 token 隔离。
+
 Release 仅发布带版本号的原始成品库。现有六个共享库保持不变；新增三个 iOS 静态库，模拟器须通过精确产物的宿主验证，真机库使用同提交模拟器运行结果作为替代证据：
 
 | 平台 | Rust target | 产物后缀 |
@@ -90,4 +113,4 @@ python3 scripts/build_core.py verify-ios --platform ios-sim-x86_64 \
 gh release download 'core-v1.0.207+212' --repo ch6vip/novel-core --dir downloaded-core
 ```
 
-此仓和 Release 均为 private，下载需要有权限的 GitHub 身份。不要把访问令牌提交到 App 或公开仓。M3 的公开仓取包方案、正式发布切换和 M4 的真机验收均需后续单独确认。
+此仓和 Release 均为 private，下载需要有权限的 GitHub 身份。不要把访问令牌提交到 App 或公开仓。公开仓的正式发布切换、分支保护策略和 M4 的真机验收仍需单独确认。
