@@ -686,7 +686,7 @@ def verify_bootstrap_toolchain(env, targets):
         "clang": ["clang", "--version"],
         "clang_cl": ["clang-cl", "--version"],
         "llvm_ar": ["llvm-ar", "--version"],
-        "llvm_dlltool": ["llvm-dlltool", "--version"],
+        "llvm_dlltool": ["llvm-dlltool", "--help"],
         "llvm_lib": ["llvm-lib", "/?"],
         "llvm_ranlib": ["llvm-ranlib", "--version"],
         "lld_link": ["lld-link", "--version"],
