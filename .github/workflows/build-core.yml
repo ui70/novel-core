@@ -10,6 +10,7 @@ on:
       - '.gitattributes'
       - 'rustfmt.toml'
       - 'release.json'
+      - 'codemagic.yaml'
       - 'scripts/**'
       - '.github/workflows/build-core.yml'
   push:
@@ -22,12 +23,18 @@ on:
       - '.gitattributes'
       - 'rustfmt.toml'
       - 'release.json'
+      - 'codemagic.yaml'
       - 'scripts/**'
       - '.github/workflows/build-core.yml'
   workflow_dispatch:
     inputs:
       validate_release:
-        description: Build all nine libraries and run iOS simulator validation without publishing
+        description: Build all nine libraries and run static iOS SDK/link validation without publishing
+        required: false
+        type: boolean
+        default: false
+      verify_ios_runtime:
+        description: With validate_release, also run Flutter iOS simulator runtime handshakes for bridge or binding changes
         required: false
         type: boolean
         default: false
@@ -56,6 +63,8 @@ jobs:
           workspaces: rust
           key: checks
       - run: python3 scripts/test_sync_core_release.py
+      - run: python3 scripts/test_build_core.py
+      - run: python3 scripts/test_codemagic.py
       - run: python3 scripts/build_core.py checks
 
   build:
@@ -64,7 +73,7 @@ jobs:
     if: >-
       startsWith(github.ref, 'refs/tags/core-v') ||
       (github.event_name == 'workflow_dispatch' && inputs.validate_release)
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runtime_runner && github.event_name == 'workflow_dispatch' && inputs.verify_ios_runtime && matrix.runtime_runner || matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -82,13 +91,14 @@ jobs:
           - platform: macos-arm64
             runner: macos-15
           - platform: macos-x86_64
-            runner: macos-15-intel
+            runner: macos-15
           - platform: ios-arm64
             runner: macos-15
           - platform: ios-sim-arm64
             runner: macos-15
           - platform: ios-sim-x86_64
-            runner: macos-15-intel
+            runner: macos-15
+            runtime_runner: macos-15-intel
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -100,8 +110,8 @@ jobs:
           workspaces: rust
           key: ${{ matrix.platform }}
       - run: ${{ matrix.python || 'python3' }} scripts/build_core.py build --platform ${{ matrix.platform }}
-      - name: Read iOS host inputs
-        if: startsWith(matrix.platform, 'ios-sim-')
+      - name: Read iOS host and binding inputs
+        if: startsWith(matrix.platform, 'ios-')
         id: ios-host
         run: |
           python3 - <<'PY'
@@ -113,7 +123,7 @@ jobs:
                   output.write(f'{key}={metadata[key]}\n')
           PY
       - name: Read the shell's pinned FRB bindings
-        if: startsWith(matrix.platform, 'ios-sim-')
+        if: startsWith(matrix.platform, 'ios-')
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ steps.ios-host.outputs.app_repository }}
@@ -121,15 +131,18 @@ jobs:
           path: .ios-shell
           sparse-checkout: lib/src/rust
           persist-credentials: false
+      - name: Verify iOS archive statically against the SDK and bindings
+        if: startsWith(matrix.platform, 'ios-')
+        run: python3 scripts/build_core.py verify-ios-static --platform ${{ matrix.platform }} --shell .ios-shell
       - name: Restore the pinned Flutter host toolchain
-        if: startsWith(matrix.platform, 'ios-sim-')
+        if: startsWith(matrix.platform, 'ios-sim-') && github.event_name == 'workflow_dispatch' && inputs.verify_ios_runtime
         id: flutter-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/flutter
           key: flutter-${{ runner.os }}-${{ runner.arch }}-${{ steps.ios-host.outputs.ios_smoke_flutter_version }}
       - name: Install the pinned Flutter host toolchain
-        if: startsWith(matrix.platform, 'ios-sim-') && steps.flutter-cache.outputs.cache-hit != 'true'
+        if: startsWith(matrix.platform, 'ios-sim-') && github.event_name == 'workflow_dispatch' && inputs.verify_ios_runtime && steps.flutter-cache.outputs.cache-hit != 'true'
         env:
           FLUTTER_VERSION: ${{ steps.ios-host.outputs.ios_smoke_flutter_version }}
         run: |
@@ -137,12 +150,12 @@ jobs:
           "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
           "$RUNNER_TEMP/flutter/bin/flutter" precache --ios
       - name: Enable the pinned Flutter host toolchain
-        if: startsWith(matrix.platform, 'ios-sim-')
+        if: startsWith(matrix.platform, 'ios-sim-') && github.event_name == 'workflow_dispatch' && inputs.verify_ios_runtime
         run: |
           "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
-      - name: Run the exact archive in an iOS simulator
-        if: startsWith(matrix.platform, 'ios-sim-')
+      - name: Run manual iOS simulator runtime handshake
+        if: startsWith(matrix.platform, 'ios-sim-') && github.event_name == 'workflow_dispatch' && inputs.verify_ios_runtime
         run: python3 scripts/build_core.py verify-ios --platform ${{ matrix.platform }} --shell .ios-shell --device auto
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() }}
@@ -153,7 +166,7 @@ jobs:
           retention-days: 14
 
   assemble:
-    name: Validate Release assembly
+    name: Validate iOS static checks and Release assembly
     needs: build
     if: >-
       startsWith(github.ref, 'refs/tags/core-v') ||
@@ -169,7 +182,15 @@ jobs:
           persist-credentials: false
       - name: Download libraries and their validation records from this run
         run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'core-*' --dir incoming
-      - run: python3 scripts/build_core.py assemble
+      - name: Assemble and validate all nine libraries
+        env:
+          REQUIRE_IOS_RUNTIME: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_ios_runtime }}
+        run: |
+          args=()
+          if [ "$REQUIRE_IOS_RUNTIME" = "true" ]; then
+            args+=(--require-ios-runtime)
+          fi
+          python3 scripts/build_core.py assemble "${args[@]}"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: assembly-verification

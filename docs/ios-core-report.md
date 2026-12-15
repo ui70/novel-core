@@ -2,9 +2,9 @@
 
 日期：2026-12-06。核心基线 `aaebcc59eb10610c52ab309787263928891e16ee`。本轮在私有 novel-core 分支接通 Apple 构建和模拟器验证，通过 PR 跟进 CI，停在合并和 Release 发布之前。公开 novel-sound 仅由 CI 读取 `release.json.app_commit` 的三份 FRB Dart 绑定，没有修改公开仓。
 
-本机为 Windows，真实 Apple 编译和运行均交给 GitHub macOS runner。验收以 PR 当前提交的完整 CI、可下载产物和运行日志为准；本地静态分析不能作为 iOS 成功证据。
+本机为 Windows，真实 Apple 编译、静态 SDK 链接以及手动真加载均交给 GitHub macOS runner。验收以 PR 当前提交的完整 CI、可下载产物和验证日志为准；本机单元测试只覆盖解析、门控与证据校验逻辑。
 
-> 2026-12-16 成本调整：日常 PR 与 `push main` 现只运行 `Rust checks`；下文九平台构建、模拟器验证和组装现由 `core-v*` tag 或 `workflow_dispatch` 的 `validate_release=true` 显式预检执行。模拟器验证的产出门槛与产物不变。
+> 2026-12-16 成本调整：日常 PR 与 `push main` 只运行 `Rust checks`；九平台构建、iOS 静态校验和组装只在 `core-v*` tag 或 `workflow_dispatch` 的 `validate_release=true` 显式预检执行。默认发版不再启动模拟器或安装 Flutter，改为精确 archive 的 Mach-O／SDK 链接静态校验；模拟器真加载保留为 `validate_release=true` 加 `verify_ios_runtime=true` 的手动选项，桥接层或绑定变化时使用。九平台产物及发布链路不变。
 
 ## 1. 产物形态与文件清单
 
@@ -16,9 +16,9 @@
 | `core-ios-sim-arm64` | `aarch64-apple-ios-sim` | `fqapi_core-1.0.207+212-ios-sim-arm64.a` |
 | `core-ios-sim-x86_64` | `x86_64-apple-ios` | `fqapi_core-1.0.207+212-ios-sim-x86_64.a` |
 
-三个 target 复用现有 iOS 条件编译和 C 实现。额外成本是三次编译、两个模拟器宿主运行；ARM64 使用 `macos-15`，Intel 模拟器使用 `macos-15-intel`。真机和模拟器 ARM64 的 Mach-O 平台不同，不能互换或合并。两种模拟器分别发布，组装方可只合并两份模拟器 `.a`。
+三个 target 复用现有 iOS 条件编译和 C 实现。默认成本是三次编译加三次静态 SDK／链接校验；仅手动选择真加载时才增加两个 Flutter 模拟器宿主。默认五个 macOS job 均使用 `macos-15`（Apple Silicon）：`macos-x86_64` 与 `ios-sim-x86_64` 通过显式 Cargo target 和 Xcode `--target` 交叉编译、链接；只有手动 x86 模拟器真加载仍使用 `macos-15-intel`。真机和模拟器 ARM64 的 Mach-O 平台不同，不能互换或合并。两种模拟器分别发布，组装方可只合并两份模拟器 `.a`。
 
-候选位于 `dist/<平台键>/`，内部 `metadata.json` 绑定源码提交、Rust 树、App 版本、target、库 SHA256、大小、工具链与架构/符号检查。模拟器另附成功握手记录及 `ios-validation.log`。未来 Release 仍只上传九个原始成品库，内部元数据和日志不进入 Release。本轮不创建或发布 Release。
+候选位于 `dist/<平台键>/`，内部 `metadata.json` 绑定源码提交、Rust 树、App 版本、target、库 SHA256、大小、工具链与静态校验证据，并附 `ios-static-validation.log`。手动真加载时再写入成功握手记录及 `ios-validation.log`。Release 仍只上传九个原始成品库，内部元数据和日志不进入 Release。
 
 ## 2. 加载与符号契约
 
@@ -32,13 +32,13 @@
 
 ## 3. CI 真实路径与组装护栏
 
-1. PR、main 和手动工作流构建九个平台。PR 检出实际 head SHA，使产物元数据与被检查提交一致。三个 iOS target 使用 `cargo rustc --lib --crate-type staticlib`，随后用 `lipo`、Rust 同版本 `llvm-nm`、`otool` 检查架构、必需符号及 iOS/模拟器平台。Rust 标准库 archive 成员含有 LLVM 23 bitcode，Xcode 16 自带的 `nm` 不能解析，因此通过固定工具链的 `llvm-tools-preview` 做完整符号检查；原有 LTO 优化、必需符号断言和 Xcode 真实宿主链接均保留。
-2. 两个模拟器 job 分别读取公开仓固定提交中的 `lib/src/rust`，安装固定 Flutter，启动 runner 已有且架构匹配的 iPhone 模拟器。临时 Flutter 宿主只链接本 job 刚生成的精确 `.a`，复用公开仓绑定执行 `ExternalLibrary.process()`、`RustLib.init()` 和真实 `version()`。成功结果与候选 SHA256、设备信息、绑定哈希和日志哈希一起写入元数据。
-3. 库、元数据和日志在同一 CI artifact 内传递。`Validate Release assembly` 每次下载本次 run 的九个 `core-*` artifact，核对身份和校验值，再实际组装，不调用发布命令。
-4. 组装和发布入口均要求两个模拟器运行记录匹配各自 `.a` SHA256、FRB hash、版本、架构和模拟器设备身份，同时检查固定的壳侧提交、Flutter 版本、三份绑定哈希字段和下载后运行日志的 SHA256。真机库须通过自身编译/符号检查，并与两个模拟器具有同一源码提交、Rust 树、App 版本和部署下限。缺记录、错哈希或不同源码会停止整批组装/发布。
-5. 组装另上传 `assembly-verification`，其中 `assembly-metadata.json` 记录九库 SHA256、两个模拟器运行记录，以及真机的 `simulator-same-source` 替代证据，明确 `physical_device_runtime_verified: false`。tag Release 重新读取同批 artifact 并重复检查，只有 tag 事件可进入发布 job。本轮只运行 PR，不创建 tag。
+1. PR、main 只运行 `Rust checks`。exact `core-v*` tag 或手动 `validate_release=true` 才构建九平台；PR 检出实际 head SHA，产物元数据因此绑定被检查提交。
+2. 三个 iOS target 使用 `cargo rustc --lib --crate-type staticlib`。`verify-ios-static` 随后读取公开仓 `release.json.app_commit` 固定的三份 Dart 绑定，并检查：archive 只有预期架构；每个 Mach-O 成员的平台匹配目标且最低系统版本不高于 iOS 15.0；18 个 FFI 符号均有定义；Rust 与壳侧 FRB codegen 版本和 content hash 一致；精确 `.a` 以实际 App 的 `-force_load`／导出标志链接进对应 `iphoneos` 或 `iphonesimulator` SDK 的最小可执行探针，链接后导出符号仍存在，最低系统版本和 SDK 版本精确匹配，动态依赖仅限 `/usr/lib/` 与 `/System/Library/Frameworks/`。Rust 标准库 archive 成员含有 LLVM 23 bitcode，符号检查继续使用固定工具链的 `llvm-tools-preview`，不用 Xcode 自带 `nm`。
+3. 默认路径到此结束，不安装 Flutter、不启动模拟器。静态证据写入 `metadata.json` 和 `ios-static-validation.log`，并与库一起进入 CI artifact。静态检查能拦住错误架构／平台、过高最低系统版本、缺失或重复符号、FRB 绑定漂移、未解析的 SDK 依赖、非系统 dylib、静态链接失败，以及源提交或日志哈希漂移。
+4. 手动选择 `verify_ios_runtime=true` 时，两个模拟器 job 额外安装固定 Flutter、启动匹配架构的 iPhone 模拟器，并用临时宿主对精确 `.a` 执行 `ExternalLibrary.process()`、`RustLib.init()` 和真实 `version()`；成功记录写入 `ios-validation.log` 与元数据。组装用 `--require-ios-runtime` 强制要求两份运行记录，缺任一记录即失败。
+5. `assemble` 和 `publish` 始终核对九库身份、大小与 SHA-256，要求三个 iOS 库具有同一源码提交、Rust 树、App 版本和部署下限，且各自的静态证据和日志哈希有效；若存在运行记录，也继续核对设备、FRB hash、版本、架构、Flutter 版本和绑定哈希。`assembly-verification` 记录静态证据、手动运行的 `runtime_verified` 状态及 `physical_device_runtime_verified: false`；tag Release 重读同批 artifact 并复核，只有 tag 事件可发布。
 
-**真机库仅完成编译与符号检查，运行验证由模拟器同源代码代替。** 这是本轮明确接受的 CI 边界，不代表 iPhone 已加载真机 `.a`，也不能验证真机签名、输入输出、媒体播放或完整 App 启动。
+**默认静态校验不能证明 `DynamicLibrary.process()` 完成符号解析、FRB 运行时初始化成功或 `version()` 实际执行，也不覆盖模拟器 ABI 回归；这些由手动真加载选项保留。** 真机库仍没有真机运行验收，静态链接也不能验证真机签名、设备行为、媒体播放或完整 App 启动。
 
 ## 4. 壳侧接入事项（本次未执行）
 
@@ -51,6 +51,6 @@
 
 **iOS 不支持运行时「导入核心库」。** `.a` 必须在构建时链接，不能在启动后替换主二进制中的实现。更新核心需重新链接、签名并分发整个 App；随 App 签名的 framework 也不等于可导入任意下载的核心。
 
-未覆盖：真机宿主运行、公开仓完整 iOS App、真机签名/分发、媒体播放和其他业务验收。本轮不合并 PR、不发 Release、不动公开仓，不复用旧版本 tag 补传 iOS 文件。
+未覆盖：真机宿主运行、公开仓完整 iOS App、真机签名/分发、媒体播放和其他业务验收。
 
-提交前排除 `dist/`、临时宿主、下载目录和 Python 缓存，只提交实现与文档。未新增测试文件或用例，Rust 既有检查由 PR CI 执行。
+提交前排除 `dist/`、临时宿主、下载目录和 Python 缓存。2026-12-16 的静态校验调整新增 `scripts/test_build_core.py`，覆盖 Mach-O 版本与平台解析、系统依赖白名单、FRB 绑定一致性、SDK 链接命令、证据防篡改、手动运行门控和九平台／发布链路契约。

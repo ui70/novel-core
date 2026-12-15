@@ -1,0 +1,76 @@
+workflows:
+  core-validation:
+    name: Core validation (nine platforms, no publish)
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: "26.3"
+      vars:
+        ANDROID_HOME: /usr/local/share/android-sdk
+        ANDROID_SDK_ROOT: /usr/local/share/android-sdk
+        CORE_CODEMAGIC_WORKFLOW: core-validation
+    cache:
+      cache_paths:
+        - ~/.cargo/registry
+        - ~/.cargo/git
+    scripts:
+      - name: Validate Codemagic source commit
+        script: python3 scripts/run_codemagic.py preflight
+      - name: Bootstrap Rust and cross-compile tools
+        script: python3 scripts/run_codemagic.py bootstrap
+      - name: Run Rust and release checks
+        script: python3 scripts/run_codemagic.py checks
+      - name: Fetch pinned iOS bindings
+        script: python3 scripts/run_codemagic.py fetch-shell
+      - name: Build nine platforms and assemble
+        script: python3 scripts/run_codemagic.py build
+      - name: Write build report
+        script: python3 scripts/run_codemagic.py summarize
+    artifacts:
+      - release-assets/*
+      - assembly-metadata.json
+      - codemagic-report.json
+      - dist/*/metadata.json
+      - dist/*/ios-static-validation.log
+
+  core-release:
+    name: Core release and novel-sound sync
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    inputs:
+      release_tag:
+        description: Exact core-v* tag whose commit must match this build
+        type: string
+    environment:
+      xcode: "26.3"
+      groups:
+        - novel_core_release_credentials
+      vars:
+        ANDROID_HOME: /usr/local/share/android-sdk
+        ANDROID_SDK_ROOT: /usr/local/share/android-sdk
+        CORE_CODEMAGIC_WORKFLOW: core-release
+    cache:
+      cache_paths:
+        - ~/.cargo/registry
+        - ~/.cargo/git
+    scripts:
+      - name: Validate release request and credentials
+        script: python3 scripts/run_codemagic.py preflight --tag "${{ inputs.release_tag }}"
+      - name: Bootstrap Rust and cross-compile tools
+        script: python3 scripts/run_codemagic.py bootstrap
+      - name: Run Rust and release checks
+        script: python3 scripts/run_codemagic.py checks
+      - name: Fetch pinned iOS bindings
+        script: python3 scripts/run_codemagic.py fetch-shell
+      - name: Build nine platforms and assemble
+        script: python3 scripts/run_codemagic.py build
+      - name: Publish GitHub Release and open novel-sound PR
+        script: python3 scripts/run_codemagic.py publish --tag "${{ inputs.release_tag }}"
+      - name: Write release report
+        script: python3 scripts/run_codemagic.py summarize
+    artifacts:
+      - release-assets/*
+      - assembly-metadata.json
+      - codemagic-report.json
+      - dist/*/metadata.json
+      - dist/*/ios-static-validation.log
