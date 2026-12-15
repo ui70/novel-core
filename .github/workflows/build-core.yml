@@ -11,6 +11,7 @@ on:
       - '.gitattributes'
       - 'rustfmt.toml'
       - 'release.json'
+      - 'codemagic.yaml'
       - 'scripts/**'
       - '.github/workflows/build-core.yml'
   push:
@@ -24,6 +25,7 @@ on:
       - '.gitattributes'
       - 'rustfmt.toml'
       - 'release.json'
+      - 'codemagic.yaml'
       - 'scripts/**'
       - '.github/workflows/build-core.yml'
   workflow_dispatch:
@@ -64,6 +66,7 @@ jobs:
           key: checks
       - run: python3 scripts/test_sync_core_release.py
       - run: python3 scripts/test_build_core.py
+      - run: python3 scripts/test_codemagic.py
       - run: python3 scripts/build_core.py checks
 
   build:

@@ -31,6 +31,11 @@ Rust 检查沿用公开仓的边界：全部已跟踪手写 `.rs` 参与 rustfmt
 
 GitHub Actions 的 **Build core** 工作流负责构建。PR 和推送 `main` 只在 `rust/`、`native/`、`release.json`、`scripts/` 及其他核心构建输入变化时运行 `Rust checks`；同一 PR 的新提交会取消旧运行。默认手动运行也只执行检查。九平台编译、iOS 静态验证和 Release 组装只在 `core-v*` tag 或显式手动预检时运行；PR 不构建平台产物、不发布。发布使用当前 App 完整版本对应的 tag，例如：
 
+Codemagic 提供仅手动触发的免费 M2 备选路径，同样覆盖九平台构建、iOS 静态校验、Release
+和 `novel-sound` 同步 PR；它不会自动监听 PR/push/tag，也不会替代或删除本节的 GitHub
+Actions 工作流。连接仓库、配置 secret 变量组、成本约束和精确 tag 的 REST 启动步骤见
+[`docs/codemagic.md`](docs/codemagic.md)。
+
 ```sh
 git tag core-v1.0.207+212
 git push origin core-v1.0.207+212
@@ -75,6 +80,7 @@ gh workflow run build-core.yml --ref <branch> \
 ```sh
 python scripts/test_sync_core_release.py
 python scripts/test_build_core.py
+python scripts/test_codemagic.py
 ```
 
 测试覆盖 Release 资产白名单与哈希、九库替换、旧版本清理、公开版本回退防护、同版本字节漂移、分支/既有 PR 去重、allow-list 变更范围、仓库身份/别名/可见性、token 隔离，以及 iOS Mach-O／SDK 链接静态校验、手动运行记录和 workflow 门控。
