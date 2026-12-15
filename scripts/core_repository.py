@@ -5,7 +5,7 @@ import os
 import subprocess
 
 
-CORE_REPOSITORY = "ui70/novel-core"
+CORE_REPOSITORY = "ch6vip/novel-core"
 CORE_REPOSITORY_ID = 1476369233
 
 

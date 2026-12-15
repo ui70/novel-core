@@ -40,7 +40,7 @@ tag 中的版本必须与 `release.json` 的 `app_version` 完全一致。不为
 
 ### 自动同步到 novel-sound
 
-核心仓已迁至 `ui70/novel-core`（ID `1476369233`），目标仍为 `ch6vip/novel-sound`。发布和同步前均向 GitHub 核验当前仓名、ID 和私有状态。公开状态允许构建，但会阻止发布和跨仓同步。恢复私有后，确认同步密钥仍已配置，再在原 tag 的运行页重跑失败任务；不要移动已推送的 tag。
+核心仓为 `ch6vip/novel-core`（ID `1476369233`），目标为 `ch6vip/novel-sound`。发布和同步前均向 GitHub 核验当前仓名、ID 和私有状态。公开状态允许构建，但会阻止发布和跨仓同步。仅可见性变动时，恢复私有并确认同步密钥仍已配置后，可重跑失败任务；若仓名改变，须更新仓名校验并发新 tag，不要移动已推送的 tag。
 
 同一 **Build core** 工作流在私有 Release 成功后运行 tag-only 的 `sync-novel-sound` job。它直接依赖 `release`，不使用 `release` 事件触发，因为用默认 `GITHUB_TOKEN` 创建的 Release 不会递归触发另一条工作流。
 

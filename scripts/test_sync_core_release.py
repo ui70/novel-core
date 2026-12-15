@@ -572,14 +572,14 @@ class SyncFlowTests(unittest.TestCase):
 
 class WorkflowContractTests(unittest.TestCase):
     def test_release_requires_private_transferred_repository(self):
-        repo = "ui70/novel-core"
+        repo = "ch6vip/novel-core"
         details = {"id": 1476369233, "full_name": repo, "private": True}
         self.assertEqual(sync.CORE_REPOSITORY, repo)
         with (mock.patch.dict(core_repository.os.environ, GITHUB_REPOSITORY=repo),
               mock.patch.object(subprocess, "check_output") as query):
             query.return_value = json.dumps(details)
             self.assertEqual(core_repository.require_private_core(), repo)
-            query.assert_called_once_with(["gh", "api", "repos/ui70/novel-core"])
+            query.assert_called_once_with(["gh", "api", "repos/ch6vip/novel-core"])
             for change in ({"private": False}, {"id": 1}, {"full_name": "other/novel-core"}):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     query.return_value = json.dumps(details | change)
