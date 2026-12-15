@@ -1,5 +1,6 @@
 // The desktop player receives clear bytes over a per-player loopback capability.
 // Keys and original URLs stay inside the process; no decrypted movie is written.
+use crate::cenc::{CencStream, MediaSource};
 use crate::desktop_fetch::{
     fetch_known_range, fetch_range, shared_client, with_retries, FetchError, OpenError,
     CHUNK_TIMEOUT, PROBE_TIMEOUT,
@@ -7,7 +8,7 @@ use crate::desktop_fetch::{
 use serde::Deserialize;
 use std::{
     collections::HashMap,
-    ffi::{c_char, c_void, CStr, CString},
+    ffi::{c_char, CStr, CString},
     fs::File,
     io::{Read, Seek, SeekFrom, Write},
     net::{Shutdown, TcpListener, TcpStream},
@@ -19,32 +20,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-
-#[repr(C)]
-struct SpError {
-    code: i32,
-    message: [c_char; 192],
-}
-#[repr(C)]
-struct SpIo {
-    user: *mut c_void,
-    size: extern "C" fn(*mut c_void) -> i64,
-    read_at: extern "C" fn(*mut c_void, u64, *mut u8, usize) -> isize,
-    cancel: extern "C" fn(*mut c_void),
-    close: extern "C" fn(*mut c_void),
-}
-unsafe extern "C" {
-    fn sp_stream_open(io: *const SpIo, key: *const u8, error: *mut SpError) -> *mut c_void;
-    fn sp_stream_read(
-        stream: *mut c_void,
-        buffer: *mut u8,
-        length: usize,
-        error: *mut SpError,
-    ) -> isize;
-    fn sp_stream_seek(stream: *mut c_void, position: i64, error: *mut SpError) -> i64;
-    fn sp_stream_size(stream: *const c_void) -> i64;
-    fn sp_stream_close(stream: *mut c_void);
-}
 
 struct Source {
     file: Option<File>,
@@ -145,68 +120,33 @@ impl Source {
         Ok(count)
     }
 }
-extern "C" fn io_size(user: *mut c_void) -> i64 {
-    unsafe { (*(user as *mut Source)).size as i64 }
-}
-extern "C" fn io_read(user: *mut c_void, offset: u64, buffer: *mut u8, length: usize) -> isize {
-    std::panic::catch_unwind(|| unsafe {
-        let source = &mut *(user as *mut Source);
-        source
-            .read_at(offset, std::slice::from_raw_parts_mut(buffer, length))
-            .map(|n| n as isize)
-            .unwrap_or(-1)
-    })
-    .unwrap_or(-1)
-}
-// sp_stream calls this on every seek to abandon the old position, so it must
-// not end the source; closing the session sets `Source::cancelled` instead.
-extern "C" fn io_cancel(_: *mut c_void) {}
-extern "C" fn io_close(user: *mut c_void) {
-    unsafe {
-        drop(Box::from_raw(user as *mut Source));
+impl MediaSource for Source {
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, ()> {
+        Source::read_at(self, offset, buf)
+    }
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
     }
 }
 
 enum Reader {
     Clear(Box<Source>),
-    Encrypted(*mut c_void),
-}
-// Every operation, including Drop, is protected by the session mutex.
-unsafe impl Send for Reader {}
-impl Drop for Reader {
-    fn drop(&mut self) {
-        if let Self::Encrypted(stream) = self {
-            unsafe {
-                sp_stream_close(*stream);
-            }
-        }
-    }
+    Encrypted(Box<CencStream<Source>>),
 }
 impl Reader {
     fn size(&self) -> u64 {
         match self {
             Self::Clear(source) => source.size,
-            Self::Encrypted(stream) => unsafe { sp_stream_size(*stream) as u64 },
+            Self::Encrypted(stream) => stream.size(),
         }
     }
     fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<usize, ()> {
         match self {
             Self::Clear(source) => source.read_at(offset, bytes),
-            Self::Encrypted(stream) => unsafe {
-                let mut error = SpError {
-                    code: 0,
-                    message: [0; 192],
-                };
-                if sp_stream_seek(*stream, offset as i64, &mut error) < 0 {
-                    return Err(());
-                }
-                let n = sp_stream_read(*stream, bytes.as_mut_ptr(), bytes.len(), &mut error);
-                if n < 0 {
-                    Err(())
-                } else {
-                    Ok(n as usize)
-                }
-            },
+            Self::Encrypted(stream) => stream.read_at(offset, bytes),
         }
     }
 }
@@ -430,35 +370,23 @@ fn open(request: OpenRequest) -> Result<serde_json::Value, OpenError> {
     let reader = if request.key.is_empty() {
         Reader::Clear(source)
     } else {
-        let key =
-            hex::decode(&request.key).map_err(|_| OpenError::new("媒体密钥无效", "decrypt"))?;
-        if key.len() != 16 {
-            return Err(OpenError::new("媒体密钥无效", "decrypt"));
-        }
-        let user = Box::into_raw(source) as *mut c_void;
-        let io = SpIo {
-            user,
-            size: io_size,
-            read_at: io_read,
-            cancel: io_cancel,
-            close: io_close,
+        let key: [u8; 16] = hex::decode(&request.key)
+            .ok()
+            .and_then(|k| k.try_into().ok())
+            .ok_or_else(|| OpenError::new("媒体密钥无效", "decrypt"))?;
+        let stream = match CencStream::open(*source, key) {
+            Ok(stream) => stream,
+            Err(_) => {
+                // The header is read through the network source: a failed read
+                // there is a network problem, not a broken file.
+                let fetch = last_error.lock().ok().and_then(|last| *last);
+                return Err(match fetch {
+                    Some(error) => OpenError::fetch(error),
+                    None => OpenError::new("无法打开加密媒体，请重试或切换清晰度", "decrypt"),
+                });
+            }
         };
-        let mut error = SpError {
-            code: 0,
-            message: [0; 192],
-        };
-        let stream = unsafe { sp_stream_open(&io, key.as_ptr(), &mut error) };
-        if stream.is_null() {
-            io_close(user);
-            // The header is read through the network source: a failed read
-            // there is a network problem, not a broken file.
-            let fetch = last_error.lock().ok().and_then(|last| *last);
-            return Err(match fetch {
-                Some(error) => OpenError::fetch(error),
-                None => OpenError::new("无法打开加密媒体，请重试或切换清晰度", "decrypt"),
-            });
-        }
-        Reader::Encrypted(stream)
+        Reader::Encrypted(Box::new(stream))
     };
     let local = |message| move |_| OpenError::new(message, "other");
     let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(local("无法打开本机媒体端口"))?;
@@ -569,6 +497,7 @@ pub unsafe extern "C" fn fq_desktop_media_free(value: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn range_contract() {
         assert_eq!(parse_range(None, 100), Ok((0, 99, false)));
@@ -578,5 +507,222 @@ mod tests {
         for bad in ["bytes=100-", "bytes=9-2", "bytes=0-1,4-5", "bytes=-0"] {
             assert!(parse_range(Some(bad), 100).is_err());
         }
+    }
+
+    fn mp4_box(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        out.extend_from_slice(typ);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn build_cenc_mp4(
+        key: &[u8; 16],
+        samples: &[&[u8]],
+        clear_head: Option<u16>,
+    ) -> (Vec<u8>, usize) {
+        use aes::cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit};
+        let cipher = aes::Aes128::new_from_slice(key).unwrap();
+        let ctr_xor = |iv: &[u8; 8], data: &mut [u8]| {
+            let mut counter = [0u8; 16];
+            counter[..8].copy_from_slice(iv);
+            for (blk_idx, chunk) in data.chunks_mut(16).enumerate() {
+                counter[8..16].copy_from_slice(&(blk_idx as u64).to_be_bytes());
+                let mut ks = GenericArray::clone_from_slice(&counter);
+                cipher.encrypt_block(&mut ks);
+                for (b, k) in chunk.iter_mut().zip(ks.iter()) {
+                    *b ^= *k;
+                }
+            }
+        };
+
+        let mut mdat_payload = Vec::new();
+        let mut senc_payload = Vec::new();
+        let flags: u32 = if clear_head.is_some() { 2 } else { 0 };
+        senc_payload.extend_from_slice(&flags.to_be_bytes());
+        senc_payload.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+        let mut stsz_payload = vec![0u8; 8];
+        stsz_payload.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+
+        for (i, sample) in samples.iter().enumerate() {
+            let iv = [0x10 + i as u8; 8];
+            let mut buf = sample.to_vec();
+            senc_payload.extend_from_slice(&iv);
+            if let Some(head) = clear_head {
+                let enc_len = buf.len() - head as usize;
+                ctr_xor(&iv, &mut buf[head as usize..]);
+                senc_payload.extend_from_slice(&1u16.to_be_bytes());
+                senc_payload.extend_from_slice(&head.to_be_bytes());
+                senc_payload.extend_from_slice(&(enc_len as u32).to_be_bytes());
+            } else {
+                ctr_xor(&iv, &mut buf);
+            }
+            stsz_payload.extend_from_slice(&(buf.len() as u32).to_be_bytes());
+            mdat_payload.extend_from_slice(&buf);
+        }
+
+        let mut tenc = vec![0u8; 24];
+        tenc[6] = 1;
+        tenc[7] = 8;
+        tenc[8..24].copy_from_slice(&[0xAB; 16]);
+        let schi = mp4_box(b"schi", &mp4_box(b"tenc", &tenc));
+        let mut schm_body = Vec::new();
+        schm_body.extend_from_slice(&0u32.to_be_bytes());
+        schm_body.extend_from_slice(b"cenc");
+        schm_body.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        let sinf = mp4_box(
+            b"sinf",
+            &[
+                mp4_box(b"frma", b"hvc1"),
+                mp4_box(b"schm", &schm_body),
+                schi,
+            ]
+            .concat(),
+        );
+        let mut encv_body = vec![0u8; 78];
+        encv_body[6..8].copy_from_slice(&1u16.to_be_bytes());
+        encv_body.extend_from_slice(&sinf);
+        let encv = mp4_box(b"encv", &encv_body);
+        let mut stsd_body = vec![0u8; 4];
+        stsd_body.extend_from_slice(&1u32.to_be_bytes());
+        stsd_body.extend_from_slice(&encv);
+        let stsd = mp4_box(b"stsd", &stsd_body);
+
+        let stsz = mp4_box(b"stsz", &stsz_payload);
+        let mut stsc_body = vec![0u8; 4];
+        stsc_body.extend_from_slice(&1u32.to_be_bytes());
+        stsc_body.extend_from_slice(&1u32.to_be_bytes());
+        stsc_body.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+        stsc_body.extend_from_slice(&1u32.to_be_bytes());
+        let stsc = mp4_box(b"stsc", &stsc_body);
+        let senc = mp4_box(b"senc", &senc_payload);
+
+        let url_box = mp4_box(b"url ", &1u32.to_be_bytes());
+        let mut dref_body = vec![0u8; 4];
+        dref_body.extend_from_slice(&1u32.to_be_bytes());
+        dref_body.extend_from_slice(&url_box);
+        let dinf = mp4_box(b"dinf", &mp4_box(b"dref", &dref_body));
+
+        let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom");
+        let make_moov = |mdat_data_off: u32| {
+            let mut stco_body = vec![0u8; 4];
+            stco_body.extend_from_slice(&1u32.to_be_bytes());
+            stco_body.extend_from_slice(&mdat_data_off.to_be_bytes());
+            let stco = mp4_box(b"stco", &stco_body);
+            let stbl = mp4_box(
+                b"stbl",
+                &[stsd.clone(), stsz.clone(), stsc.clone(), stco, senc.clone()].concat(),
+            );
+            let minf = mp4_box(b"minf", &[dinf.clone(), stbl].concat());
+            let mdia = mp4_box(b"mdia", &minf);
+            let trak = mp4_box(b"trak", &mdia);
+            mp4_box(b"moov", &trak)
+        };
+        let moov0 = make_moov(0);
+        let mdat_data_off = ftyp.len() + moov0.len() + 8;
+        let moov = make_moov(mdat_data_off as u32);
+        let mdat = mp4_box(b"mdat", &mdat_payload);
+        ([ftyp, moov, mdat].concat(), mdat_data_off)
+    }
+
+    #[test]
+    fn desktop_media_c_abi_streams_decrypted_cenc_mp4_over_loopback() {
+        let key = [0x42u8; 16];
+        let key_hex = hex::encode(key);
+        let s1 = b"first sample plaintext bytes 0123456789abcdef!";
+        let s2 = b"second sample plaintext payload spanning multiple AES blocks 0123456789ABCDEF";
+        let expected_mdat = [s1.as_slice(), s2.as_slice()].concat();
+
+        for (label, clear_head) in [("full", None), ("subsample", Some(8))] {
+            let (encrypted, mdat_off) = build_cenc_mp4(&key, &[s1, s2], clear_head);
+            assert_ne!(&encrypted[mdat_off..], expected_mdat.as_slice());
+
+            let tmp = std::env::temp_dir().join(format!(
+                "fqapi-desktop-media-{label}-{}.mp4",
+                std::process::id()
+            ));
+            std::fs::write(&tmp, &encrypted).unwrap();
+            let req = CString::new(
+                serde_json::json!({ "url": tmp.to_string_lossy(), "key": key_hex }).to_string(),
+            )
+            .unwrap();
+            let raw = unsafe { fq_desktop_media_open(req.as_ptr()) };
+            assert!(!raw.is_null());
+            let resp: serde_json::Value =
+                serde_json::from_str(unsafe { CStr::from_ptr(raw) }.to_str().unwrap()).unwrap();
+            unsafe { fq_desktop_media_free(raw) };
+            assert!(resp.get("error").is_none(), "{label}: open failed: {resp}");
+
+            let id = resp["id"].as_str().unwrap();
+            let url = resp["url"].as_str().unwrap();
+            let parsed = url::Url::parse(url).unwrap();
+            let authority = format!("{}:{}", parsed.host_str().unwrap(), parsed.port().unwrap());
+            let http_get = |range: Option<&str>| -> (u16, Vec<u8>) {
+                let mut stream = TcpStream::connect(&authority).unwrap();
+                write!(
+                    stream,
+                    "GET {} HTTP/1.1\r\nHost: {authority}\r\n",
+                    parsed.path()
+                )
+                .unwrap();
+                if let Some(r) = range {
+                    write!(stream, "Range: {r}\r\n").unwrap();
+                }
+                stream.write_all(b"\r\n").unwrap();
+                let mut raw_resp = Vec::new();
+                stream.read_to_end(&mut raw_resp).unwrap();
+                let split = raw_resp
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .expect("http header split");
+                let head = std::str::from_utf8(&raw_resp[..split]).unwrap();
+                let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+                (status, raw_resp[split + 4..].to_vec())
+            };
+
+            let (status, body) = http_get(None);
+            assert_eq!(status, 200);
+            assert_eq!(body.len(), encrypted.len());
+            assert_eq!(
+                &body[mdat_off..],
+                expected_mdat.as_slice(),
+                "{label} full GET"
+            );
+            assert!(
+                !crate::cenc::mp4_needs_cenc_decrypt(&body),
+                "{label} cleared encv"
+            );
+
+            let range_start = mdat_off + s1.len() - 10;
+            let range_end = mdat_off + s1.len() + 20;
+            let (status, slice) = http_get(Some(&format!("bytes={range_start}-{range_end}")));
+            assert_eq!(status, 206);
+            assert_eq!(
+                slice.as_slice(),
+                &expected_mdat[(range_start - mdat_off)..=(range_end - mdat_off)],
+                "{label} partial Range"
+            );
+
+            let id_c = CString::new(id).unwrap();
+            unsafe { fq_desktop_media_close(id_c.as_ptr()) };
+            let _ = std::fs::remove_file(&tmp);
+        }
+
+        // Fragmented MP4 (`moof`) must fail closed.
+        let frag = [mp4_box(b"ftyp", b"isom"), mp4_box(b"moof", &[0u8; 16])].concat();
+        let tmp =
+            std::env::temp_dir().join(format!("fqapi-desktop-frag-{}.mp4", std::process::id()));
+        std::fs::write(&tmp, &frag).unwrap();
+        let req = CString::new(
+            serde_json::json!({ "url": tmp.to_string_lossy(), "key": key_hex }).to_string(),
+        )
+        .unwrap();
+        let raw = unsafe { fq_desktop_media_open(req.as_ptr()) };
+        let resp: serde_json::Value =
+            serde_json::from_str(unsafe { CStr::from_ptr(raw) }.to_str().unwrap()).unwrap();
+        unsafe { fq_desktop_media_free(raw) };
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(resp["kind"], "decrypt", "fragmented MP4 must fail closed");
     }
 }
