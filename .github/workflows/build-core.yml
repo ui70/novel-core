@@ -3,6 +3,16 @@ name: Build core
 on:
   pull_request:
     branches: [main]
+    paths:
+      - 'rust/**'
+      - 'native/**'
+      - 'assets/**'
+      - '.cargo/**'
+      - '.gitattributes'
+      - 'rustfmt.toml'
+      - 'release.json'
+      - 'scripts/**'
+      - '.github/workflows/build-core.yml'
   push:
     branches: [main]
     tags: ['core-v*']
@@ -17,6 +27,12 @@ on:
       - 'scripts/**'
       - '.github/workflows/build-core.yml'
   workflow_dispatch:
+    inputs:
+      validate_release:
+        description: Build all nine libraries and run iOS simulator validation without publishing
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,7 +40,7 @@ permissions:
 
 concurrency:
   group: core-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   checks:
@@ -45,6 +61,10 @@ jobs:
 
   build:
     name: Build ${{ matrix.platform }}
+    needs: checks
+    if: >-
+      startsWith(github.ref, 'refs/tags/core-v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.validate_release)
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
@@ -102,15 +122,26 @@ jobs:
           path: .ios-shell
           sparse-checkout: lib/src/rust
           persist-credentials: false
-      - name: Install the pinned Flutter host toolchain
+      - name: Restore the pinned Flutter host toolchain
         if: startsWith(matrix.platform, 'ios-sim-')
+        id: flutter-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/flutter
+          key: flutter-${{ runner.os }}-${{ runner.arch }}-${{ steps.ios-host.outputs.ios_smoke_flutter_version }}
+      - name: Install the pinned Flutter host toolchain
+        if: startsWith(matrix.platform, 'ios-sim-') && steps.flutter-cache.outputs.cache-hit != 'true'
         env:
           FLUTTER_VERSION: ${{ steps.ios-host.outputs.ios_smoke_flutter_version }}
         run: |
           git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
-          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
           "$RUNNER_TEMP/flutter/bin/flutter" precache --ios
+      - name: Enable the pinned Flutter host toolchain
+        if: startsWith(matrix.platform, 'ios-sim-')
+        run: |
+          "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
       - name: Run the exact archive in an iOS simulator
         if: startsWith(matrix.platform, 'ios-sim-')
         run: python3 scripts/build_core.py verify-ios --platform ${{ matrix.platform }} --shell .ios-shell --device auto
@@ -124,7 +155,10 @@ jobs:
 
   assemble:
     name: Validate Release assembly
-    needs: [checks, build]
+    needs: build
+    if: >-
+      startsWith(github.ref, 'refs/tags/core-v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.validate_release)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
