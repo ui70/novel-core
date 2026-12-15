@@ -9,8 +9,8 @@ use crate::endpoints::Ctx;
 use crate::sign::Manager;
 use crate::upstream::http::account_transport;
 
-const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
-const ORIGIN: &str = "https://api5-normal-sinfonlineb.fqnovel.com";
+pub(crate) const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
+pub(crate) const ORIGIN: &str = "https://api5-normal-sinfonlineb.fqnovel.com";
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,7 +46,7 @@ struct CaptureRequest {
     count: Option<u32>,
 }
 
-fn response(status: u16, payload: Value) -> Response {
+pub(crate) fn response(status: u16, payload: Value) -> Response {
     let mut response = Response::json(status, &payload);
     response
         .headers
@@ -54,8 +54,56 @@ fn response(status: u16, payload: Value) -> Response {
     response
 }
 
-fn failure(status: u16, message: &str) -> Response {
+pub(crate) fn failure(status: u16, message: &str) -> Response {
     response(status, json!({"success": false, "error": message}))
+}
+
+pub(crate) fn valid_account_cookie(raw: &str) -> Option<&str> {
+    let cookie = raw.trim();
+    let has_session = cookie.split(';').any(|part| {
+        part.trim().split_once('=').is_some_and(|(key, value)| {
+            matches!(key, "sessionid" | "sessionid_ss" | "sid_tt") && !value.is_empty()
+        })
+    });
+    (!cookie.is_empty()
+        && cookie.len() <= 12 * 1024
+        && cookie.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        && has_session)
+        .then_some(cookie)
+}
+
+pub(crate) fn account_url(path: &str, device: &crate::device::Device) -> Result<reqwest::Url, ()> {
+    let mut url = reqwest::Url::parse(&format!("{ORIGIN}{path}")).map_err(|_| ())?;
+    url.query_pairs_mut().extend_pairs([
+        ("aid", "1967"),
+        ("app_name", "novelapp"),
+        ("device_platform", "android"),
+        ("version_code", "73932"),
+        ("version_name", "7.3.9.32"),
+        ("device_id", device.device_id.as_str()),
+        ("iid", device.install_id.as_str()),
+    ]);
+    Ok(url)
+}
+
+pub(crate) fn signed_account_headers(
+    query: &str,
+    cookie: &str,
+    body: Option<&[u8]>,
+) -> Vec<(String, String)> {
+    let mut headers = Manager::new().generate_headers(query, body);
+    headers.push(("Cookie".into(), cookie.to_owned()));
+    headers.push((
+        "User-Agent".into(),
+        crate::upstream::client::DEFAULT_USER_AGENT.into(),
+    ));
+    if body.is_some() {
+        headers.push((
+            "Content-Type".into(),
+            "application/json; charset=utf-8".into(),
+        ));
+    }
+    headers
 }
 
 fn capture_failure(
@@ -99,19 +147,9 @@ pub async fn handle(ctx: &Ctx, req: &Request) -> Response {
         Ok(input) => input,
         Err(_) => return failure(400, "书架采集参数无效"),
     };
-    let cookie = input.cookie.trim();
-    let has_session = cookie.split(';').any(|part| {
-        part.trim().split_once('=').is_some_and(|(key, value)| {
-            matches!(key, "sessionid" | "sessionid_ss" | "sid_tt") && !value.is_empty()
-        })
-    });
-    if cookie.is_empty()
-        || cookie.len() > 12 * 1024
-        || !cookie.bytes().all(|b| (0x20..=0x7e).contains(&b))
-        || !has_session
-    {
+    let Some(cookie) = valid_account_cookie(&input.cookie) else {
         return failure(400, "未取得有效登录态，请重新在官方页面登录");
-    }
+    };
     if input.offset > 100_000
         || input
             .count
@@ -155,19 +193,9 @@ pub async fn handle(ctx: &Ctx, req: &Request) -> Response {
         Resource::Topping => ("GET", "/reading/bookapi/bookshelf/topping/get/v1/"),
         Resource::Tabs => ("GET", "/reading/bookapi/bookshelf/tab/v1/"),
     };
-    let mut url = match reqwest::Url::parse(&format!("{ORIGIN}{path}")) {
-        Ok(url) => url,
-        Err(_) => return failure(500, "书架采集接口配置无效"),
+    let Ok(mut url) = account_url(path, &device) else {
+        return failure(500, "书架采集接口配置无效");
     };
-    url.query_pairs_mut().extend_pairs([
-        ("aid", "1967"),
-        ("app_name", "novelapp"),
-        ("device_platform", "android"),
-        ("version_code", "73932"),
-        ("version_name", "7.3.9.32"),
-        ("device_id", device.device_id.as_str()),
-        ("iid", device.install_id.as_str()),
-    ]);
     let mut body = None;
     match input.resource {
         Resource::History => {
@@ -240,18 +268,7 @@ pub async fn handle(ctx: &Ctx, req: &Request) -> Response {
         Ok(client) => client,
         Err(_) => return failure(503, "无法初始化书架采集连接"),
     };
-    let mut headers = Manager::new().generate_headers(url.query().unwrap_or(""), body.as_deref());
-    headers.push(("Cookie".into(), cookie.to_owned()));
-    headers.push((
-        "User-Agent".into(),
-        crate::upstream::client::DEFAULT_USER_AGENT.into(),
-    ));
-    if body.is_some() {
-        headers.push((
-            "Content-Type".into(),
-            "application/json; charset=utf-8".into(),
-        ));
-    }
+    let headers = signed_account_headers(url.query().unwrap_or(""), cookie, body.as_deref());
     let upstream = match body {
         Some(body) => {
             client

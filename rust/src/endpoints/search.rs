@@ -1,9 +1,13 @@
-//! `search` endpoint (fanqie + reading). Port of `search.go`.
+//! `search`, `search_cue`, `hot_search`, and `category_front` endpoints.
 
 use futures::future::BoxFuture;
 use serde_json::Value;
 
-use crate::endpoints::base::{dragon_read_headers, Upstream, UpstreamMode, UpstreamRequestSpec};
+use crate::endpoints::base::{
+    dragon_read_headers, reading724_with, set_param, Upstream, UpstreamMode, UpstreamRequestSpec,
+    HOST_FQNOVEL, HOST_FQNOVELC,
+};
+use crate::endpoints::util::{default_val, go_query_escape, user_agent_headers};
 use crate::endpoints::{Ctx, Params, Server};
 use crate::error::{ApiError, ApiResult};
 
@@ -26,7 +30,7 @@ fn strip_control_chars(b: &[u8]) -> Vec<u8> {
     b.iter()
         .copied()
         .filter(|c| {
-            !((*c <= 0x08) || *c == 0x0B || *c == 0x0C || (0x0E..=0x1F).contains(c) || *c == 0x7F)
+            !(*c <= 0x08 || *c == 0x0B || *c == 0x0C || (0x0E..=0x1F).contains(c) || *c == 0x7F)
         })
         .collect()
 }
@@ -42,21 +46,14 @@ fn trunc_bytes(b: &[u8], n: usize) -> String {
 async fn search_fanqie(ctx: &Ctx, query: &str, offset: &str) -> ApiResult<Value> {
     let u = format!(
         "{FANQIE_SEARCH_URL}q={}&offset={}{FANQIE_SEARCH_QUERY_SUFFIX}",
-        crate::endpoints::util::go_query_escape(query),
-        crate::endpoints::util::go_query_escape(offset),
+        go_query_escape(query),
+        go_query_escape(offset),
     );
-
     let raw = Upstream::new(ctx.up.clone())
         .raw(&UpstreamRequestSpec {
-            // The suffix carries `openudid={openudid}`, and the only path that
-            // substitutes device placeholders is DeviceSigned - `encode_query`
-            // restores the `%7B...%7D` forms precisely so that substitution can
-            // happen. Under Signed the literal placeholder went out unchanged.
             mode: UpstreamMode::DeviceSigned,
             raw_url: Some(u),
-            headers: crate::endpoints::util::user_agent_headers(
-                "com.ss.android.article.news/13400",
-            ),
+            headers: user_agent_headers("com.ss.android.article.news/13400"),
             ..Default::default()
         })
         .await?;
@@ -70,42 +67,29 @@ async fn search_fanqie(ctx: &Ctx, query: &str, offset: &str) -> ApiResult<Value>
 }
 
 async fn search_reading(ctx: &Ctx, query: &str, offset: &str, q: &Params) -> ApiResult<Value> {
-    let count = crate::endpoints::util::default_val(&q.get_str("count"), "0");
-    let tab_type = crate::endpoints::util::default_val(&q.get_str("tab_type"), "1");
-    let passback = crate::endpoints::util::default_val(&q.get_str("passback"), offset);
-    let esc = crate::endpoints::util::go_query_escape;
+    let count = default_val(&q.get_str("count"), "0");
+    let tab_type = default_val(&q.get_str("tab_type"), "1");
+    let passback = default_val(&q.get_str("passback"), offset);
     let u = format!(
         "{READING_SEARCH_URL}bookshelf_search_plan=4&offset={}&user_is_login=1&bookstore_tab=2&passback={}&query={}&count={}&search_source=1&clicked_content=search_history&use_lynx=false&use_correct=true&tab_type={}{READING_SEARCH_QUERY_SUFFIX}",
-        esc(offset),
-        esc(&passback),
-        esc(query),
-        esc(&count),
-        esc(&tab_type),
+        go_query_escape(offset),
+        go_query_escape(&passback),
+        go_query_escape(query),
+        go_query_escape(&count),
+        go_query_escape(&tab_type),
     );
     Upstream::new(ctx.up.clone())
-        .json(&UpstreamRequestSpec {
-            mode: UpstreamMode::DeviceSigned,
-            raw_url: Some(u),
-            headers: dragon_read_headers(),
-            ..Default::default()
-        })
+        .device_raw_url(u, dragon_read_headers())
         .await
 }
 
 fn handle<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
     Box::pin(async move {
-        let query = {
-            let primary = params.get_str("query");
-            if primary.is_empty() {
-                params.get_str("q")
-            } else {
-                primary
-            }
-        };
+        let query = default_val(&params.get_str("query"), &params.get_str("q"));
         if query.is_empty() {
             return Err(ApiError::BadRequest("missing query parameter".to_string()));
         }
-        let offset = crate::endpoints::util::default_val(&params.get_str("offset"), "0");
+        let offset = default_val(&params.get_str("offset"), "0");
         if params.get_str("search_type") == "fanqie" {
             return search_fanqie(ctx, &query, &offset).await;
         }
@@ -113,98 +97,60 @@ fn handle<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value
     })
 }
 
-/// The bookstore search-bar cue words (`/reading/bookapi/search/cue/v`).
-///
-/// The official bar rotates `data_v1[]` with the response's `rotate_interval_ms`
-/// (`SearchWordDisplayView.m` → `VerticalFlipper.setFlipInterval`). The request
-/// shape follows `y.java R()`/`j0()`: `search_source=1` (BOOKSTORE),
-/// `bookstore_tab` is the tab's `tab_type`, `cue_type` rides the query.
 fn search_cue<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
     Box::pin(async move {
-        let cue_type = crate::endpoints::util::default_val(&params.get_str("cue_type"), "0");
-        let bookstore_tab = crate::endpoints::util::default_val(&params.get_str("tab_type"), "2");
+        let cue_type = default_val(&params.get_str("cue_type"), "0");
+        let bookstore_tab = default_val(&params.get_str("tab_type"), "2");
         let tab_name = params.get_str("tab_name");
-        let mut p = crate::endpoints::home::reading724_params();
-        p.set("cue_type", cue_type);
-        p.set("bookstore_tab", bookstore_tab);
-        p.set("user_is_login", "0");
-        p.set("search_source", "1");
+        let mut p = reading724_with(&[
+            ("cue_type", &cue_type),
+            ("bookstore_tab", &bookstore_tab),
+            ("user_is_login", "0"),
+            ("search_source", "1"),
+        ]);
         if !tab_name.is_empty() {
-            p.set("tab_name", tab_name.clone());
+            set_param(&mut p, "tab_name", tab_name);
         }
-        let spec = UpstreamRequestSpec {
-            mode: UpstreamMode::DeviceSigned,
-            host: crate::endpoints::base::HOST_FQNOVEL.to_string(),
-            path: "/reading/bookapi/search/cue/v".to_string(),
-            params: p.to_pairs(),
-            headers: dragon_read_headers(),
-            ..Default::default()
-        };
-        Upstream::new(ctx.up.clone()).json(&spec).await
+        Upstream::new(ctx.up.clone())
+            .device_get(HOST_FQNOVEL, "/reading/bookapi/search/cue/v", p)
+            .await
     })
 }
 
-/// The hot search board for the empty search screen.
-///
-/// Upstream is the 热搜榜 rank list (`/reading/bookapi/search/rank_list/v:version/`,
-/// `show_type=472`), passed through unchanged. A 2026-10-30 HAR capture of the
-/// official client shows this endpoint returns one cell with 50 tags
-/// (`tag_title` plus `tag_attached` 热搜值 and `display_tag` 巅峰榜/热聊…),
-/// while the search landing plan used before (`/reading/bookapi/plan/v`,
-/// scene 10) returns only two `tag_title`s — which is why the board looked
-/// truncated. `:version` is the literal path segment the official client
-/// sends, not a placeholder.
 fn hot_search<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
     Box::pin(async move {
-        let show_type = crate::endpoints::util::default_val(&params.get_str("show_type"), "472");
-        let mut p = crate::endpoints::home::reading724_params();
-        p.set("show_type", show_type);
-        let spec = UpstreamRequestSpec {
-            mode: UpstreamMode::DeviceSigned,
-            host: crate::endpoints::base::HOST_FQNOVELC.to_string(),
-            path: "/reading/bookapi/search/rank_list/v:version/".to_string(),
-            params: p.to_pairs(),
-            headers: dragon_read_headers(),
-            ..Default::default()
-        };
-        Upstream::new(ctx.up.clone()).json(&spec).await
+        let show_type = default_val(&params.get_str("show_type"), "472");
+        Upstream::new(ctx.up.clone())
+            .device_get(
+                HOST_FQNOVELC,
+                "/reading/bookapi/search/rank_list/v:version/",
+                reading724_with(&[("show_type", &show_type)]),
+            )
+            .await
     })
 }
 
-/// The category front page (`/reading/bookapi/new_category/front/v`).
-///
-/// One GET returns the whole page: `data.category_tab_config.tab_list[]`,
-/// each with `category_tab`/`tab_name` plus `cell_data[].atom_data[]
-/// .category_data{name, pic_url, category_id}` tiles. Request shape from
-/// `GetNewCategoryFrontPageRequest` (decompiled): `category_tab` is the
-/// NewCategoryTabType (1=男频 by default), the rest are scene bookkeeping.
 fn category_front<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
     Box::pin(async move {
-        let category_tab =
-            crate::endpoints::util::default_val(&params.get_str("category_tab"), "1");
-        let mut p = crate::endpoints::home::reading724_params();
-        p.set("category_tab", category_tab);
-        p.set("need_hot", "0");
-        p.set("last_chose_tab", "1");
-        p.set("source", "0");
-        p.set("distinct_style", "0");
-        p.set("new_category_tab", "1");
-        p.set("sub_category_tab", "0");
-        p.set("req_scene", "0");
-        // v2 参数：官方 7.0.9.32 的分类页（同端点）拿到的是带 tab_list/
-        // sub_tabs 的新 schema，缺这几个字段时服务端回退老结构
-        // （rule.categoy_tab_dic + down_category 平铺）。
-        p.set("category_tab_v2", "1");
-        p.set("last_choose_tab_v2", "1");
-        let spec = UpstreamRequestSpec {
-            mode: UpstreamMode::DeviceSigned,
-            host: crate::endpoints::base::HOST_FQNOVEL.to_string(),
-            path: "/reading/bookapi/new_category/front/v".to_string(),
-            params: p.to_pairs(),
-            headers: dragon_read_headers(),
-            ..Default::default()
-        };
-        Upstream::new(ctx.up.clone()).json(&spec).await
+        let category_tab = default_val(&params.get_str("category_tab"), "1");
+        Upstream::new(ctx.up.clone())
+            .device_get(
+                HOST_FQNOVEL,
+                "/reading/bookapi/new_category/front/v",
+                reading724_with(&[
+                    ("category_tab", &category_tab),
+                    ("need_hot", "0"),
+                    ("last_chose_tab", "1"),
+                    ("source", "0"),
+                    ("distinct_style", "0"),
+                    ("new_category_tab", "1"),
+                    ("sub_category_tab", "0"),
+                    ("req_scene", "0"),
+                    ("category_tab_v2", "1"),
+                    ("last_choose_tab_v2", "1"),
+                ]),
+            )
+            .await
     })
 }
 

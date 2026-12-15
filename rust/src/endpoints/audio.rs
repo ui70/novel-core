@@ -1,31 +1,21 @@
-//! Audio endpoints: book detail, chapter playinfo, audio play, and the
-//! speech-text timeline.
+//! Audio endpoints: book detail, chapter playinfo, audio play, and speech-text timeline.
 
 use futures::future::BoxFuture;
 use serde_json::{json, Map, Value};
 
 use crate::endpoints::base::{
-    dragon_read_headers, dragon_read_json_headers, Upstream, UpstreamMode, UpstreamRequestSpec,
+    dragon_read_json_headers, reading724_with, Upstream, UpstreamMode, UpstreamRequestSpec,
     HOST_FQNOVEL,
 };
 use crate::endpoints::util::{default_val, int_default, raw_json};
 use crate::endpoints::{Ctx, Params, Server};
 use crate::error::{ApiError, ApiResult};
 
-/// Go's url.Values.Set.
-pub(crate) fn set_param(params: &mut Vec<(String, String)>, key: &str, value: impl Into<String>) {
-    let value = value.into();
-    params.retain(|(k, _)| k != key);
-    params.push((key.to_string(), value));
-}
-
-/// reading724Params from content_util.go (shared in `endpoints::base`).
-pub(crate) fn reading_724_params() -> Vec<(String, String)> {
-    crate::endpoints::base::reading724_params()
-}
-
-/// Audio book detail: GET /api/v1/audio/books/{id}.
 const AUDIO_BOOK_DETAIL_PATH: &str = "/reading/bookapi/audio/detail/";
+const AUDIO_CHAPTER_INFO_PATH: &str = "/reading/reader/audio/playinfo/";
+const AUDIO_PLAY_HOST: &str = "https://api5-sinfonlineb.novelfm.com";
+const AUDIO_PLAY_PATH: &str = "/novelfm/playerapi/video_model/mget/v1";
+const AUDIO_PLAY_ATTEMPTS: usize = 4;
 
 fn handle_book_detail<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
     Box::pin(async move {
@@ -33,26 +23,15 @@ fn handle_book_detail<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, Api
         if book_id.is_empty() {
             return Err(ApiError::BadRequest("缺少book_id参数".to_string()));
         }
-
-        let mut p = reading_724_params();
-        set_param(&mut p, "version", "v3");
-        set_param(&mut p, "book_id", book_id);
-
         Upstream::new(ctx.up.clone())
-            .json(&UpstreamRequestSpec {
-                mode: UpstreamMode::DeviceSigned,
-                host: HOST_FQNOVEL.to_string(),
-                path: AUDIO_BOOK_DETAIL_PATH.to_string(),
-                params: p,
-                headers: dragon_read_headers(),
-                ..Default::default()
-            })
+            .device_get(
+                HOST_FQNOVEL,
+                AUDIO_BOOK_DETAIL_PATH,
+                reading724_with(&[("version", "v3"), ("book_id", &book_id)]),
+            )
             .await
     })
 }
-
-/// Audio chapter playinfo: GET /api/v1/audio/books/{id}/chapters/{cid}.
-const AUDIO_CHAPTER_INFO_PATH: &str = "/reading/reader/audio/playinfo/";
 
 fn handle_chapter_info<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
     Box::pin(async move {
@@ -64,138 +43,96 @@ fn handle_chapter_info<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, Ap
             ));
         }
         let tone_id = default_val(&params.get_str("tone_id"), "0");
-
-        let mut p = reading_724_params();
-        set_param(&mut p, "book_id", book_id);
-        set_param(&mut p, "item_ids", chapter_id);
-        set_param(&mut p, "tone_id", tone_id);
-        set_param(&mut p, "req_type", "0");
-        set_param(&mut p, "is_local_book", "false");
-
         let mut payload = Upstream::new(ctx.up.clone())
-            .json(&UpstreamRequestSpec {
-                mode: UpstreamMode::DeviceSigned,
-                host: HOST_FQNOVEL.to_string(),
-                path: AUDIO_CHAPTER_INFO_PATH.to_string(),
-                params: p,
-                headers: dragon_read_headers(),
-                ..Default::default()
-            })
+            .device_get(
+                HOST_FQNOVEL,
+                AUDIO_CHAPTER_INFO_PATH,
+                reading724_with(&[
+                    ("book_id", &book_id),
+                    ("item_ids", &chapter_id),
+                    ("tone_id", &tone_id),
+                    ("req_type", "0"),
+                    ("is_local_book", "false"),
+                ]),
+            )
             .await?;
         patch_playinfo_keys(&mut payload);
         Ok(payload)
     })
 }
 
-/// Derives key_hex for every encrypted stream inside an embedded
-/// video_model JSON string; returns whether anything changed.
 fn patch_model_stream_keys(model: &mut Map<String, Value>) -> bool {
-    let Some(list) = model.get_mut("video_list").and_then(|v| v.as_array_mut()) else {
+    let Some(list) = model.get_mut("video_list").and_then(Value::as_array_mut) else {
         return false;
     };
     let mut changed = false;
     for item in list.iter_mut() {
-        let Some(stream) = item.as_object_mut() else {
-            continue;
-        };
-        let Some(encryption) = stream
-            .get_mut("encrypt_info")
-            .and_then(|v| v.as_object_mut())
+        let Some(encryption) = item
+            .as_object_mut()
+            .and_then(|s| s.get_mut("encrypt_info"))
+            .and_then(Value::as_object_mut)
         else {
             continue;
         };
         if !encryption
             .get("encrypt")
-            .and_then(|v| v.as_bool())
+            .and_then(Value::as_bool)
             .unwrap_or(false)
         {
             continue;
         }
         let spade_a = encryption
             .get("spade_a")
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
         let key = crate::endpoints::video::derive_spade_content_key(&spade_a);
-        if key.len() != 16 {
-            continue;
+        if key.len() == 16 {
+            encryption.insert("key_hex".to_string(), Value::String(hex::encode(&key)));
+            changed = true;
         }
-        encryption.insert("key_hex".to_string(), Value::String(hex::encode(&key)));
-        changed = true;
     }
     changed
 }
 
-/// patchPlayinfoKeys: the playinfo answer nests the streams in
-/// data[].video_model (a JSON string).
-fn patch_playinfo_keys(v: &mut Value) {
-    let Some(root) = v.as_object_mut() else {
-        return;
-    };
-    let Some(rows) = root.get_mut("data").and_then(|d| d.as_array_mut()) else {
-        return;
-    };
-    for row in rows.iter_mut() {
+fn patch_video_model_rows(rows: &mut [Value]) {
+    for row in rows {
         let Some(entry) = row.as_object_mut() else {
             continue;
         };
-        let raw_model = match entry.get("video_model").and_then(|v| v.as_str()) {
-            Some(s) if !s.is_empty() => s.to_string(),
-            _ => continue,
+        let Some(raw_model) = entry
+            .get("video_model")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
         };
         let Some(mut model) = crate::endpoints::video::decode_video_model_str(&raw_model) else {
             continue;
         };
-        if !patch_model_stream_keys(&mut model) {
-            continue;
-        }
-        if let Ok(patched) = serde_json::to_string(&model) {
-            entry.insert("video_model".to_string(), Value::String(patched));
+        if patch_model_stream_keys(&mut model) {
+            if let Ok(patched) = serde_json::to_string(&model) {
+                entry.insert("video_model".to_string(), Value::String(patched));
+            }
         }
     }
 }
 
-/// patchEncryptedAudioKeys: the audio player host nests the streams in
-/// data.video_model_datas[].video_model (a JSON string).
+fn patch_playinfo_keys(v: &mut Value) {
+    if let Some(rows) = v.pointer_mut("/data").and_then(Value::as_array_mut) {
+        patch_video_model_rows(rows);
+    }
+}
+
 fn patch_encrypted_audio_keys(v: &mut Value) {
-    let Some(root) = v.as_object_mut() else {
-        return;
-    };
-    let Some(data) = root.get_mut("data").and_then(|d| d.as_object_mut()) else {
-        return;
-    };
-    let Some(rows) = data
-        .get_mut("video_model_datas")
-        .and_then(|r| r.as_array_mut())
-    else {
-        return;
-    };
-    for row in rows.iter_mut() {
-        let Some(row_map) = row.as_object_mut() else {
-            continue;
-        };
-        let raw_model = match row_map.get("video_model").and_then(|v| v.as_str()) {
-            Some(s) if !s.is_empty() => s.to_string(),
-            _ => continue,
-        };
-        let Some(mut model) = crate::endpoints::video::decode_video_model_str(&raw_model) else {
-            continue;
-        };
-        if !patch_model_stream_keys(&mut model) {
-            continue;
-        }
-        if let Ok(patched) = serde_json::to_string(&model) {
-            row_map.insert("video_model".to_string(), Value::String(patched));
-        }
+    if let Some(rows) = v
+        .pointer_mut("/data/video_model_datas")
+        .and_then(Value::as_array_mut)
+    {
+        patch_video_model_rows(rows);
     }
 }
-
-/// Audio playback: POST /api/v1/audio/play.
-const AUDIO_PLAY_HOST: &str = "https://api5-sinfonlineb.novelfm.com";
-const AUDIO_PLAY_PATH: &str = "/novelfm/playerapi/video_model/mget/v1";
-
-/// Bounds how many pooled devices a single audio request may try.
-const AUDIO_PLAY_ATTEMPTS: usize = 4;
 
 fn handle_play<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
     Box::pin(async move {
@@ -206,7 +143,6 @@ fn handle_play<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<
                 "缺少参数: item_ids / book_id 均为必填".to_string(),
             ));
         }
-
         let p: Vec<(String, String)> = [
             ("os", "android"),
             ("aid", "3040"),
@@ -224,7 +160,7 @@ fn handle_play<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<
             ("rom_version", "miui_V816_OS3.0.1.0.VMRCNXM"),
         ]
         .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
         .collect();
 
         let ids: Vec<String> = item_ids.split(',').map(|s| s.trim().to_string()).collect();
@@ -255,11 +191,6 @@ fn handle_play<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<
         let upstream = Upstream::new(ctx.up.clone());
         let mut v = Value::Null;
         let mut last_err: Option<ApiError> = None;
-        // 这里用 Signed 模式，根本不经过设备池，所以重试无法换设备（旧注释
-        // 写成 pooled devices 是失实的）。保留重试只是为了上游偶发抖动：
-        // 网络错误、非 200 响应和截断的 JSON 都属于可能自愈的失败，重试到
-        // AUDIO_PLAY_ATTEMPTS 用尽后返回最后一次错误。拿到响应体（哪怕被
-        // 上游按设备拒绝）就不再算失败，沿用下面的 code:0 封套。
         for _ in 0..AUDIO_PLAY_ATTEMPTS {
             match upstream.raw(&spec).await.and_then(|raw| raw_json(&raw)) {
                 Ok(value) => {
@@ -276,9 +207,6 @@ fn handle_play<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<
         if let Some(err) = last_err {
             return Err(err);
         }
-        // 桥接封套恒为 code:0 是既定设计（上游封套嵌在 video_info 里，消费方
-        // 在那里自查），所以这里不改成错误，只补一条痕迹：全部尝试都被拒绝时
-        // 此前没有任何一行日志说明原因。
         if audio_play_device_rejected(&v) {
             log::warn!(
                 "audio_play: every attempt was rejected at the body level (401/403/429); \
@@ -286,23 +214,14 @@ fn handle_play<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<
             );
         }
         patch_encrypted_audio_keys(&mut v);
-        Ok(json!({
-            "code": 0,
-            "message": "success",
-            "video_info": v,
-        }))
+        Ok(json!({ "code": 0, "message": "success", "video_info": v }))
     })
 }
 
-/// A body-level 401/403/429 means the pooled device was rejected.
 fn audio_play_device_rejected(v: &Value) -> bool {
-    let Some(payload) = v.as_object() else {
-        return false;
-    };
-    let Some(code) = payload.get("code").and_then(|c| c.as_f64()) else {
-        return false;
-    };
-    matches!(code as i64, 401 | 403 | 429)
+    v.get("code")
+        .and_then(Value::as_f64)
+        .is_some_and(|code| matches!(code as i64, 401 | 403 | 429))
 }
 
 pub fn register(s: &mut Server) {
