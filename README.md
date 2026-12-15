@@ -27,7 +27,7 @@ cargo test --manifest-path rust/Cargo.toml --locked
 
 Rust 检查沿用公开仓的边界：全部已跟踪手写 `.rs` 参与 rustfmt 检查，生成的 `frb_generated*.rs` 不重新格式化；随后运行 Clippy（警告视为错误）和完整既有测试。`.gitattributes` 保持 Rust 文件以 LF 检出，避免 Windows 的自动换行转换产生格式误报。
 
-## 自动编译与私有 Release
+## 自动编译与 Release
 
 GitHub Actions 的 **Build core** 工作流负责构建。PR 和推送 `main` 只在 `rust/`、`native/`、`release.json`、`scripts/` 及其他核心构建输入变化时运行 `Rust checks`；同一 PR 的新提交会取消旧运行。默认手动运行也只执行检查。九平台编译、iOS 模拟器运行验证和 Release 组装只在 `core-v*` tag 或显式手动预检时运行；PR 不构建平台产物、不发布。发布使用当前 App 完整版本对应的 tag，例如：
 
@@ -36,7 +36,7 @@ git tag core-v1.0.207+212
 git push origin core-v1.0.207+212
 ```
 
-tag 中的版本必须与 `release.json` 的 `app_version` 完全一致。不为迁移改变公开仓版本，不复用旧 tag 覆盖另一份核心。工作流只有在 Rust 检查及全部平台编译成功后才向本私仓 Release 上传产物；不会向公开仓发包，也不修改公开仓 Release 或正式构建流程。
+tag 中的版本必须与 `release.json` 的 `app_version` 完全一致。不为迁移改变公开仓版本，不复用旧 tag 覆盖另一份核心。工作流只有在 Rust 检查及全部平台编译成功后才向本仓 Release 上传产物；不会向公开仓发包，也不修改公开仓 Release 或正式构建流程。
 
 需要在不创建 tag 的情况下跑完整发版级校验时，可显式选择分支预检：
 
@@ -45,6 +45,31 @@ gh workflow run build-core.yml --ref <branch> -f validate_release=true
 ```
 
 该预检会构建九库、执行两份 iOS 模拟器验证并检查组装，但 `release` job 仍只接受精确的版本 tag，因此不会发布。`build` 依赖 `Rust checks`，检查失败时不会启动九个 macOS/Linux/Windows 构建任务。
+
+### 自动同步到 novel-sound
+
+核心仓规范 slug 为 `ch6vip/novel-core`（ID `1476369233`），迁移前的 `ui70/novel-core` 作为同一仓库别名接受。发布和同步前均核对 workflow 的 `GITHUB_REPOSITORY`、允许的 slug 和 GitHub API 返回的固定仓库 ID。仓库为公开或私有状态时都可以发布和同步；可见性不是发布门槛，版本、绑定树、九库清单、大小、SHA-256、iOS 握手记录及目标公开仓版本检查均保持不变。任何尚未合入修复的已推送 tag 不得覆盖已发布 Release；当前 `core-v1.0.207+216` 是修复前失败预演且没有对应 Release，应仅在维护者将仓库转为公开后按修复后的 `main` 重建。
+
+同一 **Build core** 工作流在核心 Release 成功后运行 tag-only 的 `sync-novel-sound` job。它直接依赖 `release`，不使用 `release` 事件触发，因为用默认 `GITHUB_TOKEN` 创建的 Release 不会递归触发另一条工作流。
+
+同步凭据只从 novel-core repository secret `NOVEL_SOUND_SYNC_TOKEN` 读取，并且只放进最终同步步骤的 `GH_TOKEN`。该 fine-grained PAT 仅授权 `ch6vip/novel-sound` 的 `Contents: Read and write`、`Pull requests: Read and write` 与 `Metadata: Read`。下载核心 Release 使用当前工作流的只读默认令牌；仓库公开期间源码与工作流可见，但任何 token 都不写入仓库，novel-sound 也不会收到 novel-core 的默认令牌或同步 PAT。首次启用前由维护者在 novel-core 配置此 secret。重跑失败 job 可以安全续跑，不会因上次已创建分支或 PR 而重复开 PR。
+
+同步 job 的行为：
+
+1. 只接受已发布、非草稿的 `core-v*` Release，下载前核对资产白名单与元数据，下载后逐件核对 GitHub Release 大小与 SHA-256。
+2. 核对本 tag 的 `release.json`、九库文件名、公开 `master` 当前版本与公开 `v*` tag 单调性；旧 Release 不会覆盖较新的公开版本。公开 `lib/src/rust` 目录树和 FRB 版本必须与 `release.json.app_commit` 一致，否则在开 PR 前停止，不携带绑定源码越过这个门。
+3. 只更新九份 `prebuilt/core/` 成品及三个生成式版本载体：`pubspec.yaml`、`lib/services/app_build_info.dart` 和公开仓已有 `scripts/prepare_ios_core.sh` 里的版本/SHA-256 pin。公开仓没有校验清单或 sidecar；该 pin 区块是现有 iOS CI 的版本/哈希门，必须随新成品更新。`rust/`、`native/`、FRB Dart 绑定和工作流不在同步 allow-list 中。
+4. 使用稳定分支 `automation/core-sync-<semver>-build-<build>`。若公开 `master` 已字节级一致，或同一版本已有任意状态 PR，则零改动退出；若另一版本的同步 PR 仍开着，则报错等待维护者处理，不叠加第二张 PR。目标同版本但成品字节不同会被拒绝，避免覆盖已发布版本。
+5. PR 标题包含完整核心版本；正文包含 tag、核心提交、FRB 版本、公开绑定基线、九库大小/SHA-256 与变更说明。将可公开的说明写入 `docs/releases/<version>.md`；缺省只列版本和成品变更，不转发私仓提交标题或 Release 正文。`release.json` 设置 `"prerelease": true` 时发布测试版并注明请勿合并；正式发布时移除该字段。
+6. 只创建待审 PR，不覆盖已存在的分支，不启用自动合并。PR 会触发公开仓现有 Android、iOS、Linux、macOS、Windows 和 Dart CI；保留文件名版本、FRB content hash 与各平台加载/打包检查，正式版等待维护者确认全绿后合并。
+
+本地定向验证：
+
+```sh
+python scripts/test_sync_core_release.py
+```
+
+测试覆盖 Release 资产白名单与哈希、九库替换、旧版本清理、公开版本回退防护、同版本字节漂移、分支/既有 PR 去重、allow-list 变更范围、仓库身份/别名/可见性以及 token 隔离。
 
 Release 仅发布带版本号的原始成品库。现有六个共享库保持不变；新增三个 iOS 静态库，模拟器须通过精确产物的宿主验证，真机库使用同提交模拟器运行结果作为替代证据：
 
@@ -95,7 +120,7 @@ python3 scripts/build_core.py verify-ios --platform ios-sim-x86_64 \
 各平台构建时生成的 `metadata.json` 仅用于工作流内部核对源码提交、版本、target、字节数和 SHA256；iOS 还核对精确产物的宿主验证记录。该元数据及验证日志不作为 Release 附件发布。
 
 ```sh
-gh release download 'core-v1.0.207+212' --repo ch6vip/novel-core --dir downloaded-core
+gh release download 'core-v1.0.207+213' --repo ch6vip/novel-core --dir downloaded-core
 ```
 
-此仓和 Release 均为 private，下载需要有权限的 GitHub 身份。不要把访问令牌提交到 App 或公开仓。M3 的公开仓取包方案、正式发布切换和 M4 的真机验收均需后续单独确认。
+核心仓公开期间，其源码和已发布 Release 可匿名读取；恢复私有后，下载需要有权限的 GitHub 身份。不要把访问令牌提交到 App、本仓或公开壳仓库。公开仓的正式发布切换、分支保护策略和 M4 的真机验收仍需单独确认。
