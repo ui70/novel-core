@@ -500,11 +500,18 @@ class WorkflowContractTests(unittest.TestCase):
             "windows-x64": "windows-latest",
             "linux-x86_64": "ubuntu-24.04",
             "macos-arm64": "macos-15",
-            "macos-x86_64": "macos-15-intel",
+            "macos-x86_64": "macos-15",
             "ios-arm64": "macos-15",
             "ios-sim-arm64": "macos-15",
-            "ios-sim-x86_64": "macos-15-intel",
+            "ios-sim-x86_64": "macos-15",
         })
+        self.assertIn("runtime_runner: macos-15-intel", build)
+        self.assertIn(
+            "runs-on: ${{ matrix.runtime_runner && github.event_name == "
+            "'workflow_dispatch' && inputs.verify_ios_runtime && "
+            "matrix.runtime_runner || matrix.runner }}",
+            build,
+        )
         for job in (build, assemble):
             self.assertIn("startsWith(github.ref, 'refs/tags/core-v')", job)
             self.assertIn(
@@ -537,6 +544,7 @@ class WorkflowContractTests(unittest.TestCase):
         runtime_run = self.step("Run manual iOS simulator runtime handshake")
         self.assertIn("scripts/build_core.py verify-ios", runtime_run)
         self.assertIn("--device auto", runtime_run)
+        self.assertEqual(self.workflow.count("macos-15-intel"), 1)
 
     def test_manual_runtime_mode_reaches_assembly_requirement(self):
         self.assertIn(
