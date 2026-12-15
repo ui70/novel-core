@@ -41,6 +41,12 @@ IOS_SYMBOLS = (
     "frb_dart_opaque_drop_thread_box_persistent_handle",
     "fq_desktop_media_open", "fq_desktop_media_close", "fq_desktop_media_free",
 )
+IOS_BINDINGS = {"api.dart", "frb_generated.dart", "frb_generated.io.dart"}
+IOS_ARCH = {
+    "ios-arm64": "arm64",
+    "ios-sim-arm64": "arm64",
+    "ios-sim-x86_64": "x86_64",
+}
 os.environ["RUSTUP_TOOLCHAIN"] = META["rust_toolchain"]
 
 
@@ -66,6 +72,15 @@ def filename(platform):
 def require_apple_host():
     if sys.platform != "darwin" or not shutil.which("xcrun"):
         raise ValueError("iOS requires a macOS host with Xcode and the iOS SDK; no artifact was verified")
+
+
+def ios_macho_tool(name):
+    sysroot = Path(run("rustc", "--print", "sysroot", capture=True))
+    host = re.search(r"^host: (.+)$", run("rustc", "--version", "--verbose", capture=True), re.M)[1]
+    tool = sysroot / "lib/rustlib" / host / "bin" / name
+    if not tool.is_file():
+        raise ValueError(f"Rust llvm-tools-preview does not provide {name}")
+    return tool
 
 
 def validate():
@@ -156,9 +171,7 @@ def build(platform):
             raise ValueError(f"Unexpected iOS archive architecture: {platform}")
         # Match rustc's LLVM when inspecting compiler_builtins archive members;
         # Xcode's nm cannot parse newer LLVM bitcode even with Rust LTO disabled.
-        sysroot = Path(run("rustc", "--print", "sysroot", capture=True))
-        host = re.search(r"^host: (.+)$", toolchains["rustc"], re.M)[1]
-        nm = sysroot / "lib/rustlib" / host / "bin/llvm-nm"
+        nm = ios_macho_tool("llvm-nm")
         symbols = {line.split()[-1] for line in run(nm, "--extern-only", "--defined-only", source, capture=True).splitlines() if line.split()}
         toolchains["llvm_nm"] = run(nm, "--version", capture=True)
         missing = [symbol for symbol in IOS_SYMBOLS if "_" + symbol not in symbols]
@@ -201,6 +214,28 @@ def artifact_metadata(folder, platform):
     return item
 
 
+def verify_ios_static(platform, shell):
+    validate()
+    require_apple_host()
+    from verify_ios_static import verify
+    folder = ROOT / "dist" / platform
+    item = artifact_metadata(folder, platform)
+    item.pop("ios_static_validation", None)
+    log = folder / "ios-static-validation.log"
+    if log.exists():
+        log.unlink()
+    write_json(folder / "metadata.json", item)
+    with tempfile.TemporaryDirectory(prefix="novel-core-ios-static-") as temporary:
+        item["ios_static_validation"] = verify(
+            ROOT, META, folder / filename(platform), platform, IOS_SYMBOLS, shell,
+            log, ios_macho_tool("llvm-nm"), Path(temporary),
+        )
+    if digest(folder / filename(platform)) != item["sha256"]:
+        raise ValueError("iOS archive changed during static verification")
+    require_ios_static(item, platform, folder)
+    write_json(folder / "metadata.json", item)
+
+
 def verify_ios(platform, shell, device, team):
     validate()
     require_apple_host()
@@ -208,6 +243,7 @@ def verify_ios(platform, shell, device, team):
     from verify_ios import verify
     folder = ROOT / "dist" / platform
     item = artifact_metadata(folder, platform)
+    require_ios_static(item, platform, folder)
     item.pop("ios_validation", None)
     write_json(folder / "metadata.json", item)
     with tempfile.TemporaryDirectory(prefix="novel-core-ios-") as temporary:
@@ -215,37 +251,106 @@ def verify_ios(platform, shell, device, team):
             ROOT, META, folder / filename(platform), platform, Path(shell).resolve(), device,
             Path(temporary), IOS_SYMBOLS, folder / "ios-validation.log", team,
         )
+    require_ios_runtime(item, platform, folder)
     if digest(folder / filename(platform)) != item["sha256"]:
         raise ValueError("iOS archive changed during host verification")
     write_json(folder / "metadata.json", item)
 
 
-def require_ios_validation(item, platform, items):
+def system_version(value):
+    if not isinstance(value, str) or not re.fullmatch(r"\d+(?:\.\d+){0,2}", value):
+        raise ValueError(f"Invalid iOS system version: {value}")
+    parts = [int(part) for part in value.split(".")]
+    return tuple(parts + [0] * (3 - len(parts)))
+
+
+def require_ios_static(item, platform, folder):
     if not platform.startswith("ios-"):
         return
     toolchains = item["toolchains"]
-    arch = "x86_64" if platform == "ios-sim-x86_64" else "arm64"
-    allowed = {"2", "IOS"} if platform == "ios-arm64" else {"7", "IOSSIMULATOR"}
+    arch = IOS_ARCH[platform]
+    expected_platform = "IOS" if platform == "ios-arm64" else "IOSSIMULATOR"
+    toolchain_platforms = {
+        "IOS" if value in {"2", "IOS"} else
+        "IOSSIMULATOR" if value in {"7", "IOSSIMULATOR"} else value
+        for value in toolchains.get("macho_platforms", [])
+    }
     if (toolchains.get("archive_arch") != arch
             or set(toolchains.get("ffi_symbols", [])) != set(IOS_SYMBOLS)
-            or not toolchains.get("macho_platforms")
-            or not set(toolchains["macho_platforms"]) <= allowed
+            or toolchain_platforms != {expected_platform}
             or toolchains.get("deployment_target") != META["ios_deployment_target"]):
         raise ValueError(f"iOS archive checks missing or incompatible: {platform}")
-    if platform == "ios-arm64":
-        simulators = []
-        for simulator in ("ios-sim-arm64", "ios-sim-x86_64"):
-            other = items[simulator]
-            if any(other[key] != item[key] for key in ("core_commit", "rust_tree", "app_version")):
-                raise ValueError(f"Simulator evidence is not from the device archive's source: {simulator}")
-            require_ios_validation(other, simulator, items)
-            simulators.append({"platform": simulator, "file": other["file"], "sha256": other["sha256"]})
-        return {
-            "method": "simulator-same-source", "physical_device_runtime_verified": False,
-            "platform": platform, "sha256": item["sha256"],
-            "core_commit": item["core_commit"], "rust_tree": item["rust_tree"], "simulators": simulators,
-        }
-    verification = item.get("ios_validation", {})
+    evidence = item.get("ios_static_validation")
+    if not isinstance(evidence, dict):
+        raise ValueError(f"iOS static SDK/link verification missing: {platform}; Release blocked")
+    link = evidence.get("link")
+    dependencies = link.get("dependencies", []) if isinstance(link, dict) else []
+    generated = (ROOT / "rust/src/frb_generated.rs").read_text(encoding="utf-8")
+    expected_hash = int(re.search(r"FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = (-?\d+);", generated)[1])
+    expected_target = (
+        f"{arch}-apple-ios{META['ios_deployment_target']}"
+        + ("" if platform == "ios-arm64" else "-simulator")
+    )
+    expected_sdk = "iphoneos" if platform == "ios-arm64" else "iphonesimulator"
+    binding_hashes = evidence.get("shell_binding_sha256", {})
+    log = Path(folder) / "ios-static-validation.log"
+    versions_valid = (
+        isinstance(evidence.get("minimum_member_minimum_os"), str)
+        and isinstance(evidence.get("maximum_member_minimum_os"), str)
+    )
+    minimum_member = maximum_member = None
+    if versions_valid:
+        try:
+            minimum_member = system_version(evidence["minimum_member_minimum_os"])
+            maximum_member = system_version(evidence["maximum_member_minimum_os"])
+        except ValueError:
+            versions_valid = False
+    if (evidence.get("method") != "static-macho-sdk-link"
+            or evidence.get("platform") != platform
+            or evidence.get("sha256") != item["sha256"]
+            or evidence.get("arch") != arch
+            or evidence.get("archive_architectures") != [arch]
+            or evidence.get("macho_platforms") != [expected_platform]
+            or not isinstance(evidence.get("version_load_commands"), int)
+            or evidence.get("version_load_commands", 0) < 1
+            or not versions_valid
+            or minimum_member is None
+            or maximum_member is None
+            or minimum_member > maximum_member
+            or maximum_member > system_version(META["ios_deployment_target"])
+            or not isinstance(evidence.get("ffi_symbols"), list)
+            or set(evidence.get("ffi_symbols", [])) != set(IOS_SYMBOLS)
+            or evidence.get("shell_commit") != META["app_commit"]
+            or evidence.get("frb_codegen_version") != META["frb_version"]
+            or evidence.get("frb_content_hash") != expected_hash
+            or set(binding_hashes) != IOS_BINDINGS
+            or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+                   for value in binding_hashes.values())
+            or not isinstance(link, dict)
+            or link.get("arch") != arch
+            or link.get("target") != expected_target
+            or link.get("platform") != expected_platform
+            or link.get("deployment_target") != META["ios_deployment_target"]
+            or not isinstance(link.get("minimum_os"), str)
+            or system_version(link["minimum_os"]) != system_version(META["ios_deployment_target"])
+            or link.get("sdk") != expected_sdk
+            or link.get("sdk_version") != toolchains.get("sdk_version")
+            or not isinstance(link.get("linked_sdk_version"), str)
+            or system_version(link["linked_sdk_version"]) != system_version(toolchains.get("sdk_version", ""))
+            or not isinstance(dependencies, list) or not dependencies
+            or dependencies != sorted(set(dependencies))
+            or any(not isinstance(value, str)
+                   or not value.startswith(("/usr/lib/", "/System/Library/Frameworks/"))
+                   for value in dependencies)
+            or not log.is_file() or evidence.get("log_sha256") != digest(log)):
+        raise ValueError(f"iOS static SDK/link verification missing or stale: {platform}; Release blocked")
+    return evidence
+
+
+def require_ios_runtime(item, platform, folder):
+    verification = item.get("ios_validation")
+    if not isinstance(verification, dict):
+        raise ValueError(f"iOS host load/version verification missing or stale: {platform}; Release blocked")
     generated = (ROOT / "rust/src/frb_generated.rs").read_text(encoding="utf-8")
     expected_hash = int(re.search(r"FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = (-?\d+);", generated)[1])
     cargo = tomllib.loads((ROOT / "rust/Cargo.toml").read_text(encoding="utf-8"))
@@ -257,16 +362,16 @@ def require_ios_validation(item, platform, items):
             or result.get("ok") is not True
             or result.get("hash") != expected_hash
             or result.get("version") != f"fqapi_core {cargo['package']['version']}"
-            or result.get("arch") != ("x86_64" if platform == "ios-sim-x86_64" else "arm64")
+            or result.get("arch") != IOS_ARCH[platform]
             or device.get("targetPlatform") != "ios"
             or device.get("emulator") != platform.startswith("ios-sim-")
             or not device.get("id")):
         raise ValueError(f"iOS host load/version verification missing or stale: {platform}; Release blocked")
     bindings = verification.get("shell_binding_sha256", {})
-    log = ROOT / "incoming" / f"core-{platform}" / "ios-validation.log"
+    log = Path(folder) / "ios-validation.log"
     if (verification.get("shell_commit") != META["app_commit"]
             or verification.get("flutter", {}).get("frameworkVersion") != META["ios_smoke_flutter_version"]
-            or set(bindings) != {"api.dart", "frb_generated.dart", "frb_generated.io.dart"}
+            or set(bindings) != IOS_BINDINGS
             or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
                    for value in bindings.values())
             or not log.is_file() or verification.get("log_sha256") != digest(log)):
@@ -274,17 +379,67 @@ def require_ios_validation(item, platform, items):
     return verification
 
 
-def incoming_metadata():
+def require_ios_group(items, require_runtime=False):
+    ios = ("ios-arm64", "ios-sim-arm64", "ios-sim-x86_64")
+    static = {
+        platform: require_ios_static(
+            items[platform], platform, ROOT / "incoming" / f"core-{platform}"
+        )
+        for platform in ios
+    }
+    source = {key: items["ios-arm64"][key] for key in ("core_commit", "rust_tree", "app_version")}
+    for platform in ios:
+        if any(items[platform][key] != value for key, value in source.items()):
+            raise ValueError(f"iOS archive is not from the same source: {platform}")
+    runtime = {}
+    for platform in ios:
+        present = "ios_validation" in items[platform]
+        if require_runtime and platform.startswith("ios-sim-") and not present:
+            raise ValueError(f"Manual iOS simulator runtime verification is missing: {platform}")
+        if present:
+            runtime[platform] = require_ios_runtime(
+                items[platform], platform, ROOT / "incoming" / f"core-{platform}"
+            )
+    simulators = []
+    for platform in ("ios-sim-arm64", "ios-sim-x86_64"):
+        entry = {
+            "platform": platform,
+            "file": items[platform]["file"],
+            "sha256": items[platform]["sha256"],
+            "static_verified": True,
+            "runtime_verified": platform in runtime,
+        }
+        if platform in runtime:
+            entry["runtime_validation"] = runtime[platform]
+        simulators.append(entry)
+    return {
+        "ios-arm64": {
+            "method": "static-macho-sdk-link",
+            "physical_device_runtime_verified": "ios-arm64" in runtime,
+            "static_validation": static["ios-arm64"],
+            "simulators": simulators,
+        },
+        **{
+            platform: {
+                **static[platform],
+                "runtime_verified": platform in runtime,
+                **({"runtime_validation": runtime[platform]} if platform in runtime else {}),
+            }
+            for platform in ("ios-sim-arm64", "ios-sim-x86_64")
+        },
+    }
+
+
+def incoming_metadata(require_runtime=False):
     items = {platform: artifact_metadata(ROOT / "incoming" / f"core-{platform}", platform)
              for platform in TARGETS}
-    for platform, item in items.items():
-        require_ios_validation(item, platform, items)
+    require_ios_group(items, require_runtime)
     return items
 
 
-def assemble():
+def assemble(require_runtime=False):
     validate()
-    items = incoming_metadata()
+    items = incoming_metadata(require_runtime)
     out = ROOT / "release-assets"
     out.mkdir(exist_ok=False)
     for platform in TARGETS:
@@ -294,8 +449,7 @@ def assemble():
         "core_commit": run("git", "rev-parse", "HEAD", capture=True), "app_version": VERSION,
         "libraries": [{"platform": platform, "file": item["file"], "sha256": item["sha256"],
                        "bytes": item["bytes"]} for platform, item in items.items()],
-        "ios_validation": {platform: require_ios_validation(item, platform, items)
-                           for platform, item in items.items() if platform.startswith("ios-")},
+        "ios_validation": require_ios_group(items, require_runtime),
     })
 
 
@@ -323,20 +477,42 @@ def publish():
     run("gh", "release", "edit", TAG, "--repo", repo, "--draft=false", "--latest=false")
 
 
-parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("command", choices=["validate", "setup", "checks", "build", "verify-ios", "assemble", "publish"])
-parser.add_argument("--platform", choices=TARGETS)
-parser.add_argument("--shell", help="Read-only novel-sound source tree supplying the real FRB Dart bindings")
-parser.add_argument("--device", help="iOS device ID, or auto to boot an existing matching simulator")
-parser.add_argument("--team", help="Apple development team ID for signing the physical-device host")
-args = parser.parse_args()
-if args.command == "verify-ios":
-    if not args.platform or not args.platform.startswith("ios-") or not args.shell or not args.device:
-        parser.error("verify-ios requires an iOS --platform, --shell and --device")
-    verify_ios(args.platform, args.shell, args.device, args.team)
-elif args.command in ("setup", "build"):
-    if args.command == "build" and not args.platform:
-        parser.error("build requires --platform")
-    globals()[args.command](args.platform)
-else:
-    globals()[args.command]()
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "command",
+        choices=[
+            "validate", "setup", "checks", "build", "verify-ios-static",
+            "verify-ios", "assemble", "publish",
+        ],
+    )
+    parser.add_argument("--platform", choices=TARGETS)
+    parser.add_argument("--shell", help="Read-only novel-sound source tree supplying the real FRB Dart bindings")
+    parser.add_argument("--device", help="iOS device ID, or auto to boot an existing matching simulator")
+    parser.add_argument("--team", help="Apple development team ID for signing the physical-device host")
+    parser.add_argument(
+        "--require-ios-runtime", action="store_true",
+        help="Require simulator runtime handshake evidence while assembling",
+    )
+    args = parser.parse_args(argv)
+    if args.command in ("verify-ios-static", "verify-ios"):
+        if not args.platform or not args.platform.startswith("ios-") or not args.shell:
+            parser.error(f"{args.command} requires an iOS --platform and --shell")
+        if args.command == "verify-ios" and not args.device:
+            parser.error("verify-ios requires --device")
+        if args.command == "verify-ios-static":
+            verify_ios_static(args.platform, args.shell)
+        else:
+            verify_ios(args.platform, args.shell, args.device, args.team)
+    elif args.command in ("setup", "build"):
+        if args.command == "build" and not args.platform:
+            parser.error("build requires --platform")
+        globals()[args.command](args.platform)
+    elif args.command == "assemble":
+        assemble(args.require_ios_runtime)
+    else:
+        globals()[args.command]()
+
+
+if __name__ == "__main__":
+    main()
