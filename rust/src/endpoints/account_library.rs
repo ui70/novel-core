@@ -39,6 +39,11 @@ struct CaptureRequest {
     #[serde(default)]
     book_ids: Vec<String>,
     folder_id: Option<String>,
+    // Upstream shelf/list silently truncates at 1000 rows unless the caller
+    // supplies an explicit count. This is a read-only page-size hint, not a
+    // pagination cursor: the handler rejects offsets for shelf snapshots.
+    #[serde(default)]
+    count: Option<u32>,
 }
 
 fn response(status: u16, payload: Value) -> Response {
@@ -108,6 +113,9 @@ pub async fn handle(ctx: &Ctx, req: &Request) -> Response {
         return failure(400, "未取得有效登录态，请重新在官方页面登录");
     }
     if input.offset > 100_000
+        || input
+            .count
+            .is_some_and(|count| count == 0 || count > 20_000)
         || !matches!(input.book_type, 0..=6 | 35)
         || input.book_ids.len() > 50
         || input.book_ids.iter().any(|id| numeric_id(id).is_none())
@@ -175,6 +183,10 @@ pub async fn handle(ctx: &Ctx, req: &Request) -> Response {
         }
         Resource::ShelfList => {
             url.query_pairs_mut().append_pair("server_time", "0");
+            if let Some(count) = input.count {
+                url.query_pairs_mut()
+                    .append_pair("count", &count.to_string());
+            }
         }
         Resource::ProgressList => {
             // Single first page only. Do not claim completeness until each
@@ -211,7 +223,12 @@ pub async fn handle(ctx: &Ctx, req: &Request) -> Response {
         Resource::Tabs => {
             url.query_pairs_mut().append_pair("session_data", "");
         }
-        Resource::ShelfInfo => {}
+        Resource::ShelfInfo => {
+            if let Some(count) = input.count {
+                url.query_pairs_mut()
+                    .append_pair("count", &count.to_string());
+            }
+        }
     }
     let body = match body.map(|value| serde_json::to_vec(&value)).transpose() {
         Ok(body) => body,
