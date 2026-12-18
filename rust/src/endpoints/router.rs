@@ -75,6 +75,16 @@ fn match_chapters(parts: &[&str], q: &Params) -> Option<RouteMatch> {
                 params: p,
             })
         }
+        // 批量章节元数据（官方 `directory/all_infos`）：一次拿多章标题/卷名/
+        // 字数/有声时长。静态段必须在「把首段当 item_ids」之前拦住。
+        "infos" => {
+            let mut p = q.clone();
+            set_query_alias(&mut p, "item_ids", "ids");
+            return Some(RouteMatch {
+                api: "directory_all_infos",
+                params: p,
+            });
+        }
         _ => {}
     }
 
@@ -152,6 +162,28 @@ fn match_books(parts: &[&str], q: &Params) -> Option<RouteMatch> {
     if parts.is_empty() {
         return None;
     }
+    // 静态段先于「首段就是 book_id」判断：否则 `/books/batch` 会被当成
+    // 一本叫做 `batch` 的书去打 `detail/v`，`/books/updates` 同理。
+    match parts[0] {
+        // 批量书籍详情（官方 `bookapi/multi-detail`）：`?ids=1,2,3`
+        "batch" => {
+            let mut p = q.clone();
+            set_query_alias(&mut p, "book_ids", "ids");
+            set_query_alias(&mut p, "book_ids", "book_id");
+            return Some(RouteMatch {
+                api: "book_multi_detail",
+                params: p,
+            });
+        }
+        // 书架更新探测（官方 `bookapi/book_update/query`）
+        "updates" => {
+            return Some(RouteMatch {
+                api: "book_update_query",
+                params: q.clone(),
+            })
+        }
+        _ => {}
+    }
     let id = parts[0];
     let mut p = q.clone();
     p.set("book_id", id);
@@ -195,6 +227,21 @@ fn match_books(parts: &[&str], q: &Params) -> Option<RouteMatch> {
             },
             params: p,
         }),
+        // 单本附加开关（官方 `bookapi/book_extra`）
+        "extra" => Some(RouteMatch {
+            api: "book_extra",
+            params: p,
+        }),
+        // 单本书的批量章节信息（官方 `directory/all_infos`），`?item_ids=` 必填
+        "chapter-infos" => {
+            let mut p = q.clone();
+            p.set("book_id", id);
+            set_query_alias(&mut p, "item_ids", "ids");
+            Some(RouteMatch {
+                api: "directory_all_infos",
+                params: p,
+            })
+        }
         "comments" => Some(RouteMatch {
             api: "book_comments_legacy",
             params: p,

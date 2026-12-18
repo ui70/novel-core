@@ -282,6 +282,41 @@ fn rest_paths_match_the_go_route_table() {
             "forum_id",
             vec![("author_user_id", "a"), ("book_id", "b"), ("item_id", "i")],
         ),
+        // 书架/列表批量详情（官方 bookapi/multi-detail）
+        (
+            "/api/v1/books/batch",
+            vec![("ids", "1,2,3")],
+            "book_multi_detail",
+            vec![("book_ids", "1,2,3")],
+        ),
+        (
+            "/api/v1/books/batch",
+            vec![("book_id", "9")],
+            "book_multi_detail",
+            vec![("book_ids", "9")],
+        ),
+        // 书架更新探测（官方 bookapi/book_update/query）
+        ("/api/v1/books/updates", vec![], "book_update_query", vec![]),
+        // 单本附加开关（官方 bookapi/book_extra）
+        (
+            "/api/v1/books/7535538904091331608/extra",
+            vec![],
+            "book_extra",
+            vec![("book_id", "7535538904091331608")],
+        ),
+        // 批量章节元数据（官方 directory/all_infos）
+        (
+            "/api/v1/chapters/infos",
+            vec![("ids", "11,22")],
+            "directory_all_infos",
+            vec![("item_ids", "11,22")],
+        ),
+        (
+            "/api/v1/books/7535538904091331608/chapter-infos",
+            vec![("item_ids", "11")],
+            "directory_all_infos",
+            vec![("book_id", "7535538904091331608"), ("item_ids", "11")],
+        ),
         // trailing slash normalisation
         (
             "/api/v1/books/123/",
