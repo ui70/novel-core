@@ -50,7 +50,15 @@ const ANONYMOUS_PLAYER_URL: &str =
 
 const VIDEO_TAB_PLAYER_PATH: &str = "/reading/bookapi/video_tab/multi_video_model/v1/";
 
-const VIDEO_MODEL_PLAYER_PATH: &str = "/novel/player/video_model/v1/";
+/// The playback door captured from the official 7.0.9.32 app on 2026-12-18:
+/// the batch `multi_video_model` endpoint.
+///
+/// That capture only ever uses `POST /novel/player/multi_video_model/v1/`
+/// (`biz_param` + `mixed_video_id_map`) and `/novel/player/multi_video_detail/v1/`;
+/// `/novel/player/video_model/v1/` is absent. Hitting the legacy path returns
+/// `HTTP 200` with an empty body on both the a and c hosts, which is where
+/// `result=empty body_len=0` came from.
+const VIDEO_MODEL_PLAYER_PATH: &str = "/novel/player/multi_video_model/v1/";
 
 /// Hard cap on playback-door attempts per request, re-probe and rotation round
 /// included.
@@ -404,16 +412,15 @@ fn video_model_body(video_id: &str) -> ApiResult<Vec<u8>> {
             "detail_page_version": 0,
             "device_level": 3,
             "disable_digg_stat": false,
-            "from_video_id": "",
             "need_all_video_definition": true,
             "need_mp4_align": false,
-            "source": 9,
             "use_os_player": false,
             "use_server_dns": false,
-            "video_platform": 3,
+            "video_platform": 1024,
         },
-        "content_type": 1004,
-        "video_id": video_id,
+        "mixed_video_id_map": {
+            "1004": [video_id],
+        },
     }))
     .map_err(|error| ApiError::Internal(format!("marshal video model body: {error}")))?;
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
