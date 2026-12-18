@@ -233,8 +233,11 @@ pub fn argus_get_sign(p: &ArgusParams) -> String {
     bean.put_utf8(20, "none");
     bean.put_varint(21, 738);
 
+    let device_type = crate::sign::query_param(&p.query_string, "device_type")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "NX551J".to_string());
     let mut sub23 = ProtoBuf::new();
-    sub23.put_utf8(1, "NX551J");
+    sub23.put_utf8(1, &device_type);
     sub23.put_varint(2, 8196);
     sub23.put_varint(4, 0x80E0_D800);
     bean.put_protobuf(23, &sub23);
