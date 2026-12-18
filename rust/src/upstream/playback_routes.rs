@@ -29,9 +29,14 @@ pub(crate) const EMPTY_ROTATE_ROUNDS: u32 = 2;
 
 /// The v5 signed player door (single host, the one the app ships).
 pub(crate) const V5_PLAYER_HOST: &str = "https://api5-normal-sinfonlinea.fqnovel.com";
+/// The model door's host table, in attempt order.
+///
+/// `c` comes first because the 2026-12-18 capture (app 7.0.9.32) shows every
+/// `POST /novel/player/multi_video_model/v1/` going to `c`, while `a` only ever
+/// answered `HTTP 200` with zero bytes for the player paths.
 pub(crate) const VIDEO_MODEL_HOSTS: [&str; 2] = [
-    "https://api5-normal-sinfonlinea.fqnovel.com",
     "https://api5-normal-sinfonlinec.fqnovel.com",
+    "https://api5-normal-sinfonlinea.fqnovel.com",
 ];
 /// The signed `GET video_tab` fallback door.
 ///
@@ -47,8 +52,9 @@ pub(crate) enum Door {
     AnonymousV5,
     /// `POST /novel/player/multi_video_model/player/v1` with the v5 signature.
     V5Player,
-    /// `POST /novel/player/video_model/v1/`, the official single-episode door,
-    /// also signed with the v5 player envelope.
+    /// `POST /novel/player/multi_video_model/v1/`, the official batch model
+    /// door the app uses for every short-drama episode, signed with the v5
+    /// player envelope.
     VideoModel,
     /// `GET /reading/bookapi/video_tab/multi_video_model/v1/` signed with the
     /// regular request signer; the official app keeps this path.
@@ -84,7 +90,8 @@ impl Route {
         match self.door {
             Door::AnonymousV5 => "anon",
             Door::V5Player => "v5",
-            Door::VideoModel if self.host_index == 1 => "model-c",
+            // Index 0 is the `c` host (see [`VIDEO_MODEL_HOSTS`]).
+            Door::VideoModel if self.host_index == 0 => "model-c",
             Door::VideoModel => "model-a",
             Door::VideoTab => "tab-b",
         }
@@ -415,8 +422,9 @@ mod tests {
     #[test]
     fn route_tags_stay_short_and_address_free() {
         let tags: Vec<&str> = routes().iter().map(|route| route.tag()).collect();
-        assert_eq!(tags, vec!["anon", "v5", "model-a", "model-c", "tab-b"]);
+        assert_eq!(tags, vec!["anon", "v5", "model-c", "model-a", "tab-b"]);
         assert_ne!(routes()[2].host(), routes()[3].host());
+        assert!(routes()[2].host().contains("sinfonlinec"));
         assert!(tags.iter().all(|tag| !tag.contains("fqnovel")));
         assert!(routes()
             .iter()
