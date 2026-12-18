@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard};
 
 const V5_PATH: &str = LEGACY_V5_PLAYER_PATH;
-const MODEL_PATH: &str = "/novel/player/video_model/v1/";
+const MODEL_PATH: &str = "/novel/player/multi_video_model/v1/";
 const TAB_PATH: &str = "/reading/bookapi/video_tab/multi_video_model/v1/";
 const VIDEO_ID: &str = "7312345678901234567";
 

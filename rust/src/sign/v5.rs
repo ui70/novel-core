@@ -24,14 +24,14 @@ const DEVICE_TYPE: &str = "PGT-AN10";
 const OS_VERSION: &str = "12";
 const DEVICE_BRAND: &str = "HONOR";
 const OS_API: &str = "31";
-const RESOLUTION: &str = "1312*2848";
-const DPI: &str = "480";
+const RESOLUTION: &str = "1920*1080";
+const DPI: &str = "280";
 const ANONYMOUS_RESOLUTION: &str = "1920*1080";
 const ANONYMOUS_DPI: &str = "280";
 const ANONYMOUS_ROM_VERSION: &str = "V417IR+release-keys";
 const LICENSE: i64 = 646_637_794;
 const USER_AGENT: &str =
-    "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)";
+    "com.phoenix.read/74332 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)";
 
 const MAGIC: [u8; 16] = [
     0x2d, 0x4b, 0x4f, 0xca, 0x49, 0x75, 0x0d, 0x43, 0x3f, 0xb5, 0xae, 0x2c, 0x22, 0x6d, 0xcc, 0x56,
@@ -547,6 +547,7 @@ fn medusa(
     query_hash: &[u8; 32],
     body_md5: &[u8; 16],
     ts: u32,
+    now_ms: i64,
     identity: &V5Identity<'_>,
     state: &ProcessState,
     entropy: Entropy,
@@ -555,28 +556,64 @@ fn medusa(
     let license = LICENSE.to_string();
     let f13 = hash_f13_v5(query_hash, body_md5, ts);
     let flags = [0u8; 8];
+    let sec_token = anonymous_medusa_token(&state.nonce);
+    let env_launch = rand::thread_rng().gen_range(0..21) + 100;
+    let env_pid = rand::thread_rng().gen_range(0..2000) + 10001;
 
     let device = proto(&[
         (1, Field::Sint(1)),
         (2, Field::Sint(2)),
         string_field(3, &app_id),
         string_field(4, identity.device_id),
-        string_field(5, &state.nonce),
+        string_field(5, &sec_token),
         string_field(6, "!noperm!"),
+        (7, Field::Sint(-888888)),
+        (8, Field::Sint(-888888)),
+        (9, Field::Sint(3)),
+        (10, Field::Sint(-888888)),
+        string_field(11, "!notset!"),
         string_field(12, "Asia/Shanghai,8"),
         string_field(13, "zh_CN"),
+        (14, Field::Sint(4)),
+        (16, Field::Float(0.0)),
+        (17, Field::Float(0.0)),
+        (18, Field::Float(0.0)),
+        (19, Field::Float(0.0)),
+        (20, Field::Float(0.0)),
+        (21, Field::Float(0.0)),
         string_field(22, OS_VERSION),
+        (23, Field::Sint(41)),
+        (24, Field::Sint(36)),
         (25, Field::Sint(state.started_ms)),
+        (26, Field::Sint(state.started_ms)),
+        (27, Field::Sint(state.started_ms)),
+        (28, Field::Sint(now_ms)),
+        (29, Field::Sint(-1)),
         string_field(30, DEVICE_TYPE),
-        string_field(31, "HONOR"),
+        string_field(31, DEVICE_BRAND),
         string_field(32, DEVICE_TYPE),
-        string_field(34, "HONOR"),
+        string_field(33, DEVICE_TYPE),
+        string_field(34, DEVICE_BRAND),
+        string_field(35, DEVICE_BRAND),
+        string_field(36, DEVICE_BRAND),
+        (38, Field::Sint(31)),
     ]);
 
+    let env_13 = proto(&[
+        (1, Field::Sint(ts as i64)),
+        (2, Field::Sint(-2)),
+        (4, Field::Sint(200)),
+    ]);
     let environment = proto(&[
+        (1, Field::Sint(env_launch)),
+        (2, Field::Sint(247235599)),
+        (3, Field::Sint(247235596)),
+        (5, Field::Sint(7)),
         string_field(6, "v04.10.03.04-bugfix"),
+        (7, Field::Sint(env_pid)),
         string_field(8, CHANNEL),
         bytes_field(12, &device),
+        bytes_field(13, &env_13),
         string_field(14, VERSION_NAME),
     ]);
 
@@ -597,15 +634,16 @@ fn medusa(
         (
             15,
             Field::Bytes(proto(&[
-                (1, Field::Sint(1)),
-                (2, Field::Sint(1)),
-                (3, Field::Sint(1)),
-                (5, Field::Sint(1)),
+                (1, Field::Sint(305)),
+                (2, Field::Sint(4)),
+                (3, Field::Sint(694367)),
+                (5, Field::Sint(1621072674)),
             ])),
         ),
+        string_field(16, &sec_token),
         (17, Field::Sint(ts as i64)),
         string_field(20, "none"),
-        (21, Field::Sint(377)),
+        (21, Field::Sint(312)),
         bytes_field(23, &environment),
         string_field(
             24,
@@ -684,7 +722,9 @@ fn anonymous_medusa(
     state: &ProcessState,
     entropy: AnonymousEntropy,
 ) -> Result<String, String> {
-    const FLAGS: [u8; 8] = [0x44, 0x80, 0, 0, 0, 0, 0, 0];
+    // The upstream rejects the legacy risk flags (0x40, 0x01) since
+    // 2026-12-02; lvguo-core clears them (commit 98e13a6).
+    const FLAGS: [u8; 8] = [0u8; 8];
     const ENV_13: i64 = -2;
     const ENV_14: i64 = 200;
     const NESTED: [(i64, i64); 4] = [(1, 305), (2, 4), (3, 694367), (5, 1621072674)];
@@ -1056,20 +1096,31 @@ pub(crate) fn sign_anonymous_playback_v5(
         let medusa =
             anonymous_medusa(&query_hash, &body_md5, ts, now_ms, identity, state, entropy)?;
         let url = format!("{base}?{query}");
+        let argus = super::argus::argus_get_sign(&super::argus::ArgusParams {
+            query_string: query.clone(),
+            stub_hex: hex::encode_upper(body_md5),
+            timestamp: ts as i64,
+            aid: APP_ID,
+            license_id: 1_611_921_764,
+            device_id: identity.device_id.to_string(),
+            install_id: identity.install_id.to_string(),
+            style: super::argus::ArgusBeanStyle::ArgusBean551,
+            rand_field: rand::thread_rng().gen(),
+        });
+        let ladon = super::ladon::ladon_encrypt(
+            ts as i64,
+            1_611_921_764,
+            APP_ID,
+            &le32(rand::thread_rng().gen::<u32>()),
+        );
         let headers = vec![
             ("x-khronos".to_string(), ts.to_string()),
             (
                 "x-gorgon".to_string(),
                 super::gorgon::generate_v5_gorgon(&query, compressed_body, ts, entropy.gorgon),
             ),
-            (
-                "x-argus".to_string(),
-                base64::engine::general_purpose::STANDARD.encode(le32(ts)),
-            ),
-            (
-                "x-ladon".to_string(),
-                base64::engine::general_purpose::STANDARD.encode(ts.to_be_bytes()),
-            ),
+            ("x-argus".to_string(), argus),
+            ("x-ladon".to_string(), ladon),
             ("x-helios".to_string(), helios(ts, entropy.helios)),
             ("x-medusa".to_string(), medusa),
             ("x-xs-from-web".to_string(), "0".to_string()),
@@ -1122,10 +1173,39 @@ fn sign_v5_request(
         }
 
         let entropy = entropy();
-        let medusa = medusa(&query_hash, &body_md5, ts, identity, state, entropy)?;
+        let medusa = medusa(&query_hash, &body_md5, ts, now_ms, identity, state, entropy)?;
         let url = format!("{base}?{query}");
+        let stub_hex = hex::encode_upper(body_md5);
+        let argus = super::argus::argus_get_sign(&super::argus::ArgusParams {
+            query_string: query.clone(),
+            stub_hex: stub_hex.clone(),
+            timestamp: ts as i64,
+            aid: APP_ID,
+            license_id: 1_611_921_764,
+            device_id: identity.device_id.to_string(),
+            install_id: identity.install_id.to_string(),
+            style: super::argus::ArgusBeanStyle::ArgusBean551,
+            rand_field: rand::thread_rng().gen(),
+        });
+        let ladon = super::ladon::ladon_encrypt(
+            ts as i64,
+            1_611_921_764,
+            APP_ID,
+            &le32(rand::thread_rng().gen::<u32>()),
+        );
         let mut headers = vec![
             ("x-khronos".to_string(), ts.to_string()),
+            (
+                "x-gorgon".to_string(),
+                super::gorgon::generate_v5_gorgon(
+                    &query,
+                    body.unwrap_or(&[]),
+                    ts,
+                    rand::thread_rng().gen(),
+                ),
+            ),
+            ("x-argus".to_string(), argus),
+            ("x-ladon".to_string(), ladon),
             ("x-helios".to_string(), helios(ts, entropy.helios)),
             ("x-medusa".to_string(), medusa),
             ("User-Agent".to_string(), USER_AGENT.to_string()),
@@ -1137,7 +1217,7 @@ fn sign_v5_request(
                 "application/json; charset=utf-8".to_string(),
             ));
             headers.push(("Content-Encoding".to_string(), "gzip".to_string()));
-            headers.push(("x-ss-stub".to_string(), hex::encode_upper(body_md5)));
+            headers.push(("x-ss-stub".to_string(), stub_hex));
         }
         return Ok(V5Request { url, headers });
     }
@@ -1167,7 +1247,7 @@ mod tests {
             &[],
         );
         assert!(playback_envelope_is_full(&query));
-        assert!(!playback_envelope_is_full(&query.replace("&dpi=480", "")));
+        assert!(!playback_envelope_is_full(&query.replace("&dpi=280", "")));
         assert!(!playback_envelope_is_full(
             "aid=8662&_rticket=1700000000000"
         ));
@@ -1192,8 +1272,8 @@ mod tests {
              &language=zh\
              &os_api=31\
              &manifest_version_code=74332\
-             &resolution=1312*2848\
-             &dpi=480\
+             &resolution=1920*1080\
+             &dpi=280\
              &host_abi=arm64-v8a\
              &dragon_device_type=phone\
              &pv_player=74332\
@@ -1327,7 +1407,7 @@ mod tests {
                 1_700_000_000,
                 0x1234,
             ),
-            "840434124001185d1e30dc93eebe1364e71df6105a46126993f2"
+            "840434120000185d1e30dc93eebe1364e71df6105a46126993f2"
         );
     }
 
@@ -1375,7 +1455,7 @@ mod tests {
         .expect("anonymous medusa");
         assert_eq!(
             hex::encode(Sha256::digest(medusa.as_bytes())),
-            "1dcbde6e6b80b7270d7276a129fc88ff71596f478549e0b5f09893a19c8ae35d"
+            "5e881c8efff654c895b0748209bf4340fee76615696a0d05a8b33f6f6fa31928"
         );
     }
 }
