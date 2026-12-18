@@ -56,7 +56,10 @@ pub(crate) fn generate_v5_gorgon(query: &str, body: &[u8], ts: u32, nonce: u16) 
 
     let mut out = String::with_capacity(6 + data.len() * 2);
     out.push_str("8404");
-    for byte in [nonce as u8, (nonce >> 8) as u8, 0x40, 1] {
+    // The upstream rejects the legacy risk flags (0x40, 0x01) since
+    // 2026-12-02; lvguo-core clears them in both the medusa bean and the
+    // x-gorgon header (commit 98e13a6).
+    for byte in [nonce as u8, (nonce >> 8) as u8, 0, 0] {
         out.push_str(&format!("{byte:02x}"));
     }
     for byte in data {
