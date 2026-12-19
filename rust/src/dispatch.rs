@@ -150,6 +150,7 @@ async fn read_range(path: &Path, offset: u64, length: u64) -> Result<Vec<u8>, St
 /// Routes whose handler reads the POST body rather than URL/query arguments.
 const ACCOUNT_HISTORY_PATH: &str = "/api/v1/account/fanqie/history";
 const ACCOUNT_LIBRARY_PATH: &str = "/api/v1/account/fanqie/library";
+const COMMENTS_CONFIG_SET_PATH: &str = "/api/v1/comments/config/set";
 
 /// Largest body the account routes accept. Both handlers reject anything
 /// above this, so the loopback adapter refuses it before buffering.
@@ -161,6 +162,7 @@ pub const ACCOUNT_REQUEST_BODY_LIMIT: usize = 16 * 1024;
 pub fn request_body_limit(path: &str) -> Option<usize> {
     match path {
         ACCOUNT_HISTORY_PATH | ACCOUNT_LIBRARY_PATH => Some(ACCOUNT_REQUEST_BODY_LIMIT),
+        COMMENTS_CONFIG_SET_PATH => Some(ACCOUNT_REQUEST_BODY_LIMIT),
         _ => None,
     }
 }
@@ -177,7 +179,27 @@ const DEVICE_BOUND_WRITE_APIS: &[&str] = &[
     "playlet_comment_add",
     "playlet_comment_digg",
     "playlet_comment_reply",
+    "user_config_set",
 ];
+
+/// Merge a JSON object body into `Params` (string values verbatim, other
+/// values JSON-encoded). Only routes listed in `request_body_limit` carry a
+/// body this far; every other route ignores it.
+fn merge_json_body(params: &mut Params, body: &[u8]) {
+    if body.is_empty() {
+        return;
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(body) else {
+        return;
+    };
+    for (key, value) in map {
+        let text = match value {
+            serde_json::Value::String(text) => text,
+            other => other.to_string(),
+        };
+        params.set(&key, &text);
+    }
+}
 
 /// Whether `path` addresses a device-bound write route.
 ///
@@ -244,6 +266,9 @@ pub async fn dispatch(server: &Server, req: &Request) -> Response {
         }
     };
     params = m.params;
+    if path == COMMENTS_CONFIG_SET_PATH {
+        merge_json_body(&mut params, &req.body);
+    }
 
     // Method enforcement for device-bound writes: see DEVICE_BOUND_WRITE_APIS
     // and the note it references.
