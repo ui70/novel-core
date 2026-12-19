@@ -16,9 +16,10 @@ use tokio::io::AsyncWriteExt;
 use tokio::time::Instant;
 
 use crate::endpoints::base::{
-    video_detail_headers, video_detail_url, Upstream, UpstreamMode, UpstreamRequestSpec,
-    UA_ANDROID_BROWSER, UA_WINDOWS_BROWSER,
+    reading724_with, video_detail_headers, video_detail_url, Upstream, UpstreamMode,
+    UpstreamRequestSpec, HOST_FQNOVELC, UA_ANDROID_BROWSER, UA_WINDOWS_BROWSER,
 };
+use crate::endpoints::book::KLINK_EGDI;
 use crate::endpoints::util::{default_val, go_query_escape, int_default, user_agent_headers};
 use crate::endpoints::{Ctx, Params, Server};
 use crate::error::{ApiError, ApiResult};
@@ -31,6 +32,13 @@ const SPADE_CONSTANTS: [u8; 64] = [
     167, 46, 55, 193, 169, 90, 47, 31, 5, 165, 24, 146, 174, 242, 148, 151, 50, 182, 42, 56, 170,
     221, 88,
 ];
+
+const MULTI_VIDEO_DETAIL_PATH: &str = "/novel/player/multi_video_detail/v1/";
+/// 官方一屏最多 5 部、HAR 里最多一次 7 个；切 20 片留余量。
+const MULTI_VIDEO_DETAIL_BATCH: usize = 20;
+/// 官方 `image_shrink_datas_str`：base64(`[{"image_type":3,"image_width":1221,
+/// "shrink_type":3},{"image_type":4,"image_width":108,"shrink_type":4}]`)。
+const MULTI_VIDEO_IMAGE_SHRINK_DATAS: &str = "W3siaW1hZ2VfdHlwZSI6MywiaW1hZ2Vfd2lkdGgiOjEyMjEsInNocmlua190eXBlIjozfSx7ImltYWdlX3R5cGUiOjQsImltYWdlX3dpZHRoIjoxMDgsInNocmlua190eXBlIjo0fV0=";
 
 const FALLBACK_USER_AGENT: &str = "com.xs.fm/632 (Linux; U; Android 15; zh_CN; 23049RAD8C; Build/AQ3A.250226.002; Cronet/TTNetVersion:fc4cebd3 2024-12-10 QuicVersion:d9628e3d 2024-10-11)";
 
@@ -3652,9 +3660,113 @@ pub(crate) use crate::cenc::{apply_cenc_index, build_cenc_index, mp4_needs_cenc_
 use crate::cenc::{decrypt_cenc_mp4, parse_stsz, Mp4Box, MAX_STSZ_SAMPLES};
 pub use crate::cenc::{CencEncRange, CencIndex, CencPatch};
 
+/// `GET /api/v1/series/batch?ids=1,2,3` -> 官方 `multi_video_detail`。
+///
+/// 返回 `data.<series_id>.video_data`，与单条 `video_detail` 同构；壳侧
+/// `SeriesDetailCache` 用它做列表级批量拉取，缺项再逐条回落。
+fn handle_series_batch<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
+    Box::pin(async move {
+        let raw = ["series_ids", "ids", "series_id"]
+            .iter()
+            .map(|key| params.get_str(key))
+            .find(|value| !value.is_empty())
+            .unwrap_or_default();
+        let ids = parse_series_ids(&raw)?;
+        let screen_width = default_val(&params.get_str("screen_width_px"), "1221");
+        let caller_scene = params.get_str("caller_scene");
+
+        let mut merged = Map::new();
+        let mut last: Option<Value> = None;
+        for chunk in ids.chunks(MULTI_VIDEO_DETAIL_BATCH) {
+            let joined = chunk.join(",");
+            let body = multi_video_detail_body(&joined, &screen_width, &caller_scene)?;
+            let resp = Upstream::new(ctx.up.clone())
+                .json(&UpstreamRequestSpec {
+                    mode: UpstreamMode::DeviceSigned,
+                    method: Some("POST".to_string()),
+                    host: HOST_FQNOVELC.to_string(),
+                    path: MULTI_VIDEO_DETAIL_PATH.to_string(),
+                    params: reading724_with(&[("klink_egdi", KLINK_EGDI), ("cdid", "{cdid}")]),
+                    body: Some(body),
+                    headers: video_detail_headers(),
+                    ..Default::default()
+                })
+                .await?;
+
+            if resp.get("code").and_then(Value::as_i64).unwrap_or(0) != 0 {
+                return Ok(resp);
+            }
+            if let Some(data) = resp.get("data").and_then(Value::as_object) {
+                for (key, value) in data {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+            last = Some(resp);
+        }
+
+        let mut out = last.ok_or_else(|| ApiError::BadRequest("缺少series_ids参数".to_string()))?;
+        out["data"] = Value::Object(merged);
+        Ok(out)
+    })
+}
+
+/// 逗号列表：允许空白与重复 id，要求每一段都是纯数字。
+fn parse_series_ids(raw: &str) -> ApiResult<Vec<String>> {
+    let mut ids: Vec<String> = Vec::new();
+    for part in raw.split(',') {
+        let id = part.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if !id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ApiError::BadRequest(
+                "series_ids format invalid (comma-separated numeric ids)".to_string(),
+            ));
+        }
+        if !ids.iter().any(|existing| existing == id) {
+            ids.push(id.to_string());
+        }
+    }
+    if ids.is_empty() {
+        return Err(ApiError::BadRequest("缺少series_ids参数".to_string()));
+    }
+    Ok(ids)
+}
+
+fn multi_video_detail_body(
+    series_ids: &str,
+    screen_width: &str,
+    caller_scene: &str,
+) -> ApiResult<Vec<u8>> {
+    let mut biz = Map::new();
+    if !caller_scene.is_empty() {
+        biz.insert("caller_scene".to_string(), json!(caller_scene));
+    }
+    biz.insert("detail_page_version".to_string(), json!(0));
+    biz.insert("disable_digg_stat".to_string(), json!(false));
+    biz.insert(
+        "image_shrink_datas_str".to_string(),
+        json!(MULTI_VIDEO_IMAGE_SHRINK_DATAS),
+    );
+    biz.insert("need_all_video_definition".to_string(), json!(false));
+    biz.insert("need_mp4_align".to_string(), json!(false));
+    biz.insert("screen_width_px".to_string(), json!(screen_width));
+    biz.insert("source".to_string(), json!(7));
+    biz.insert("use_os_player".to_string(), json!(false));
+    biz.insert("use_server_dns".to_string(), json!(false));
+
+    let out = json!({
+        "biz_param": Value::Object(biz),
+        "series_id": series_ids,
+    });
+    serde_json::to_vec(&out)
+        .map_err(|e| ApiError::Internal(format!("marshal multi video detail body: {e}")))
+}
+
 pub fn register(s: &mut Server) {
     s.add_route("video", handle_video);
     s.add_route("video_detail", handle_video_detail);
+    s.add_route("series_batch", handle_series_batch);
     s.add_route("pseries", handle_pseries);
 }
 

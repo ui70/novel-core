@@ -317,6 +317,46 @@ fn rest_paths_match_the_go_route_table() {
             "directory_all_infos",
             vec![("book_id", "7535538904091331608"), ("item_ids", "11")],
         ),
+        // 短剧批量详情（官方 multi_video_detail）
+        (
+            "/api/v1/series/batch",
+            vec![("ids", "11,22")],
+            "series_batch",
+            vec![("series_ids", "11,22")],
+        ),
+        // 开屏继续阅读推荐（官方 read_progress/recommend）
+        (
+            "/api/v1/recommend/read-progress",
+            vec![],
+            "progress_recommend",
+            vec![],
+        ),
+        // 书签与阅读器策略
+        (
+            "/api/v1/books/7535538904091331608/bookmarks",
+            vec![("limit", "0")],
+            "bookmark_list",
+            vec![("book_id", "7535538904091331608"), ("limit", "0")],
+        ),
+        (
+            "/api/v1/books/7535538904091331608/strategy",
+            vec![],
+            "reader_strategy",
+            vec![("book_id", "7535538904091331608")],
+        ),
+        // 段评显示设置：读 / 写两个路由
+        (
+            "/api/v1/comments/config",
+            vec![("book_id", "7535538904091331608")],
+            "user_config_get",
+            vec![("book_id", "7535538904091331608")],
+        ),
+        (
+            "/api/v1/comments/config/set",
+            vec![],
+            "user_config_set",
+            vec![],
+        ),
         // trailing slash normalisation
         (
             "/api/v1/books/123/",
