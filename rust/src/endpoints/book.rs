@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::endpoints::base::{
     dragon_read_headers, dragon_read_json_headers, reading724_large_screen_params, reading724_with,
-    Upstream, UpstreamMode, UpstreamRequestSpec, HOST_FQNOVEL, HOST_NOVEL_SNSSDK,
+    Upstream, UpstreamMode, UpstreamRequestSpec, HOST_FQNOVEL, HOST_FQNOVELC, HOST_NOVEL_SNSSDK,
     UA_ANDROID_BROWSER,
 };
 use crate::endpoints::util::{clean_item_ids, default_val, go_query_escape, user_agent_headers};
@@ -224,6 +224,247 @@ fn related<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Valu
     })
 }
 
+// -------------------------------------------------------------------------
+// multi_detail / directory_all_infos / book_extra / book_update_query
+// -------------------------------------------------------------------------
+//
+// 官方 7.0.9.32 抓包（`接口更新.har`）里，书架、历史、搜索结果的列表页都不再
+// 逐本打 `detail/v`，而是：
+//
+// * `GET /reading/bookapi/multi-detail/v` 批量取详情（`book_id` 逗号拼串，
+//   单次上限 100 本，已实测 100 本 / 368 KB 正常返回）；
+// * `GET /reading/bookapi/directory/all_infos/v` 批量取章节元数据
+//   （`item_ids` 逗号拼串，抓包里单次 50 条，带上每个章的有声时长）；
+// * `GET /reading/bookapi/book_update/query/v` 取「有新章节待预载」的
+//   book_id 列表，是书架更新探测的批量入口；
+// * `GET /reading/bookapi/book_extra/v` 取每本书的附加开关。
+//
+// 三个列表端点的请求头与 `novel_detail` 完全一致（`x-xs-from-web`、`lc`、
+// `sdk-version`、`passport-sdk-version`、`x-tt-store-region*`、`x-ss-dp`），
+// 只是共用 a/c 域，所以照抄同一套 Cronet 头。
+
+const MULTI_DETAIL_PATH: &str = "/reading/bookapi/multi-detail/v";
+const DIRECTORY_ALL_INFOS_PATH: &str = "/reading/bookapi/directory/all_infos/v";
+const BOOK_EXTRA_PATH: &str = "/reading/bookapi/book_extra/v";
+const BOOK_UPDATE_QUERY_PATH: &str = "/reading/bookapi/book_update/query/v";
+
+/// 官方列表类接口里固定下发的长效参数（`klink_egdi`）。它不承担鉴权，
+/// 是番茄侧做灰度分组用的公开标识；抓包里每个列表请求都会带，缺了它
+/// 部分书会返回空壳数据，所以照抄进来。
+const KLINK_EGDI: &str = "AALICSHyibT6nso6vVhSmUYe_M0JfTI3jPPJpWMYHGCMGTCBcTviDZNx";
+
+/// 单次上游请求的 id 上限：官方 App 批量详情一次最多 100 本、章节信息
+/// 一次 50 章；超限上游直接回非 0 code，所以在核心内部按这个上限切片，
+/// 把结果合并后再回给壳侧，调用方不用关心分片。
+const MULTI_DETAIL_BATCH: usize = 100;
+const ALL_INFOS_BATCH: usize = 50;
+
+/// 列表端点的请求头：与 `novel_detail` 同一套（同一个 Cronet 客户端）。
+fn reading_list_headers() -> Vec<(String, String)> {
+    pairs(&[
+        ("User-Agent", "com.dragon.read/70932 (Linux; U; Android 13; zh_CN; 2112123AC; Build/TKQ1.221114.001; Cronet/TTNetVersion:b9c3e521 2025-09-09 QuicVersion:c67e9834 2025-09-08)"),
+        ("Accept", "application/json; charset=utf-8,application/x-protobuf"),
+        ("x-xs-from-web", "0"),
+        ("x-vc-bdturing-sdk-version", "4.0.3.cn"),
+        ("lc", "101"),
+        ("sdk-version", "2"),
+        ("passport-sdk-version", "5051451"),
+        ("x-tt-store-region", "cn-sc"),
+        ("x-tt-store-region-src", "uid"),
+        ("x-ss-dp", "1967"),
+    ])
+}
+
+/// 一次批量请求的规格：路径、承载 id 列表的查询键、单批上限、附加参数。
+struct BatchSpec<'a> {
+    host: &'a str,
+    path: &'a str,
+    param_key: &'a str,
+    batch: usize,
+    extra: Vec<(String, String)>,
+}
+
+/// 按 `spec.batch` 切片请求，把各片的 `data` 数组合并成一个响应。
+///
+/// 任一非成功响应（`code != 0`）直接原样透出——壳侧本来就按上游 code
+/// 统一报错，核心不替它编错误文案。
+async fn fetch_batches(ctx: &Ctx, spec: &BatchSpec<'_>, ids: &[String]) -> ApiResult<Value> {
+    let mut merged: Option<Value> = None;
+    for chunk in ids.chunks(spec.batch) {
+        let joined = chunk.join(",");
+        let mut overrides: Vec<(&str, &str)> = Vec::with_capacity(spec.extra.len() + 3);
+        for (key, value) in &spec.extra {
+            overrides.push((key.as_str(), value.as_str()));
+        }
+        overrides.push((spec.param_key, joined.as_str()));
+        overrides.push(("klink_egdi", KLINK_EGDI));
+        overrides.push(("cdid", "{cdid}"));
+
+        let resp = Upstream::new(ctx.up.clone())
+            .json(&UpstreamRequestSpec {
+                mode: UpstreamMode::DeviceSigned,
+                host: spec.host.to_string(),
+                path: spec.path.to_string(),
+                params: reading724_with(&overrides),
+                headers: reading_list_headers(),
+                ..Default::default()
+            })
+            .await?;
+
+        if resp.get("code").and_then(Value::as_i64).unwrap_or(0) != 0 {
+            return Ok(resp);
+        }
+
+        merged = Some(match merged {
+            None => resp,
+            Some(mut acc) => {
+                if let (Some(dst), Some(src)) = (
+                    acc.get_mut("data").and_then(Value::as_array_mut),
+                    resp.get("data").and_then(Value::as_array),
+                ) {
+                    dst.extend(src.iter().cloned());
+                }
+                acc
+            }
+        });
+    }
+
+    merged.ok_or_else(|| ApiError::BadRequest("缺少book_id参数".to_string()))
+}
+
+/// 逗号列表：去空白、去首尾逗号后校验「纯数字 + 逗号」。
+fn parse_id_list(raw: &str, field: &str) -> ApiResult<Vec<String>> {
+    let cleaned = clean_item_ids(raw);
+    if cleaned.is_empty() {
+        return Err(ApiError::BadRequest(format!("缺少{field}参数")));
+    }
+    if !ITEM_IDS_RE.is_match(&cleaned) {
+        return Err(ApiError::BadRequest(format!(
+            "{field} format invalid (comma-separated numeric ids)"
+        )));
+    }
+    Ok(cleaned.split(',').map(|s| s.to_string()).collect())
+}
+
+/// 取参数，空串时用默认值（`Params` 只有 `get_str`，没有带默认值的读法）。
+fn param_or(params: &Params, key: &str, default: &str) -> String {
+    let value = params.get_str(key);
+    if value.is_empty() {
+        default.to_string()
+    } else {
+        value
+    }
+}
+
+/// `GET /api/v1/books/batch?ids=1,2,3` -> 官方 `multi-detail`。
+///
+/// 兼容三种入口键：`book_ids`（核心内部）、`ids`（壳侧简写）、
+/// `book_id`（与单本详情同名的历史调用）。
+fn book_multi_detail<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
+    Box::pin(async move {
+        let raw = ["book_ids", "ids", "book_id"]
+            .iter()
+            .map(|key| params.get_str(key))
+            .find(|v| !v.is_empty())
+            .unwrap_or_default();
+        let ids = parse_id_list(&raw, "book_id")?;
+
+        fetch_batches(
+            ctx,
+            &BatchSpec {
+                host: HOST_FQNOVELC,
+                path: MULTI_DETAIL_PATH,
+                param_key: "book_id",
+                batch: MULTI_DETAIL_BATCH,
+                extra: vec![
+                    ("book_type".to_string(), param_or(params, "book_type", "0")),
+                    (
+                        "use_shelf_book_type".to_string(),
+                        param_or(params, "use_shelf_book_type", "0"),
+                    ),
+                    ("from".to_string(), param_or(params, "from", "2")),
+                    (
+                        "get_related_audio_infos".to_string(),
+                        param_or(params, "get_related_audio_infos", "1"),
+                    ),
+                    (
+                        "need_special_url".to_string(),
+                        param_or(params, "need_special_url", "false"),
+                    ),
+                ],
+            },
+            &ids,
+        )
+        .await
+    })
+}
+
+/// `GET /api/v1/chapters/infos?ids=...`（或 `?item_ids=...`）-> 官方
+/// `directory/all_infos`：一次拿到多章的标题、卷名、字数、md5、有声时长。
+fn directory_all_infos<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
+    Box::pin(async move {
+        let raw = ["item_ids", "ids"]
+            .iter()
+            .map(|key| params.get_str(key))
+            .find(|v| !v.is_empty())
+            .unwrap_or_default();
+        let ids = parse_id_list(&raw, "item_ids")?;
+
+        fetch_batches(
+            ctx,
+            &BatchSpec {
+                host: HOST_FQNOVELC,
+                path: DIRECTORY_ALL_INFOS_PATH,
+                param_key: "item_ids",
+                batch: ALL_INFOS_BATCH,
+                extra: Vec::new(),
+            },
+            &ids,
+        )
+        .await
+    })
+}
+
+/// `GET /api/v1/books/{id}/extra` -> 官方 `book_extra`。
+fn book_extra<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
+    Box::pin(async move {
+        let book_id = params.get_str("book_id");
+        if book_id.is_empty() {
+            return Err(ApiError::BadRequest("缺少book_id参数".to_string()));
+        }
+
+        Upstream::new(ctx.up.clone())
+            .json(&UpstreamRequestSpec {
+                mode: UpstreamMode::DeviceSigned,
+                host: HOST_FQNOVELC.to_string(),
+                path: BOOK_EXTRA_PATH.to_string(),
+                params: reading724_with(&[("book_id", &book_id), ("klink_egdi", KLINK_EGDI)]),
+                headers: reading_list_headers(),
+                ..Default::default()
+            })
+            .await
+    })
+}
+
+/// `GET /api/v1/books/updates` -> 官方 `book_update/query`。
+///
+/// 响应 `data.pre_load_data.book_id` 是「有新章节、建议预载」的书 id 列表；
+/// 书架更新探测拿它做一轮批量判断，不必逐本打目录。
+fn book_update_query<'a>(ctx: &'a Ctx, _params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
+    Box::pin(async move {
+        Upstream::new(ctx.up.clone())
+            .json(&UpstreamRequestSpec {
+                mode: UpstreamMode::DeviceSigned,
+                host: HOST_FQNOVELC.to_string(),
+                path: BOOK_UPDATE_QUERY_PATH.to_string(),
+                params: reading724_with(&[("klink_egdi", KLINK_EGDI)]),
+                headers: reading_list_headers(),
+                ..Default::default()
+            })
+            .await
+    })
+}
+
 /// Go `json.Marshal` HTML-escapes `<`, `>`, `&`.
 fn go_escape_json_html(body: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len());
@@ -417,6 +658,10 @@ pub fn register(s: &mut Server) {
     s.add_route("directory", directory);
     s.add_route("novel_detail", novel_detail);
     s.add_route("related", related);
+    s.add_route("book_multi_detail", book_multi_detail);
+    s.add_route("directory_all_infos", directory_all_infos);
+    s.add_route("book_extra", book_extra);
+    s.add_route("book_update_query", book_update_query);
     s.add_route("forum_id", forum_id);
     s.add_route("item_info", item_info);
     s.add_route("book_share", book_share);
