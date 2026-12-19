@@ -5,9 +5,10 @@ use futures::future::BoxFuture;
 use serde_json::{json, Value};
 
 use crate::endpoints::base::{
-    reading724_large_screen_params, reading724_params, reading724_with, Upstream, HOST_FQNOVEL,
-    HOST_FQNOVELC,
+    reading724_large_screen_params, reading724_params, reading724_with, Upstream, UpstreamMode,
+    UpstreamRequestSpec, HOST_FQNOVEL, HOST_FQNOVELC,
 };
+use crate::endpoints::book::{reading_list_headers, KLINK_EGDI};
 use crate::endpoints::util::{clean_item_ids, default_val, int_default};
 use crate::endpoints::{Ctx, Params, Server};
 use crate::error::{ApiError, ApiResult};
@@ -19,6 +20,8 @@ const CHAPTER_SUMMARY_PATH: &str = "/reading/reader/item_summary/mget/v";
 const COMMENT_ADD_PATH: &str = "/novel/commentapi/comment/add/v1/";
 const COMMENT_REPLY_ADD_PATH: &str = "/novel/commentapi/reply/add/v1/";
 const COMMENT_DIGG_PATH: &str = "/reading/ugc/novel_comment/digg/v";
+const USER_CONFIG_GET_PATH: &str = "/novel/commentapi/user_config/get/v1/";
+const USER_CONFIG_SET_PATH: &str = "/novel/commentapi/user_config/set/v1/";
 const BOOK_COMMENTS_LEGACY_HOST: &str = "https://api3-normal-sinfonlineb.fqnovel.com";
 const BOOK_COMMENTS_LEGACY_PATH: &str = "/reading/ugc/novel_comment/book/v/";
 /// Legacy paragraph-comment reader: when the primary list endpoint answers a
@@ -766,6 +769,72 @@ fn handle_chapter_summary<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a,
     })
 }
 
+/// `GET /api/v1/comments/config?book_id=...` -> 官方 `user_config/get`。
+fn handle_user_config_get<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
+    Box::pin(async move {
+        let book_id = params.get_str("book_id");
+        if book_id.is_empty() {
+            return Err(ApiError::BadRequest("缺少book_id参数".to_string()));
+        }
+        let source = int_default(&params.get_str("comment_source"), 1501);
+        let body = json!({
+            "book_id": book_id,
+            "comment_source": source,
+        });
+        let bytes = serde_json::to_vec(&body)
+            .map_err(|e| ApiError::Internal(format!("marshal user config body: {e}")))?;
+        Upstream::new(ctx.up.clone())
+            .json(&UpstreamRequestSpec {
+                mode: UpstreamMode::DeviceSigned,
+                method: Some("POST".to_string()),
+                host: HOST_FQNOVELC.to_string(),
+                path: USER_CONFIG_GET_PATH.to_string(),
+                params: reading724_with(&[("klink_egdi", KLINK_EGDI), ("cdid", "{cdid}")]),
+                body: Some(bytes),
+                headers: reading_list_headers(),
+                ..Default::default()
+            })
+            .await
+    })
+}
+
+/// `POST /api/v1/comments/config/set` -> 官方 `user_config/set`。
+///
+/// body 形如 `{"config":{"4":1,"1":1},"commit_source":4}`；dispatch 会把
+/// JSON body 合并进 `Params`，这里再取出来。
+fn handle_user_config_set<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
+    Box::pin(async move {
+        let raw = params.get_str("config");
+        if raw.is_empty() {
+            return Err(ApiError::BadRequest("缺少config参数".to_string()));
+        }
+        let config: Value = serde_json::from_str(&raw)
+            .map_err(|_| ApiError::BadRequest("config 必须是 JSON 对象".to_string()))?;
+        if !config.is_object() {
+            return Err(ApiError::BadRequest("config 必须是 JSON 对象".to_string()));
+        }
+        let commit_source = int_default(&params.get_str("commit_source"), 4);
+        let body = json!({
+            "commit_source": commit_source,
+            "config": config,
+        });
+        let bytes = serde_json::to_vec(&body)
+            .map_err(|e| ApiError::Internal(format!("marshal user config body: {e}")))?;
+        Upstream::new(ctx.up.clone())
+            .json(&UpstreamRequestSpec {
+                mode: UpstreamMode::DeviceSigned,
+                method: Some("POST".to_string()),
+                host: HOST_FQNOVELC.to_string(),
+                path: USER_CONFIG_SET_PATH.to_string(),
+                params: reading724_with(&[("klink_egdi", KLINK_EGDI), ("cdid", "{cdid}")]),
+                body: Some(bytes),
+                headers: reading_list_headers(),
+                ..Default::default()
+            })
+            .await
+    })
+}
+
 pub fn register(s: &mut Server) {
     s.add_route("book_reviews", handle_book_reviews);
     s.add_route("playlet_comments", handle_playlet_comments);
@@ -779,4 +848,6 @@ pub fn register(s: &mut Server) {
     s.add_route("book_comments_legacy", handle_book_comments_legacy);
     s.add_route("comment_replies", handle_comment_replies);
     s.add_route("chapter_summary", handle_chapter_summary);
+    s.add_route("user_config_get", handle_user_config_get);
+    s.add_route("user_config_set", handle_user_config_set);
 }

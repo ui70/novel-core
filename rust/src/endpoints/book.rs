@@ -246,12 +246,14 @@ fn related<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Valu
 const MULTI_DETAIL_PATH: &str = "/reading/bookapi/multi-detail/v";
 const DIRECTORY_ALL_INFOS_PATH: &str = "/reading/bookapi/directory/all_infos/v";
 const BOOK_EXTRA_PATH: &str = "/reading/bookapi/book_extra/v";
+const BOOKMARK_LIST_PATH: &str = "/reading/reader/bookmark/list/";
+const READER_STRATEGY_PATH: &str = "/reading/reader/strategy/v";
 const BOOK_UPDATE_QUERY_PATH: &str = "/reading/bookapi/book_update/query/v";
 
 /// 官方列表类接口里固定下发的长效参数（`klink_egdi`）。它不承担鉴权，
 /// 是番茄侧做灰度分组用的公开标识；抓包里每个列表请求都会带，缺了它
 /// 部分书会返回空壳数据，所以照抄进来。
-const KLINK_EGDI: &str = "AALICSHyibT6nso6vVhSmUYe_M0JfTI3jPPJpWMYHGCMGTCBcTviDZNx";
+pub(crate) const KLINK_EGDI: &str = "AALICSHyibT6nso6vVhSmUYe_M0JfTI3jPPJpWMYHGCMGTCBcTviDZNx";
 
 /// 单次上游请求的 id 上限：官方 App 批量详情一次最多 100 本、章节信息
 /// 一次 50 章；超限上游直接回非 0 code，所以在核心内部按这个上限切片，
@@ -260,7 +262,7 @@ const MULTI_DETAIL_BATCH: usize = 100;
 const ALL_INFOS_BATCH: usize = 50;
 
 /// 列表端点的请求头：与 `novel_detail` 同一套（同一个 Cronet 客户端）。
-fn reading_list_headers() -> Vec<(String, String)> {
+pub(crate) fn reading_list_headers() -> Vec<(String, String)> {
     pairs(&[
         ("User-Agent", "com.dragon.read/70932 (Linux; U; Android 13; zh_CN; 2112123AC; Build/TKQ1.221114.001; Cronet/TTNetVersion:b9c3e521 2025-09-09 QuicVersion:c67e9834 2025-09-08)"),
         ("Accept", "application/json; charset=utf-8,application/x-protobuf"),
@@ -465,6 +467,68 @@ fn book_update_query<'a>(ctx: &'a Ctx, _params: &'a Params) -> BoxFuture<'a, Api
     })
 }
 
+/// `GET /api/v1/books/{id}/bookmarks` -> 官方 `reader/bookmark/list`。
+///
+/// 只读：`limit=0` 表示上游按默认页大小返回，壳侧用 `offset`/`next_id`
+/// 翻页。书签内容属于账号数据，不传登录态时上游返回空列表。
+fn bookmark_list<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
+    Box::pin(async move {
+        let book_id = params.get_str("book_id");
+        if book_id.is_empty() {
+            return Err(ApiError::BadRequest("缺少book_id参数".to_string()));
+        }
+        let limit = param_or(params, "limit", "0");
+        let offset = param_or(params, "offset", "0");
+        let next_id = param_or(params, "next_id", "0");
+
+        Upstream::new(ctx.up.clone())
+            .json(&UpstreamRequestSpec {
+                mode: UpstreamMode::DeviceSigned,
+                host: HOST_FQNOVELC.to_string(),
+                path: BOOKMARK_LIST_PATH.to_string(),
+                params: reading724_with(&[
+                    ("book_id", &book_id),
+                    ("limit", &limit),
+                    ("offset", &offset),
+                    ("next_id", &next_id),
+                    ("klink_egdi", KLINK_EGDI),
+                    ("cdid", "{cdid}"),
+                ]),
+                headers: reading_list_headers(),
+                ..Default::default()
+            })
+            .await
+    })
+}
+
+/// `GET /api/v1/books/{id}/strategy` -> 官方 `reader/strategy`。
+///
+/// 目前只被用来读 `data.book_end_strategy.enable_recommend`：完结页是否
+/// 展示推荐卡。响应原样透出，壳侧按需取字段。
+fn reader_strategy<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
+    Box::pin(async move {
+        let book_id = params.get_str("book_id");
+        if book_id.is_empty() {
+            return Err(ApiError::BadRequest("缺少book_id参数".to_string()));
+        }
+
+        Upstream::new(ctx.up.clone())
+            .json(&UpstreamRequestSpec {
+                mode: UpstreamMode::DeviceSigned,
+                host: HOST_FQNOVELC.to_string(),
+                path: READER_STRATEGY_PATH.to_string(),
+                params: reading724_with(&[
+                    ("book_id", &book_id),
+                    ("klink_egdi", KLINK_EGDI),
+                    ("cdid", "{cdid}"),
+                ]),
+                headers: reading_list_headers(),
+                ..Default::default()
+            })
+            .await
+    })
+}
+
 /// Go `json.Marshal` HTML-escapes `<`, `>`, `&`.
 fn go_escape_json_html(body: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len());
@@ -662,6 +726,8 @@ pub fn register(s: &mut Server) {
     s.add_route("directory_all_infos", directory_all_infos);
     s.add_route("book_extra", book_extra);
     s.add_route("book_update_query", book_update_query);
+    s.add_route("bookmark_list", bookmark_list);
+    s.add_route("reader_strategy", reader_strategy);
     s.add_route("forum_id", forum_id);
     s.add_route("item_info", item_info);
     s.add_route("book_share", book_share);

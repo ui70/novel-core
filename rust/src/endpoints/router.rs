@@ -232,6 +232,16 @@ fn match_books(parts: &[&str], q: &Params) -> Option<RouteMatch> {
             api: "book_extra",
             params: p,
         }),
+        // 官方书签列表（`reader/bookmark/list`）。
+        "bookmarks" => Some(RouteMatch {
+            api: "bookmark_list",
+            params: p,
+        }),
+        // 阅读器策略（`reader/strategy`），目前用于完结页推荐开关。
+        "strategy" => Some(RouteMatch {
+            api: "reader_strategy",
+            params: p,
+        }),
         // 单本书的批量章节信息（官方 `directory/all_infos`），`?item_ids=` 必填
         "chapter-infos" => {
             let mut p = q.clone();
@@ -461,6 +471,17 @@ fn match_series(parts: &[&str], q: &Params) -> Option<RouteMatch> {
     if parts.is_empty() {
         return None;
     }
+    // 短剧批量详情（官方 `multi_video_detail`）：`/api/v1/series/batch?ids=`。
+    // 静态段必须先于「首段就是 series_id」判断，否则 `batch` 会被当成一部剧。
+    if parts.len() == 1 && parts[0] == "batch" {
+        let mut p = q.clone();
+        set_query_alias(&mut p, "series_ids", "ids");
+        set_query_alias(&mut p, "series_ids", "series_id");
+        return Some(RouteMatch {
+            api: "series_batch",
+            params: p,
+        });
+    }
     let mut p = q.clone();
     p.set("series_id", parts[0]);
     if parts.len() == 2 && parts[1] == "related" {
@@ -535,6 +556,13 @@ fn match_recommend(parts: &[&str], q: &Params) -> Option<RouteMatch> {
             params: q.clone(),
         });
     }
+    // 开屏/首页的「继续阅读」推荐（官方 `read_progress/recommend`）。
+    if parts[0] == "read-progress" {
+        return Some(RouteMatch {
+            api: "progress_recommend",
+            params: q.clone(),
+        });
+    }
     if parts[0] == "ugc-stories" {
         return Some(RouteMatch {
             api: "ugc_stories",
@@ -598,6 +626,22 @@ fn match_comments(parts: &[&str], q: &Params) -> Option<RouteMatch> {
             api: "share_short_url",
             params: p,
         });
+    }
+    // 段评/评论显示设置（官方 `commentapi/user_config`）。GET 走
+    // `/comments/config`，写回走 `/comments/config/set`。
+    if parts[0] == "config" {
+        if parts.len() == 1 {
+            return Some(RouteMatch {
+                api: "user_config_get",
+                params: p,
+            });
+        }
+        if parts.len() == 2 && parts[1] == "set" {
+            return Some(RouteMatch {
+                api: "user_config_set",
+                params: p,
+            });
+        }
     }
     if parts.len() < 2 {
         return None;

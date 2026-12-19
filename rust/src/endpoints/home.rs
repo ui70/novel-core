@@ -5,8 +5,9 @@ use serde_json::Value;
 
 use crate::endpoints::base::{
     dragon_read_headers, reading724_with, Upstream, UpstreamMode, UpstreamRequestSpec,
-    HOST_FQNOVEL, HOST_FQNOVELA,
+    HOST_FQNOVEL, HOST_FQNOVELA, HOST_FQNOVELC,
 };
+use crate::endpoints::book::KLINK_EGDI;
 use crate::endpoints::session::{record_device_session, session_id_from_response};
 use crate::endpoints::util::{default_val, raw_json};
 use crate::endpoints::{Ctx, Params, Server, INTERNAL_DEVICE_PIN_KEY};
@@ -16,6 +17,7 @@ const HOMEPAGE_RECOMMEND_PATH: &str = "/reading/bookapi/bookmall/tab/v";
 const SERIES_FEED_PATH: &str = "/reading/bookapi/bookmall/cell/change/v";
 const SERIES_RELATED_PATH: &str = "/reading/bookapi/plan/v";
 const UGC_STORY_FEED_PATH: &str = "/reading/ugc/feed/cell_data/v";
+const PROGRESS_RECOMMEND_PATH: &str = "/reading/bookapi/read_progress/recommend/";
 
 /// Shared bookmall telemetry & style query parameters.
 const BOOKMALL_COMMON: &[(&str, &str)] = &[
@@ -283,12 +285,44 @@ fn series_related<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResu
     })
 }
 
+/// `GET /api/v1/recommend/read-progress` -> 官方 `read_progress/recommend`。
+///
+/// 开屏/首页的「继续阅读」推荐：匿名可拉，返回一个完整的 book 对象。
+/// `latest_launch_time` 是客户端上次启动的秒级时间戳，缺省用当前时间。
+fn progress_recommend<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
+    Box::pin(async move {
+        let landing = default_val(&params.get_str("landing_tab_type"), "16");
+        let provided = params.get_str("latest_launch_time");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            .to_string();
+        let latest = if provided.is_empty() { &now } else { &provided };
+
+        Upstream::new(ctx.up.clone())
+            .device_get(
+                HOST_FQNOVELC,
+                PROGRESS_RECOMMEND_PATH,
+                reading724_with(&[
+                    ("landing_tab_type", &landing),
+                    ("client_ab_group", "1"),
+                    ("latest_launch_time", latest),
+                    ("klink_egdi", KLINK_EGDI),
+                    ("cdid", "{cdid}"),
+                ]),
+            )
+            .await
+    })
+}
+
 pub fn register(s: &mut Server) {
     s.add_route("homepage_recommend", homepage_recommend);
     s.add_route("ugc_stories", ugc_stories);
     s.add_route("channel_tabs", channel_tabs);
     s.add_route("series_feed", series_feed);
     s.add_route("series_related", series_related);
+    s.add_route("progress_recommend", progress_recommend);
 }
 
 #[cfg(test)]
