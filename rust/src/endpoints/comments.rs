@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 use crate::endpoints::base::{
     reading724_large_screen_params, reading724_params, reading724_with, Upstream, HOST_FQNOVEL,
+    HOST_FQNOVELC,
 };
 use crate::endpoints::util::{clean_item_ids, default_val, int_default};
 use crate::endpoints::{Ctx, Params, Server};
@@ -20,6 +21,14 @@ const COMMENT_REPLY_ADD_PATH: &str = "/novel/commentapi/reply/add/v1/";
 const COMMENT_DIGG_PATH: &str = "/reading/ugc/novel_comment/digg/v";
 const BOOK_COMMENTS_LEGACY_HOST: &str = "https://api3-normal-sinfonlineb.fqnovel.com";
 const BOOK_COMMENTS_LEGACY_PATH: &str = "/reading/ugc/novel_comment/book/v/";
+/// Legacy paragraph-comment reader: when the primary list endpoint answers a
+/// business error for a paragraph request, the reading client still serves
+/// the comment list from this older GET door.
+const PARAGRAPH_COMMENTS_LEGACY_PATH: &str = "/reading/ugc/idea/comment_list/v";
+const PARAGRAPH_COMMENTS_KLINK_EGDI: &str =
+    "AALICSHyibT6nso6vVhSmUYe_M0JfTI3jPPJpWMYHGCMGTCBcTviDZNx";
+/// `group_type` the shell sends for paragraph comments (`1` is book reviews).
+const PARAGRAPH_GROUP_TYPE: i64 = 15;
 
 /// Go's `url.PathEscape`.
 fn go_path_escape(s: &str) -> String {
@@ -102,13 +111,225 @@ fn handle_book_reviews<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, Ap
         });
         set_if_nonempty(&mut body, "cursor", &cursor);
 
-        Upstream::new(ctx.up.clone())
+        let primary = Upstream::new(ctx.up.clone())
             .device_post_json(
                 format!("{BOOK_REVIEWS_PATH}{}/v1", go_path_escape(&group_id)),
                 reading724_params(),
                 &body,
             )
+            .await;
+        if int_default(&params.get_str("group_type"), 1) != PARAGRAPH_GROUP_TYPE {
+            return primary;
+        }
+        match primary {
+            Ok(value) if is_success_code(&value) => Ok(value),
+            Ok(value) => {
+                if let Ok(legacy) =
+                    fetch_paragraph_comments_legacy(ctx, params, &book_id, &group_id).await
+                {
+                    if is_success_code(&legacy) {
+                        return Ok(legacy_comments_to_book_reviews(&legacy));
+                    }
+                }
+                Ok(value)
+            }
+            Err(error) => {
+                if let Ok(legacy) =
+                    fetch_paragraph_comments_legacy(ctx, params, &book_id, &group_id).await
+                {
+                    if is_success_code(&legacy) {
+                        return Ok(legacy_comments_to_book_reviews(&legacy));
+                    }
+                }
+                Err(error)
+            }
+        }
+    })
+}
+
+fn is_success_code(value: &Value) -> bool {
+    matches!(
+        value.get("code").and_then(Value::as_i64),
+        Some(0) | Some(200)
+    )
+}
+
+fn fetch_paragraph_comments_legacy<'a>(
+    ctx: &'a Ctx,
+    params: &'a Params,
+    book_id: &'a str,
+    group_id: &'a str,
+) -> BoxFuture<'a, ApiResult<Value>> {
+    Box::pin(async move {
+        let cursor = params.get_str("cursor");
+        let offset = if cursor.is_empty() {
+            "0".to_string()
+        } else {
+            cursor
+        };
+        let count = int_default(&params.get_str("count"), 20).to_string();
+        let sort = int_default(&params.get_str("sort"), 1).to_string();
+        let para_index = int_default(&params.get_str("para_index"), 0).to_string();
+        let item_version = params.get_str("item_version");
+        let query = reading724_with(&[
+            ("book_id", book_id),
+            ("item_id", group_id),
+            ("item_version", &item_version),
+            ("para_index", &para_index),
+            ("offset", &offset),
+            ("count", &count),
+            ("sort", &sort),
+            ("query_type", "0"),
+            ("should_not_impr", "false"),
+            ("klink_egdi", PARAGRAPH_COMMENTS_KLINK_EGDI),
+        ]);
+        Upstream::new(ctx.up.clone())
+            .device_get(HOST_FQNOVELC, PARAGRAPH_COMMENTS_LEGACY_PATH, query)
             .await
+    })
+}
+
+/// Re-shapes the legacy `comments[]` payload into the primary endpoint's
+/// `common_list_info + data_list[]` envelope so callers keep one parser.
+fn legacy_comments_to_book_reviews(legacy: &Value) -> Value {
+    let data = legacy.get("data").cloned().unwrap_or_else(|| json!({}));
+    let comments = data
+        .get("comments")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let data_list: Vec<Value> = comments
+        .iter()
+        .map(|comment| {
+            json!({
+                "comment": legacy_comment_to_paragraph(comment),
+                "data_type": 0,
+            })
+        })
+        .collect();
+    let next_offset = data.get("next_offset").cloned().unwrap_or_else(|| json!(0));
+    let cursor = match &next_offset {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        _ => "0".to_string(),
+    };
+    json!({
+        "code": 0,
+        "message": legacy.get("message").cloned().unwrap_or_else(|| json!("success")),
+        "data": {
+            "common_list_info": {
+                "cursor": cursor,
+                "has_more": data.get("has_more").and_then(Value::as_bool).unwrap_or(false),
+                "total": data.get("count").cloned().unwrap_or_else(|| json!(0)),
+            },
+            "data_list": data_list,
+        }
+    })
+}
+
+fn legacy_comment_to_paragraph(comment: &Value) -> Value {
+    let user = comment
+        .get("user_info")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let user_id = user.get("user_id").cloned().unwrap_or_else(|| json!(""));
+    // Legacy image entries carry `expand_web_url` / `web_uri` rather than the
+    // `web_url` the newer shape uses; normalize so the client's image parser
+    // (which reads `web_url`) keeps rendering legacy comment pictures.
+    let images: Vec<Value> = comment
+        .get("image_data")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let url = item
+                        .get("web_url")
+                        .or_else(|| item.get("expand_web_url"))
+                        .or_else(|| item.get("web_uri"))
+                        .cloned()?;
+                    Some(json!({ "web_url": url }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let permission = comment
+        .get("permission_executed_by")
+        .map(|value| {
+            let blocked = match value {
+                Value::Object(map) => map.values().any(|item| match item {
+                    Value::Number(number) => number.as_i64().unwrap_or(0) != 0,
+                    Value::Bool(flag) => *flag,
+                    Value::String(text) => !text.is_empty() && text != "0",
+                    Value::Null => false,
+                    _ => true,
+                }),
+                Value::Bool(flag) => *flag,
+                Value::Number(number) => number.as_i64().unwrap_or(0) != 0,
+                Value::String(text) => !text.is_empty() && text != "0",
+                _ => false,
+            };
+            if blocked {
+                json!(1)
+            } else {
+                json!(0)
+            }
+        })
+        .unwrap_or_else(|| json!(0));
+    let mut common = json!({
+        "comment_type": comment.get("comment_type").cloned().unwrap_or_else(|| json!(0)),
+        "content": {
+            "text": comment.get("text").cloned().unwrap_or_else(|| json!("")),
+            "image_data_list": { "image_data": images },
+        },
+        "create_timestamp": comment
+            .get("create_timestamp")
+            .cloned()
+            .unwrap_or_else(|| json!(0)),
+        "group_id": comment.get("group_id").cloned().unwrap_or_else(|| json!("")),
+        "service_id": comment.get("service_id").cloned().unwrap_or_else(|| json!("")),
+        "status": comment.get("status").cloned().unwrap_or_else(|| json!(0)),
+        "user_info": {
+            "base_info": {
+                "user_name": user.get("user_name").cloned().unwrap_or_else(|| json!("")),
+                "user_avatar": user.get("user_avatar").cloned().unwrap_or_else(|| json!("")),
+                "user_id_str": comment
+                    .get("creator_id")
+                    .cloned()
+                    .unwrap_or_else(|| user_id.clone()),
+                "user_id": user_id,
+            },
+            "user_tag": {
+                "is_author": user
+                    .get("is_author")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            },
+        },
+    });
+    if let Some(suffix) = comment.get("date_suffix_text") {
+        common["date_suffix_text"] = suffix.clone();
+    }
+    let author_digg_time = if comment
+        .get("has_author_digg")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        1
+    } else {
+        0
+    };
+    json!({
+        "comment_id": comment.get("comment_id").cloned().unwrap_or_else(|| json!("")),
+        "common": common,
+        "stat": {
+            "digg_count": comment.get("digg_count").cloned().unwrap_or_else(|| json!(0)),
+            "read_duration": comment.get("read_duration").cloned().unwrap_or_else(|| json!(0)),
+            "reply_count": comment.get("reply_count").cloned().unwrap_or_else(|| json!(0)),
+        },
+        "user_action": { "author_digg_time": author_digg_time },
+        "permission_executed_by": permission,
+        "group_id": comment.get("group_id").cloned().unwrap_or_else(|| json!("")),
     })
 }
 
