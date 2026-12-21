@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::endpoints::base::{
     reading724_large_screen_params, reading724_params, reading724_with, Upstream, UpstreamMode,
-    UpstreamRequestSpec, HOST_FQNOVEL, HOST_FQNOVELC,
+    UpstreamRequestSpec, CONTENT_TYPE_JSON, HOST_FQNOVEL, HOST_FQNOVELC,
 };
 use crate::endpoints::book::{reading_list_headers, KLINK_EGDI};
 use crate::endpoints::util::{clean_item_ids, default_val, int_default};
@@ -769,6 +769,12 @@ fn handle_chapter_summary<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a,
     })
 }
 
+fn user_config_headers() -> Vec<(String, String)> {
+    let mut headers = reading_list_headers();
+    headers.push(("Content-Type".to_string(), CONTENT_TYPE_JSON.to_string()));
+    headers
+}
+
 /// `GET /api/v1/comments/config?book_id=...` -> 官方 `user_config/get`。
 fn handle_user_config_get<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
     Box::pin(async move {
@@ -791,7 +797,7 @@ fn handle_user_config_get<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a,
                 path: USER_CONFIG_GET_PATH.to_string(),
                 params: reading724_with(&[("klink_egdi", KLINK_EGDI), ("cdid", "{cdid}")]),
                 body: Some(bytes),
-                headers: reading_list_headers(),
+                headers: user_config_headers(),
                 ..Default::default()
             })
             .await
@@ -828,7 +834,7 @@ fn handle_user_config_set<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a,
                 path: USER_CONFIG_SET_PATH.to_string(),
                 params: reading724_with(&[("klink_egdi", KLINK_EGDI), ("cdid", "{cdid}")]),
                 body: Some(bytes),
-                headers: reading_list_headers(),
+                headers: user_config_headers(),
                 ..Default::default()
             })
             .await

@@ -22,6 +22,8 @@ fn restore_placeholders(q: &str) -> String {
     q.replace("%7Bdevice_id%7D", "{device_id}")
         .replace("%7Binstall_id%7D", "{install_id}")
         .replace("%7Bsecret_key%7D", "{secret_key}")
+        .replace("%7Bcdid%7D", "{cdid}")
+        .replace("%7Bopenudid%7D", "{openudid}")
 }
 
 /// Go's `encodeQuery`: sorted keys, escaped, device placeholders restored.
@@ -144,4 +146,36 @@ pub fn dechunk(data: &[u8]) -> Vec<u8> {
 
 pub fn user_agent_headers(agent: &str) -> Vec<(String, String)> {
     vec![("User-Agent".to_string(), agent.to_string())]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_query_restores_all_device_placeholders() {
+        let params = vec![
+            ("device_id".to_string(), "{device_id}".to_string()),
+            ("iid".to_string(), "{install_id}".to_string()),
+            ("secret".to_string(), "{secret_key}".to_string()),
+            ("cdid".to_string(), "{cdid}".to_string()),
+            ("openudid".to_string(), "{openudid}".to_string()),
+            ("other".to_string(), "{literal}".to_string()),
+        ];
+
+        let encoded = encode_query(&params);
+        assert!(encoded.contains("device_id={device_id}"), "{encoded}");
+        assert!(encoded.contains("iid={install_id}"), "{encoded}");
+        assert!(encoded.contains("secret={secret_key}"), "{encoded}");
+        assert!(encoded.contains("cdid={cdid}"), "{encoded}");
+        assert!(encoded.contains("openudid={openudid}"), "{encoded}");
+        assert!(
+            !encoded.contains("%7Bcdid%7D") && !encoded.contains("%7Bopenudid%7D"),
+            "device placeholders leaked percent-encoded: {encoded}"
+        );
+        assert!(
+            encoded.contains("other=%7Bliteral%7D"),
+            "non-placeholder braces should remain escaped: {encoded}"
+        );
+    }
 }
