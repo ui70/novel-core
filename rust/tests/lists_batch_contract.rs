@@ -94,9 +94,15 @@ async fn multi_detail_signs_the_list_query_and_merges_oversized_batches() {
         // 参数袋仍是 7.2.4.32，不因为抓包版本回退
         assert_eq!(q.get("version_name").map(String::as_str), Some("7.2.4.32"));
         assert_eq!(q.get("version_code").map(String::as_str), Some("72432"));
-        // 占位符必须换成真设备身份，不能把 {install_id} 原样发出去
+        // 占位符必须换成真设备身份，不能把 {install_id} / {cdid} 原样发出去
         assert!(!q["iid"].starts_with('{'), "iid 未替换: {}", q["iid"]);
         assert!(!q["device_id"].starts_with('{'), "device_id 未替换");
+        assert_eq!(q.get("cdid").map(String::as_str), Some("cdid-0"));
+        assert!(
+            !request.query.contains("%7Bcdid%7D"),
+            "cdid 占位符未被还原: {}",
+            request.query
+        );
     }
     assert_eq!(
         query_map(&requests[0].query)["book_id"].split(',').count(),
@@ -171,6 +177,15 @@ async fn all_infos_batches_by_fifty_and_keeps_chapter_fields() {
         .filter(|r| r.path == "/reading/bookapi/directory/all_infos/v")
         .collect();
     assert_eq!(requests.len(), 2);
+    for request in &requests {
+        let q = query_map(&request.query);
+        assert_eq!(q.get("cdid").map(String::as_str), Some("cdid-0"));
+        assert!(
+            !request.query.contains("%7Bcdid%7D"),
+            "cdid 占位符未被还原: {}",
+            request.query
+        );
+    }
     assert_eq!(
         query_map(&requests[0].query)["item_ids"].split(',').count(),
         50
