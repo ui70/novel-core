@@ -1,4 +1,5 @@
 /rust/target/
+/vps-server/target/
 /dist/
 /incoming/
 /release-assets/
