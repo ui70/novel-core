@@ -83,6 +83,12 @@ async fn series_batch_posts_batches_and_merges_video_data() {
         assert_eq!(q.get("klink_egdi").map(|v| v.len()), Some(56));
         assert_eq!(q.get("version_name").map(String::as_str), Some("7.2.4.32"));
         assert!(!q["iid"].starts_with('{'), "iid 未替换");
+        assert_eq!(q.get("cdid").map(String::as_str), Some("cdid-0"));
+        assert!(
+            !request.query.contains("%7Bcdid%7D"),
+            "cdid 占位符未被还原: {}",
+            request.query
+        );
     }
     let first: Value = serde_json::from_slice(&requests[0].body).expect("body");
     assert_eq!(first["biz_param"]["source"], 7);
@@ -161,6 +167,12 @@ async fn progress_recommend_fills_the_launch_timestamp() {
         "launch time not a number: {launched}"
     );
     assert_eq!(q.get("klink_egdi").map(|v| v.len()), Some(56));
+    assert_eq!(q.get("cdid").map(String::as_str), Some("cdid-0"));
+    assert!(
+        !request.query.contains("%7Bcdid%7D"),
+        "cdid 占位符未被还原: {}",
+        request.query
+    );
 
     upstream.shutdown();
 }
@@ -222,6 +234,12 @@ async fn reader_strategy_and_bookmarks_use_the_reading_bag() {
         );
         assert_eq!(q.get("klink_egdi").map(|v| v.len()), Some(56));
         assert_eq!(q.get("version_name").map(String::as_str), Some("7.2.4.32"));
+        assert_eq!(q.get("cdid").map(String::as_str), Some("cdid-0"));
+        assert!(
+            !request.query.contains("%7Bcdid%7D"),
+            "cdid 占位符未被还原: {}",
+            request.query
+        );
     }
     let bookmark = requests
         .iter()
@@ -268,6 +286,17 @@ async fn user_config_get_posts_book_and_source() {
         .find(|r| r.path == "/novel/commentapi/user_config/get/v1/")
         .expect("user config request");
     assert_eq!(request.method, "POST");
+    assert_eq!(
+        request.header("content-type"),
+        Some("application/json; charset=utf-8")
+    );
+    let q = query_map(&request.query);
+    assert_eq!(q.get("cdid").map(String::as_str), Some("cdid-0"));
+    assert!(
+        !request.query.contains("%7Bcdid%7D"),
+        "cdid 占位符未被还原: {}",
+        request.query
+    );
     let sent: Value = serde_json::from_slice(&request.body).expect("json body");
     assert_eq!(sent["book_id"], "7535538904091331608");
     assert_eq!(sent["comment_source"], 1501);
@@ -314,6 +343,17 @@ async fn user_config_set_merges_the_json_body() {
         .into_iter()
         .find(|r| r.path == "/novel/commentapi/user_config/set/v1/")
         .expect("user config set request");
+    assert_eq!(
+        request.header("content-type"),
+        Some("application/json; charset=utf-8")
+    );
+    let q = query_map(&request.query);
+    assert_eq!(q.get("cdid").map(String::as_str), Some("cdid-0"));
+    assert!(
+        !request.query.contains("%7Bcdid%7D"),
+        "cdid 占位符未被还原: {}",
+        request.query
+    );
     let sent: Value = serde_json::from_slice(&request.body).expect("json body");
     assert_eq!(sent["commit_source"], 4);
     assert_eq!(sent["config"]["4"], 1);
@@ -332,6 +372,38 @@ async fn user_config_set_merges_the_json_body() {
     )
     .await;
     assert_eq!(response.status, 200);
+
+    upstream.shutdown();
+}
+
+#[tokio::test]
+async fn related_substitutes_cdid_placeholder() {
+    let upstream = MockUpstream::start(|r: &Recorded| {
+        if r.path == "/reading/reader/book/recommend_data_plan/v" {
+            MockReply::json(json!({"code": 0, "data": []}))
+        } else {
+            MockReply::json(json!({"code": 0, "data": {}}))
+        }
+    })
+    .await;
+    let dir = TempDir::new("related-cdid");
+    let srv = server(&dir, &upstream.origin).await;
+
+    let body = call(&srv, "related", &[("book_id", "7535538904091331608")]).await;
+    assert_eq!(body["code"], 0);
+
+    let request = upstream
+        .requests()
+        .into_iter()
+        .find(|r| r.path == "/reading/reader/book/recommend_data_plan/v")
+        .expect("related request");
+    let q = query_map(&request.query);
+    assert_eq!(q.get("cdid").map(String::as_str), Some("cdid-0"));
+    assert!(
+        !request.query.contains("%7Bcdid%7D"),
+        "cdid 占位符未被还原: {}",
+        request.query
+    );
 
     upstream.shutdown();
 }
