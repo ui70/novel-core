@@ -12,6 +12,7 @@ pub const DEFAULT_RATE_LIMIT_BURST: u32 = 30;
 pub const DEFAULT_GLOBAL_RATE_LIMIT_RPS: u32 = 100;
 pub const DEFAULT_GLOBAL_RATE_LIMIT_BURST: u32 = 200;
 pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 25;
+pub const DEFAULT_MAX_INSTANCES: usize = 128;
 pub const MIN_HMAC_SECRET_LEN: usize = 16;
 
 #[derive(Clone)]
@@ -21,9 +22,15 @@ pub struct ServerConfig {
     pub hmac_secret_prev: Option<Zeroizing<String>>,
     pub device_pool_key: Option<Zeroizing<[u8; 32]>>,
     pub data_dir: PathBuf,
+    /// Process-wide core config (upstream identity etc.), shared by every
+    /// instance. Per-instance state lives under
+    /// `data_dir/instances/<sha256(instance)[..32]>/` and is not overridable:
+    /// a shared pool/filter path would break instance isolation.
     pub config_path: PathBuf,
-    pub filter_path: PathBuf,
-    pub pool_path: PathBuf,
+    pub max_instances: usize,
+    /// Kill switch from the environment. The `data_dir/DISABLED` file is the
+    /// no-restart variant; see `is_disabled`.
+    pub disabled: bool,
     pub timestamp_skew_secs: u64,
     pub rate_limit_rps: u32,
     pub rate_limit_burst: u32,
@@ -51,8 +58,8 @@ impl fmt::Debug for ServerConfig {
             )
             .field("data_dir", &self.data_dir)
             .field("config_path", &self.config_path)
-            .field("filter_path", &self.filter_path)
-            .field("pool_path", &self.pool_path)
+            .field("max_instances", &self.max_instances)
+            .field("disabled", &self.disabled)
             .field("timestamp_skew_secs", &self.timestamp_skew_secs)
             .field("rate_limit_rps", &self.rate_limit_rps)
             .field("rate_limit_burst", &self.rate_limit_burst)
@@ -111,12 +118,23 @@ impl ServerConfig {
         let config_path = non_empty(get("NOVEL_CORE_CONFIG_PATH"))
             .map(PathBuf::from)
             .unwrap_or_else(|| data_dir.join("config").join("config.json"));
-        let filter_path = non_empty(get("NOVEL_CORE_FILTER_PATH"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| data_dir.join("config").join("filter.json"));
-        let pool_path = non_empty(get("NOVEL_CORE_POOL_PATH"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| data_dir.join("config").join("device_pool.json"));
+        // Legacy shared-path overrides are rejected rather than ignored:
+        // each install instance owns instances/<hash>/config/{device_pool,
+        // filter}.json, and silently honouring (or dropping) a shared path
+        // would mix upstream identities/personal data across installs.
+        for legacy in ["NOVEL_CORE_FILTER_PATH", "NOVEL_CORE_POOL_PATH"] {
+            if non_empty(get(legacy)).is_some() {
+                return Err(format!(
+                    "{legacy} is no longer supported: device pool and filter                      paths are per-instance under NOVEL_CORE_DATA_DIR/instances/"
+                ));
+            }
+        }
+        let max_instances = parse_positive_u64(
+            "NOVEL_CORE_MAX_INSTANCES",
+            get("NOVEL_CORE_MAX_INSTANCES"),
+            DEFAULT_MAX_INSTANCES as u64,
+        )? as usize;
+        let disabled = parse_bool("NOVEL_CORE_DISABLED", get("NOVEL_CORE_DISABLED"), false)?;
 
         let timestamp_skew_secs = parse_positive_u64(
             "NOVEL_CORE_TIMESTAMP_SKEW_SECS",
@@ -184,8 +202,8 @@ impl ServerConfig {
             device_pool_key,
             data_dir,
             config_path,
-            filter_path,
-            pool_path,
+            max_instances,
+            disabled,
             timestamp_skew_secs,
             rate_limit_rps,
             rate_limit_burst,
@@ -199,6 +217,15 @@ impl ServerConfig {
         })
     }
 
+    /// Kill switch, checked on every request: `NOVEL_CORE_DISABLED=true`
+    /// (needs a restart to change) or the file `$NOVEL_CORE_DATA_DIR/DISABLED`
+    /// existing (`touch` to stop, `rm` to resume, no restart either way).
+    /// While disabled every route — `/healthz` included — returns 503 so
+    /// clients automatically fall back to their local core.
+    pub fn is_disabled(&self) -> bool {
+        self.disabled || self.data_dir.join("DISABLED").exists()
+    }
+
     /// Convenience builder for tests with deterministic defaults.
     pub fn for_test(hmac_secret: impl Into<String>) -> Self {
         let data_dir = PathBuf::from("/tmp/novel-core-test");
@@ -208,8 +235,8 @@ impl ServerConfig {
             hmac_secret_prev: None,
             device_pool_key: None,
             config_path: data_dir.join("config").join("config.json"),
-            filter_path: data_dir.join("config").join("filter.json"),
-            pool_path: data_dir.join("config").join("device_pool.json"),
+            max_instances: DEFAULT_MAX_INSTANCES,
+            disabled: false,
             data_dir,
             timestamp_skew_secs: DEFAULT_TIMESTAMP_SKEW_SECS,
             rate_limit_rps: DEFAULT_RATE_LIMIT_RPS,
@@ -366,6 +393,71 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*cfg.device_pool_key.unwrap(), [0xab; 32]);
+    }
+
+    #[test]
+    fn instance_cap_and_kill_switch_env() {
+        let cfg = ServerConfig::from_lookup(
+            lookup_from(&[("NOVEL_CORE_HMAC_SECRET", "0123456789abcdef")]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(cfg.max_instances, DEFAULT_MAX_INSTANCES);
+        assert!(!cfg.disabled);
+
+        let cfg = ServerConfig::from_lookup(
+            lookup_from(&[
+                ("NOVEL_CORE_HMAC_SECRET", "0123456789abcdef"),
+                ("NOVEL_CORE_MAX_INSTANCES", "7"),
+                ("NOVEL_CORE_DISABLED", "true"),
+            ]),
+            false,
+        )
+        .unwrap();
+        assert_eq!(cfg.max_instances, 7);
+        assert!(cfg.disabled);
+        assert!(cfg.is_disabled());
+
+        let err = ServerConfig::from_lookup(
+            lookup_from(&[
+                ("NOVEL_CORE_HMAC_SECRET", "0123456789abcdef"),
+                ("NOVEL_CORE_MAX_INSTANCES", "0"),
+            ]),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("NOVEL_CORE_MAX_INSTANCES"));
+    }
+
+    #[test]
+    fn legacy_shared_pool_and_filter_paths_are_rejected() {
+        for legacy in ["NOVEL_CORE_POOL_PATH", "NOVEL_CORE_FILTER_PATH"] {
+            let err = ServerConfig::from_lookup(
+                lookup_from(&[
+                    ("NOVEL_CORE_HMAC_SECRET", "0123456789abcdef"),
+                    (legacy, "/tmp/shared.json"),
+                ]),
+                false,
+            )
+            .unwrap_err();
+            assert!(err.contains(legacy), "{err}");
+            assert!(err.contains("per-instance"), "{err}");
+        }
+    }
+
+    #[test]
+    fn disabled_file_toggles_without_restart() {
+        let dir = std::env::temp_dir().join(format!("vps-config-disabled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = ServerConfig::for_test("0123456789abcdef");
+        cfg.data_dir = dir.clone();
+        assert!(!cfg.is_disabled());
+        std::fs::write(dir.join("DISABLED"), b"").unwrap();
+        assert!(cfg.is_disabled());
+        std::fs::remove_file(dir.join("DISABLED")).unwrap();
+        assert!(!cfg.is_disabled());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

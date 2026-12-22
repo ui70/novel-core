@@ -23,13 +23,14 @@ __DOMAIN__ {
                 request>uri regexp \?.*$ ""
                 request>headers>X-Fq-Signature delete
                 request>headers>X-Fq-Nonce delete
+                request>headers>X-Fq-Instance delete
                 request>headers>Authorization delete
                 request>headers>Cookie delete
             }
         }
     }
 
-    # Do not log signed media capability URLs (/_signed/<exp>/<sig>/src/*).
+    # Do not log signed media capability URLs (/_signed/<exp>/<instance>/<sig>/src/*).
     @signed_media path /_signed/*
     log_skip @signed_media
 

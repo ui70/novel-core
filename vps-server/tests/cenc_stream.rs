@@ -7,12 +7,6 @@ use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{header, Method, Request as HttpRequest, StatusCode};
 use base64::Engine;
-use fqapi_core::config::Config;
-use fqapi_core::device::DevicePool;
-use fqapi_core::endpoints::{Ctx, Server};
-use fqapi_core::filter::FilterManager;
-use fqapi_core::sign::Manager;
-use fqapi_core::upstream::UpstreamClient;
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -21,6 +15,9 @@ use tower::ServiceExt;
 use vps_server::app::build_router;
 use vps_server::auth::{compute_hmac_hex, signed_src_message, unix_now_secs};
 use vps_server::config::ServerConfig;
+use vps_server::instances::{InstancePaths, InstanceRegistry};
+
+const INST_A: &str = "0123456789abcdef0123456789abcdef";
 
 const FIXTURE_JSON: &str = include_str!("../../rust/testdata/cenc_sample_fixture.json");
 const TEST_SECRET: &str = "cenc-test-hmac-secret-32-bytes!!";
@@ -65,25 +62,6 @@ fn plain_samples(v: &Value, key: &str) -> Vec<Vec<u8>> {
         .collect()
 }
 
-async fn build_cenc_server(dir: &TempDir) -> Arc<Server> {
-    let src_dir = dir.0.join("src");
-    std::fs::create_dir_all(&src_dir).unwrap();
-    let pool_path = dir.0.join("config/device_pool.json");
-    std::fs::create_dir_all(pool_path.parent().unwrap()).unwrap();
-    std::fs::write(&pool_path, r#"{"android":[],"last_update":""}"#).unwrap();
-
-    let pool = DevicePool::new(&pool_path).await.unwrap();
-    let up = Arc::new(UpstreamClient::new(pool.clone(), Manager::new()).unwrap());
-    let filters = Arc::new(FilterManager::default());
-    Arc::new(Server::new(Arc::new(Ctx {
-        up,
-        pool,
-        cfg: Arc::new(Config::default()),
-        src_dir: src_dir.to_string_lossy().into_owned(),
-        filters,
-    })))
-}
-
 #[tokio::test]
 async fn cenc_streaming_decryption_matches_fixture_full_and_arbitrary_ranges() {
     let fixture: Value = serde_json::from_str(FIXTURE_JSON).expect("fixture json");
@@ -91,8 +69,12 @@ async fn cenc_streaming_decryption_matches_fixture_full_and_arbitrary_ranges() {
     let key_hex = c["key_hex"].as_str().expect("key_hex");
 
     let dir = TempDir::new("fixture");
-    let src_dir = dir.0.join("src");
+    // Media cache is per instance: instances/<sha256(instance)[..32]>/src/
+    let paths = InstancePaths::for_instance(&dir.0, INST_A);
+    let src_dir = paths.src_dir.clone();
     std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    std::fs::write(&paths.pool_path, r#"{"android":[],"last_update":""}"#).unwrap();
 
     let cases = [
         (
@@ -115,15 +97,20 @@ async fn cenc_streaming_decryption_matches_fixture_full_and_arbitrary_ranges() {
         std::fs::write(src_dir.join(format!("{filename}.key")), key_hex).unwrap();
     }
 
-    let server = build_cenc_server(&dir).await;
     let mut cfg = ServerConfig::for_test(TEST_SECRET);
+    cfg.data_dir = dir.0.clone();
     cfg.rate_limit_burst = 1000;
     cfg.global_rate_limit_burst = 1000;
-    let app = build_router(server, cfg, CancellationToken::new());
+    let registry = Arc::new(InstanceRegistry::for_test(
+        dir.0.clone(),
+        cfg.max_instances,
+        None,
+    ));
+    let app = build_router(registry, cfg, CancellationToken::new());
 
     let now = unix_now_secs();
     let exp_str = (now + 1800).to_string();
-    let sig = compute_hmac_hex(TEST_SECRET, &signed_src_message(&exp_str));
+    let sig = compute_hmac_hex(TEST_SECRET, &signed_src_message(&exp_str, INST_A));
     let peer: SocketAddr = "127.0.0.1:44444".parse().unwrap();
 
     for (filename, enc_key, plain_key, mdat_key) in &cases {
@@ -132,7 +119,7 @@ async fn cenc_streaming_decryption_matches_fixture_full_and_arbitrary_ranges() {
         let mdat_off = c[mdat_key].as_u64().unwrap() as usize;
 
         // 1. Full signed GET through vps-server streams decrypted MP4.
-        let uri = format!("/_signed/{exp_str}/{sig}/src/{filename}");
+        let uri = format!("/_signed/{exp_str}/{INST_A}/{sig}/src/{filename}");
         let mut req = HttpRequest::builder()
             .method(Method::GET)
             .uri(&uri)
@@ -207,7 +194,7 @@ async fn cenc_streaming_decryption_matches_fixture_full_and_arbitrary_ranges() {
         }
 
         // 3. The .mp4.key sidecar MUST NEVER be downloadable even with valid signed prefix.
-        let key_uri = format!("/_signed/{exp_str}/{sig}/src/{filename}.key");
+        let key_uri = format!("/_signed/{exp_str}/{INST_A}/{sig}/src/{filename}.key");
         let mut req = HttpRequest::builder()
             .method(Method::GET)
             .uri(&key_uri)
