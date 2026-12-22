@@ -69,24 +69,27 @@ fn hevc() -> Value {
 }
 
 async fn playback(primary: Value, reply: MockReply, delay: bool, query: &str) -> Value {
-    let upstream = MockUpstream::start(move |req| {
-        if let Some(reply) = identity_setup_reply(req) {
-            return reply;
-        }
-        if req.path == "/fallback" {
-            if req.query == "codec_type=3" {
-                if delay {
-                    std::thread::sleep(std::time::Duration::from_millis(3100));
-                }
-                return reply.clone();
+    let upstream = MockUpstream::start_with_delay(
+        move |req| {
+            if let Some(reply) = identity_setup_reply(req) {
+                return reply;
             }
-            return MockReply::status(503);
-        }
-        MockReply::json(json!({"data":{"video_model":{
-            "fallback_api":"https://example.invalid/fallback?codec_type=4&encode_user_tag=old",
-            "video_list":primary
-        }}}))
-    })
+            if req.path == "/fallback" {
+                if req.query == "codec_type=3" {
+                    return reply.clone();
+                }
+                return MockReply::status(503);
+            }
+            MockReply::json(json!({"data":{"video_model":{
+                "fallback_api":"https://example.invalid/fallback?codec_type=4&encode_user_tag=old",
+                "video_list":primary
+            }}}))
+        },
+        move |req| {
+            (delay && req.path == "/fallback" && req.query == "codec_type=3")
+                .then_some(std::time::Duration::from_millis(3100))
+        },
+    )
     .await;
     let dir = TempDir::new("retry-ladder");
     let server = build_server(&dir, Some(upstream.origin.clone()), &[], &[], &pool_json(5)).await;
@@ -161,7 +164,7 @@ async fn no_avc_keeps_the_best_other_stream_and_native_remains_quality_first() {
     assert_eq!(result["video_url"], other);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn timeout_empty_or_failed_retry_preserves_a_usable_primary() {
     for (reply, delay) in [
         (MockReply::status(503), false),
