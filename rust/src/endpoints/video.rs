@@ -142,6 +142,8 @@ struct ParsedVideoResponse {
     root: Value,
     models: Vec<Map<String, Value>>,
     requested_video_id: Option<String>,
+    // Already resolved from the decoder retry. Do not fetch fallback_api again.
+    retry_variants: Option<Vec<(i64, Value)>>,
 }
 
 impl ParsedVideoResponse {
@@ -157,6 +159,7 @@ impl ParsedVideoResponse {
             root,
             models,
             requested_video_id: requested_video_id.map(str::to_string),
+            retry_variants: None,
         })
     }
 }
@@ -232,7 +235,7 @@ fn handle_video<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult
         let work_deadline = work_started + work_budget;
         let fetch_deadline = work_started + fetch_budget;
         let resolution_deadline = work_started + resolution_budget;
-        let playback = crate::upstream::playback_trace::within(
+        let mut playback = crate::upstream::playback_trace::within(
             source_trace_id,
             purpose,
             fetch_resolved_playback_model(
@@ -246,6 +249,7 @@ fn handle_video<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult
             ),
         )
         .await?;
+        let retry_variants = playback.parsed.retry_variants.take();
         let ResolvedPlaybackModel {
             parsed,
             model: answered,
@@ -286,15 +290,25 @@ fn handle_video<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult
             }
         };
         let variant_deadline = (Instant::now() + variant_budget).min(work_deadline);
-        let (variants, variant_counts) = extract_stream_variants(
-            ctx,
-            &video_id,
-            &playback,
-            (source_trace_id, answered.route.tag()),
-            variant_deadline,
-            transcodes_bytevc2,
-        )
-        .await;
+        let (variants, variant_counts) = if let Some(mut rows) = retry_variants {
+            let mut counts = VariantCounts {
+                raw_entries: rows.len(),
+                ..Default::default()
+            };
+            rows.retain(|(_, row)| row["name"] != "");
+            counts.dropped.no_meta = counts.raw_entries - rows.len();
+            tally_variants(rows, &[counts])
+        } else {
+            extract_stream_variants(
+                ctx,
+                &video_id,
+                &playback,
+                (source_trace_id, answered.route.tag()),
+                variant_deadline,
+                transcodes_bytevc2,
+            )
+            .await
+        };
         debug_assert_eq!(
             variants.len(),
             variant_counts.kept,
@@ -1411,7 +1425,7 @@ async fn resolve_video_source_fallback_status(
                 // return a mixed list. Reuse the exact body that succeeded.
                 if policy == CodecPolicy::DecoderRetry {
                     if let Some(choice) = decoder_fallback_choice(&body) {
-                        parsed.models = vec![choice.model];
+                        parsed.retry_variants = Some(choice.variants);
                         return FallbackResolution::Found(choice.url, choice.key, "");
                     }
                 }
@@ -1639,7 +1653,39 @@ struct DecoderChoice {
     avc: bool,
     url: String,
     key: Vec<u8>,
-    model: Map<String, Value>,
+    variants: Vec<(i64, Value)>,
+}
+
+impl DecoderChoice {
+    // The player may have already tried the local AVC. Keep the generic
+    // response available even when it only offered lower-ranked codecs.
+    fn keep_alternatives(&mut self, other: DecoderChoice) {
+        let mut labels = HashMap::new();
+        let mut urls = HashSet::new();
+        for (_, row) in &self.variants {
+            if let Some(name) = row["name"].as_str() {
+                labels.insert(name.to_owned(), 1);
+            }
+            if let Some(url) = row["url"].as_str() {
+                urls.insert(url);
+            }
+        }
+        let mut extra = other.variants;
+        extra.retain(|(_, row)| row["url"].as_str().is_some_and(|url| !urls.contains(url)));
+        for (_, row) in &mut extra {
+            // The panel identifies tiers by label. Keep a distinct stream at
+            // the same resolution without inventing a higher or lower tier.
+            let name = row["name"].as_str().unwrap_or_default();
+            let count = labels.entry(name.to_owned()).or_default();
+            *count += 1;
+            if name.is_empty() {
+                row["name"] = json!(format!("备用 {count}"));
+            } else if *count > 1 {
+                row["name"] = json!(format!("{name} 备用 {}", *count - 1));
+            }
+        }
+        self.variants.extend(extra);
+    }
 }
 
 fn decoder_fallback_choice(body: &Map<String, Value>) -> Option<DecoderChoice> {
@@ -1686,29 +1732,31 @@ fn decoder_choice(model: &Map<String, Value>) -> Option<DecoderChoice> {
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|s| matches!(s, "h264" | "avc" | "avc1" | "avc3"))
             || codec.contains("h.264");
-        candidates.push(((avc, score), url, key, entry));
+        candidates.push(((avc, score), url, key, info));
     }
     candidates.sort_by_key(|(rank, ..)| std::cmp::Reverse(*rank));
     let ((avc, _), url, key, _) = candidates.first()?;
     let (url, key) = (url.clone(), key.clone());
     let avc = *avc;
-    // An alias with the same URL and a different key/height must not win
-    // when the quality panel re-sorts entries by resolution.
+    // Resolve each ladder with its own seed. Keep the selected key and
+    // dimensions together even if another response aliases the same URL.
+    // Candidates are already ranked within each tier. Sort the panel by
+    // short edge so ties keep the preferred stream before its alternative.
     let mut seen = HashSet::new();
-    let rows = candidates
-        .into_iter()
-        .filter_map(|(_, url, _, entry)| seen.insert(url).then(|| entry.clone()))
+    let variants = candidates
+        .iter()
+        .filter(|(_, url, ..)| seen.insert(url))
+        .map(|(_, url, key, info)| {
+            let w = video_quality_metric(info, &["vwidth"]);
+            let h = video_quality_metric(info, &["vheight"]);
+            (w.min(h), variant_row(w, h, url, key))
+        })
         .collect();
-    let mut ladder = Map::new();
-    ladder.insert("video_list".into(), Value::Array(rows));
-    if let Some(seed) = model.get("key_seed") {
-        ladder.insert("key_seed".into(), seed.clone());
-    }
     Some(DecoderChoice {
         avc,
         url,
         key,
-        model: ladder,
+        variants,
     })
 }
 
@@ -1799,10 +1847,15 @@ async fn resolve_video_source_until(
                 .filter(|model| !model_is_encrypted_without_seed(model))
                 .filter_map(decoder_choice)
                 .find(|choice| choice.avc);
-            replacement = local.or(replacement);
+            if let Some(mut local) = local {
+                if let Some(generic) = replacement {
+                    local.keep_alternatives(generic);
+                }
+                replacement = Some(local);
+            }
         }
         if let Some(choice) = replacement {
-            parsed.models = vec![choice.model];
+            parsed.retry_variants = Some(choice.variants);
             return VideoSourceResolution::Found(choice.url, choice.key, "");
         }
     }
@@ -2432,7 +2485,6 @@ fn variant_rows_from_entries(
         // 档位语义按**短边**:竖屏剧 1280×720 是 720P 而非 2K
         // (官方 Resolution 枚举同样以短边为准)。缺任一边时不能宣称画质。
         let short_edge = if w > 0 && h > 0 { w.min(h) } else { 0 };
-        let name = variant_display_name(short_edge);
         // 编码门丢 bytevc2 是**预期行为**(`CRIT-004`:该编码没有解码器),不打点。
         let Some(score) = video_quality_score(info) else {
             counts.dropped.bytevc2 += 1;
@@ -2441,6 +2493,7 @@ fn variant_rows_from_entries(
         let Some((url, key)) = decrypt_variant_entry(info, key_seed.as_deref()) else {
             // 地址解不出来是静默丢**整档**的一类——`4e85437` 修过同款缺陷,且
             // 实测夹具的 `main_url` 形态一向比线上少,缺陷容易被盖住,所以留告警。
+            let name = variant_display_name(short_edge);
             log::warn!("variant {slot} dropped, url undecodable ({w}x{h} {name})");
             counts.dropped.no_url += 1;
             continue;
@@ -2451,21 +2504,23 @@ fn variant_rows_from_entries(
             counts.dropped.no_meta += 1;
             continue;
         }
-        rows.push((
-            score,
-            json!({
-                "name": name,
-                "width": w,
-                "height": h,
-                "quality_height": short_edge,
-                "url": url,
-                "key_hex": hex::encode(&key),
-            }),
-        ));
+        rows.push((score, variant_row(w, h, &url, &key)));
     }
     rows.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     counts.kept = rows.len();
     VariantBatch { rows, counts }
+}
+
+fn variant_row(w: i64, h: i64, url: &str, key: &[u8]) -> Value {
+    let short_edge = w.min(h).max(0);
+    json!({
+        "name": variant_display_name(short_edge),
+        "width": w,
+        "height": h,
+        "quality_height": short_edge,
+        "url": url,
+        "key_hex": hex::encode(key),
+    })
 }
 
 pub(crate) fn decode_video_model_str(s: &str) -> Option<Map<String, Value>> {
