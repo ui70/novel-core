@@ -244,3 +244,76 @@ async fn failed_generic_request_is_not_repeated_for_the_quality_panel() {
         1
     );
 }
+
+#[tokio::test]
+async fn retry_keeps_generic_alternatives_when_local_avc_wins() {
+    let other = "https://example.invalid/other.mp4";
+    let primary = json!([{"main_url":AVC,"codec_type":"avc1","vwidth":1920,"vheight":1080}]);
+    let rows = json!([
+        {"main_url":AVC,"codec_type":"hevc","vwidth":3840,"vheight":2160,"spade_a":SPADE},
+        {"main_url":other,"codec_type":"hevc","vwidth":1280,"vheight":720,"spade_a":SPADE},
+        {"main_url":other,"codec_type":"hevc","vwidth":640,"vheight":360},
+        {"main_url":"https://example.invalid/vvc","codec_type":"bytevc2","vwidth":854,"vheight":480}
+    ]);
+    let result = playback(primary, ladder(rows), false, RETRY).await;
+    assert_eq!(result["video_url"], AVC);
+    assert_eq!(result["key_hex"], "");
+    let variants = result["variants"].as_array().unwrap();
+    assert_eq!(variants.len(), 2, "{result}");
+    assert_eq!(variants[0]["url"], AVC);
+    assert_eq!(variants[0]["key_hex"], "");
+    assert_eq!(variants[0]["name"], "1080P");
+    assert_eq!(variants[1]["url"], other);
+    assert_eq!(variants[1]["key_hex"], KEY);
+    assert_eq!(variants[1]["name"], "720P");
+}
+
+#[tokio::test]
+async fn retry_preserves_both_streams_at_the_same_resolution() {
+    let primary =
+        json!([{"main_url":AVC,"codec_type":"h264","vwidth":1920,"vheight":1080,"spade_a":SPADE}]);
+    let result = playback(primary, ladder(json!({"a":hevc()})), false, RETRY).await;
+    assert_eq!(result["video_url"], AVC);
+    assert_eq!(result["key_hex"], KEY);
+    let variants = result["variants"].as_array().unwrap();
+    assert_eq!(variants.len(), 2, "{result}");
+    assert_eq!(variants[0]["url"], AVC);
+    assert_eq!(variants[0]["name"], "1080P");
+    assert_eq!(variants[0]["key_hex"], KEY);
+    assert_eq!(variants[1]["url"], FAILED);
+    assert_eq!(variants[1]["key_hex"], "");
+    assert_eq!(variants[1]["quality_height"], 1080);
+    assert_ne!(variants[1]["name"], variants[0]["name"]);
+}
+
+#[tokio::test]
+async fn retry_keeps_a_generic_stream_without_claiming_an_unknown_resolution() {
+    let primary = json!([{"main_url":AVC,"codec_type":"h264","vwidth":1920,"vheight":1080}]);
+    let rows = json!([{"main_url":FAILED,"codec_type":"hevc","spade_a":SPADE}]);
+    let result = playback(primary, ladder(rows), false, RETRY).await;
+    assert_eq!(result["video_url"], AVC);
+    let alt = &result["variants"][1];
+    assert_eq!(alt["url"], FAILED, "{result}");
+    assert_eq!(alt["key_hex"], KEY);
+    assert_eq!(alt["quality_height"], 0);
+    assert!(!alt["name"].as_str().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn retry_retains_untried_generic_urls_after_the_only_avc_failed() {
+    let primary = json!([{"main_url":AVC,"codec_type":"h264","vwidth":1920,"vheight":1080}]);
+    let rows = json!([
+        {"main_url":FAILED,"codec_type":"hevc","vwidth":1280,"vheight":720},
+        {"main_url":"https://example.invalid/second.mp4","codec_type":"hevc","vwidth":1280,"vheight":720,"spade_a":SPADE}
+    ]);
+    let first = playback(primary.clone(), ladder(rows.clone()), false, "mode=stream").await;
+    assert_eq!(first["video_url"], AVC);
+    let retry = playback(primary, ladder(rows), false, RETRY).await;
+    assert_eq!(retry["video_url"], AVC);
+    let variants = retry["variants"].as_array().unwrap();
+    assert_eq!(variants.len(), 3, "{retry}");
+    assert_eq!(variants[1]["url"], FAILED);
+    assert_eq!(variants[2]["url"], "https://example.invalid/second.mp4");
+    assert_eq!(variants[2]["key_hex"], KEY);
+    assert_ne!(variants[1]["name"], variants[2]["name"]);
+}
