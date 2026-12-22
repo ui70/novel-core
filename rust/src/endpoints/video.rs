@@ -88,6 +88,13 @@ const CODEC_RETRY_BUDGET: Duration = Duration::from_millis(2_500);
 /// `CRIT-004` left it, so every existing caller keeps its current verdict.
 const TRANSCODE_PARAM: &str = "transcode";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodecPolicy {
+    Native,
+    Transcode,
+    DecoderRetry,
+}
+
 /// Codec name reported back for the one stream that only plays after the
 /// caller's own transcode.
 const BYTEVC2_CODEC: &str = "bytevc2";
@@ -135,6 +142,8 @@ struct ParsedVideoResponse {
     root: Value,
     models: Vec<Map<String, Value>>,
     requested_video_id: Option<String>,
+    // Already resolved from the decoder retry. Do not fetch fallback_api again.
+    retry_variants: Option<Vec<(i64, Value)>>,
 }
 
 impl ParsedVideoResponse {
@@ -150,6 +159,7 @@ impl ParsedVideoResponse {
             root,
             models,
             requested_video_id: requested_video_id.map(str::to_string),
+            retry_variants: None,
         })
     }
 }
@@ -200,6 +210,13 @@ fn handle_video<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult
         // A client that transcodes `bytevc2` itself says so here; the strict
         // gate below is what every other caller keeps.
         let transcodes_bytevc2 = params.get_str(TRANSCODE_PARAM) == "1";
+        let policy = if transcodes_bytevc2 {
+            CodecPolicy::Transcode
+        } else if stream_mode && params.get_str("codec_fallback") == "1" {
+            CodecPolicy::DecoderRetry
+        } else {
+            CodecPolicy::Native
+        };
         let source_trace_id =
             STREAM_TRACE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let purpose =
@@ -218,7 +235,7 @@ fn handle_video<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult
         let work_deadline = work_started + work_budget;
         let fetch_deadline = work_started + fetch_budget;
         let resolution_deadline = work_started + resolution_budget;
-        let playback = crate::upstream::playback_trace::within(
+        let mut playback = crate::upstream::playback_trace::within(
             source_trace_id,
             purpose,
             fetch_resolved_playback_model(
@@ -228,10 +245,11 @@ fn handle_video<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult
                 resolution_deadline,
                 work_deadline,
                 purpose,
-                transcodes_bytevc2,
+                policy,
             ),
         )
         .await?;
+        let retry_variants = playback.parsed.retry_variants.take();
         let ResolvedPlaybackModel {
             parsed,
             model: answered,
@@ -272,15 +290,25 @@ fn handle_video<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult
             }
         };
         let variant_deadline = (Instant::now() + variant_budget).min(work_deadline);
-        let (variants, variant_counts) = extract_stream_variants(
-            ctx,
-            &video_id,
-            &playback,
-            (source_trace_id, answered.route.tag()),
-            variant_deadline,
-            transcodes_bytevc2,
-        )
-        .await;
+        let (variants, variant_counts) = if let Some(mut rows) = retry_variants {
+            let mut counts = VariantCounts {
+                raw_entries: rows.len(),
+                ..Default::default()
+            };
+            rows.retain(|(_, row)| row["name"] != "");
+            counts.dropped.no_meta = counts.raw_entries - rows.len();
+            tally_variants(rows, &[counts])
+        } else {
+            extract_stream_variants(
+                ctx,
+                &video_id,
+                &playback,
+                (source_trace_id, answered.route.tag()),
+                variant_deadline,
+                transcodes_bytevc2,
+            )
+            .await
+        };
         debug_assert_eq!(
             variants.len(),
             variant_counts.kept,
@@ -858,7 +886,7 @@ async fn fetch_resolved_playback_model(
     resolution_deadline: Instant,
     work_deadline: Instant,
     purpose: &'static str,
-    transcodes_bytevc2: bool,
+    policy: CodecPolicy,
 ) -> ApiResult<ResolvedPlaybackModel> {
     use crate::upstream::playback_routes;
 
@@ -879,19 +907,19 @@ async fn fetch_resolved_playback_model(
         } else {
             None
         };
-        if let Some((parsed, model)) = fetched {
+        if let Some((mut parsed, model)) = fetched {
             recovery.pin = model.device_id.clone();
             let fallback_bodies = new_fallback_body_cache();
             let resolved = resolve_video_source_until(
                 ctx,
                 video_id,
                 model.route.tag(),
-                &parsed,
+                &mut parsed,
                 &fallback_bodies,
                 retry_deadline
                     .unwrap_or(resolution_deadline)
                     .min(work_deadline),
-                transcodes_bytevc2,
+                policy,
             )
             .await;
             let answer = ResolvedPlaybackModel {
@@ -1366,11 +1394,12 @@ async fn resolve_video_source_fallback_status(
     ctx: &Ctx,
     video_id: &str,
     source: &str,
-    parsed: &ParsedVideoResponse,
+    parsed: &mut ParsedVideoResponse,
     fallback_bodies: Option<&FallbackBodyCache>,
     deadline: Instant,
-    transcodes_bytevc2: bool,
+    policy: CodecPolicy,
 ) -> FallbackResolution {
+    let transcodes_bytevc2 = policy == CodecPolicy::Transcode;
     let mut codec_rejected = false;
     let mut conclusive = true;
     let mut attempted_fallback = false;
@@ -1391,8 +1420,16 @@ async fn resolve_video_source_fallback_status(
         )
         .await
         {
-            FallbackBody::Found(url, key, codec) => {
-                return FallbackResolution::Found(url, key, codec)
+            FallbackBody::Found(url, key, codec, body) => {
+                // The original VOD door or the legacy HEVC door can itself
+                // return a mixed list. Reuse the exact body that succeeded.
+                if policy == CodecPolicy::DecoderRetry {
+                    if let Some(choice) = decoder_fallback_choice(&body) {
+                        parsed.retry_variants = Some(choice.variants);
+                        return FallbackResolution::Found(choice.url, choice.key, "");
+                    }
+                }
+                return FallbackResolution::Found(url, key, codec);
             }
             FallbackBody::Rejected => codec_rejected = true,
             // A door that yielded nothing decodable while H.265 was never
@@ -1422,7 +1459,7 @@ async fn resolve_video_source_fallback_status(
 /// The verdict of one `fallback_api` door: a decodable source, a terminal
 /// unsupported-codec rejection, or nothing conclusive.
 enum FallbackBody {
-    Found(String, Vec<u8>, &'static str),
+    Found(String, Vec<u8>, &'static str, Arc<Map<String, Value>>),
     Rejected,
     NoSource,
 }
@@ -1467,9 +1504,11 @@ async fn resolve_fallback_body(
     if let VideoSourceResolution::Found(url, key, codec) = primary_outcome {
         if let Some(cache) = fallback_bodies {
             let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
-            cache.entry(original_cache_key).or_insert(original);
+            cache
+                .entry(original_cache_key)
+                .or_insert_with(|| original.clone());
         }
-        return FallbackBody::Found(url, key, codec);
+        return FallbackBody::Found(url, key, codec, original);
     }
     // A capable caller uses the original encoding. Only strict callers need
     // the H.265 door to avoid a codec they cannot decode.
@@ -1510,8 +1549,8 @@ async fn resolve_fallback_body(
     let h265_outcome = extract_fallback_video_source(fetched.as_ref(), transcodes_bytevc2);
     match h265_outcome {
         VideoSourceResolution::Found(url, key, codec) => {
-            cache_fallback_body(fallback_bodies, Some(&alt), Some(fetched));
-            FallbackBody::Found(url, key, codec)
+            cache_fallback_body(fallback_bodies, Some(&alt), Some(fetched.clone()));
+            FallbackBody::Found(url, key, codec, fetched)
         }
         // Both doors were inspected and neither carries a decodable codec.
         VideoSourceResolution::CodecRejected => FallbackBody::Rejected,
@@ -1607,16 +1646,219 @@ fn model_primary_rejected_only(model: &Map<String, Value>) -> bool {
             .all(|class| *class == PrimaryVariantClass::UnsupportedCodec)
 }
 
+/// Only the player knows which rendition actually failed. The core ranks
+/// the returned candidates by compatibility, without blacklisting the model
+/// default (the player may have opened a different, remembered tier).
+struct DecoderChoice {
+    avc: bool,
+    url: String,
+    key: Vec<u8>,
+    variants: Vec<(i64, Value)>,
+}
+
+impl DecoderChoice {
+    // The player may have already tried the local AVC. Keep the generic
+    // response available even when it only offered lower-ranked codecs.
+    fn keep_alternatives(&mut self, other: DecoderChoice) {
+        let mut labels = HashMap::new();
+        let mut urls = HashSet::new();
+        for (_, row) in &self.variants {
+            if let Some(name) = row["name"].as_str() {
+                labels.insert(name.to_owned(), 1);
+            }
+            if let Some(url) = row["url"].as_str() {
+                urls.insert(url);
+            }
+        }
+        let mut extra = other.variants;
+        extra.retain(|(_, row)| row["url"].as_str().is_some_and(|url| !urls.contains(url)));
+        for (_, row) in &mut extra {
+            // The panel identifies tiers by label. Keep a distinct stream at
+            // the same resolution without inventing a higher or lower tier.
+            let name = row["name"].as_str().unwrap_or_default();
+            let count = labels.entry(name.to_owned()).or_default();
+            *count += 1;
+            if name.is_empty() {
+                row["name"] = json!(format!("备用 {count}"));
+            } else if *count > 1 {
+                row["name"] = json!(format!("{name} 备用 {}", *count - 1));
+            }
+        }
+        self.variants.extend(extra);
+    }
+}
+
+fn decoder_fallback_choice(body: &Map<String, Value>) -> Option<DecoderChoice> {
+    decoder_choice(body.get("video_info")?.get("data")?.as_object()?)
+}
+
+fn decoder_choice(model: &Map<String, Value>) -> Option<DecoderChoice> {
+    let seed = model
+        .get("key_seed")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| audio_b64_decode(s).ok());
+    let entries: Vec<&Value> = match model.get("video_list")? {
+        Value::Array(list) => list.iter().collect(),
+        Value::Object(list) => list.values().collect(),
+        _ => return None,
+    };
+    let has_metadata = entries
+        .iter()
+        .filter_map(|row| row.as_object())
+        .any(has_quality_metadata);
+    let mut candidates = Vec::new();
+    for entry in entries {
+        let Some(info) = entry.as_object() else {
+            continue;
+        };
+        let Some(score) = video_quality_score(info) else {
+            continue;
+        };
+        if has_metadata
+            && (video_quality_metric(info, &["vwidth"]) <= 0
+                || video_quality_metric(info, &["vheight"]) <= 0)
+        {
+            continue;
+        }
+        let Some((url, key)) = decrypt_variant_entry(info, seed.as_deref()) else {
+            continue;
+        };
+        if !valid_retry_url(&url) || (key.is_empty() && !variant_spade(info).is_empty()) {
+            continue;
+        }
+        let codec = video_codec_text(info);
+        let avc = codec
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|s| matches!(s, "h264" | "avc" | "avc1" | "avc3"))
+            || codec.contains("h.264");
+        candidates.push(((avc, score), url, key, info));
+    }
+    candidates.sort_by_key(|(rank, ..)| std::cmp::Reverse(*rank));
+    let ((avc, _), url, key, _) = candidates.first()?;
+    let (url, key) = (url.clone(), key.clone());
+    let avc = *avc;
+    // Resolve each ladder with its own seed. Keep the selected key and
+    // dimensions together even if another response aliases the same URL.
+    // Candidates are already ranked within each tier. Sort the panel by
+    // short edge so ties keep the preferred stream before its alternative.
+    let mut seen = HashSet::new();
+    let variants = candidates
+        .iter()
+        .filter(|(_, url, ..)| seen.insert(url))
+        .map(|(_, url, key, info)| {
+            let w = video_quality_metric(info, &["vwidth"]);
+            let h = video_quality_metric(info, &["vheight"]);
+            (w.min(h), variant_row(w, h, url, key))
+        })
+        .collect();
+    Some(DecoderChoice {
+        avc,
+        url,
+        key,
+        variants,
+    })
+}
+
+fn valid_retry_url(url: &str) -> bool {
+    if let Some(path) = url.strip_prefix("/src/") {
+        return !path.is_empty();
+    }
+    playable_url_text(url) && url::Url::parse(url).is_ok_and(|url| url.has_host())
+}
+
 async fn resolve_video_source_until(
     ctx: &Ctx,
     video_id: &str,
     source: &str,
-    parsed: &ParsedVideoResponse,
+    parsed: &mut ParsedVideoResponse,
     fallback_bodies: &FallbackBodyCache,
     deadline: Instant,
-    transcodes_bytevc2: bool,
+    policy: CodecPolicy,
 ) -> VideoSourceResolution {
+    let transcodes_bytevc2 = policy == CodecPolicy::Transcode;
     let direct = resolve_video_source_direct(parsed, transcodes_bytevc2);
+    let retry = policy == CodecPolicy::DecoderRetry;
+    let mut replacement = None;
+    if retry || (!transcodes_bytevc2 && !matches!(direct, VideoSourceResolution::Found(..))) {
+        // Try HEVC before depending on an original VOD request which may
+        // itself fail. On a decoder retry, ask for the generic (often AVC)
+        // ladder even if the original model looked playable.
+        let mut seen = HashSet::new();
+        for model in &mut parsed.models {
+            if !retry && !model_primary_rejected_only(model) {
+                continue;
+            }
+            let original = fallback_api_url(model);
+            let url = match codec_swap_url(&original, retry) {
+                Some(url) => url,
+                None if retry
+                    && matches!(direct, VideoSourceResolution::Found(..))
+                    && valid_retry_url(&original) =>
+                {
+                    // Already generic. Consume the panel's request here so the
+                    // primary can use it too, without re-fetching on failure.
+                    model.remove("fallback_api");
+                    original
+                }
+                None => continue,
+            };
+            if !seen.insert(url.clone()) || Instant::now() >= deadline {
+                continue;
+            }
+            let swap_deadline = deadline.min(Instant::now() + CODEC_RETRY_BUDGET);
+            let Ok(mut body) =
+                fetch_fallback_video_info(ctx, video_id, source, &url, swap_deadline).await
+            else {
+                continue;
+            };
+            if retry {
+                replacement = decoder_fallback_choice(&body);
+                if replacement.is_some() {
+                    break;
+                }
+                continue;
+            }
+            let selected = extract_fallback_video_source(&body, false);
+            if matches!(selected, VideoSourceResolution::Found(..)) {
+                // Keep the replacement's own key seed and quality ladder.
+                // Never merge the failed rendition back into quality memory.
+                if let Some(Value::Object(mut data)) = body
+                    .get_mut("video_info")
+                    .and_then(|info| info.get_mut("data"))
+                    .map(Value::take)
+                {
+                    data.remove("fallback_api");
+                    parsed.models = vec![data];
+                    return selected;
+                }
+            }
+        }
+    }
+    if retry {
+        // No extra HTTP request. A mixed original may still offer AVC when
+        // the generic ladder is missing, times out or only contains HEVC.
+        if !replacement.as_ref().is_some_and(|choice| choice.avc)
+            && matches!(direct, VideoSourceResolution::Found(..))
+        {
+            let local = parsed
+                .models
+                .iter()
+                .filter(|model| !model_is_encrypted_without_seed(model))
+                .filter_map(decoder_choice)
+                .find(|choice| choice.avc);
+            if let Some(mut local) = local {
+                if let Some(generic) = replacement {
+                    local.keep_alternatives(generic);
+                }
+                replacement = Some(local);
+            }
+        }
+        if let Some(choice) = replacement {
+            parsed.retry_variants = Some(choice.variants);
+            return VideoSourceResolution::Found(choice.url, choice.key, "");
+        }
+    }
     if matches!(direct, VideoSourceResolution::Found(_, _, _)) {
         return direct;
     }
@@ -1627,7 +1869,7 @@ async fn resolve_video_source_until(
         parsed,
         Some(fallback_bodies),
         deadline,
-        transcodes_bytevc2,
+        policy,
     )
     .await
     {
@@ -1722,8 +1964,11 @@ fn decrypt_variant_entry(
 /// The CENC key fixture may sit at the entry root or inside `encrypt_info`
 /// (the HAR batch response uses the latter).
 fn derive_variant_content_key(info: &Map<String, Value>) -> Vec<u8> {
-    let spade_a = info
-        .get("spade_a")
+    derive_spade_content_key(variant_spade(info))
+}
+
+fn variant_spade(info: &Map<String, Value>) -> &str {
+    info.get("spade_a")
         .and_then(Value::as_str)
         .or_else(|| {
             info.get("encrypt_info")
@@ -1731,8 +1976,7 @@ fn derive_variant_content_key(info: &Map<String, Value>) -> Vec<u8> {
                 .and_then(|encrypt| encrypt.get("spade_a"))
                 .and_then(Value::as_str)
         })
-        .unwrap_or("");
-    derive_spade_content_key(spade_a)
+        .unwrap_or("")
 }
 
 /// Display name for a variant height, mirroring the official mapping
@@ -2241,7 +2485,6 @@ fn variant_rows_from_entries(
         // 档位语义按**短边**:竖屏剧 1280×720 是 720P 而非 2K
         // (官方 Resolution 枚举同样以短边为准)。缺任一边时不能宣称画质。
         let short_edge = if w > 0 && h > 0 { w.min(h) } else { 0 };
-        let name = variant_display_name(short_edge);
         // 编码门丢 bytevc2 是**预期行为**(`CRIT-004`:该编码没有解码器),不打点。
         let Some(score) = video_quality_score(info) else {
             counts.dropped.bytevc2 += 1;
@@ -2250,6 +2493,7 @@ fn variant_rows_from_entries(
         let Some((url, key)) = decrypt_variant_entry(info, key_seed.as_deref()) else {
             // 地址解不出来是静默丢**整档**的一类——`4e85437` 修过同款缺陷,且
             // 实测夹具的 `main_url` 形态一向比线上少,缺陷容易被盖住,所以留告警。
+            let name = variant_display_name(short_edge);
             log::warn!("variant {slot} dropped, url undecodable ({w}x{h} {name})");
             counts.dropped.no_url += 1;
             continue;
@@ -2260,21 +2504,23 @@ fn variant_rows_from_entries(
             counts.dropped.no_meta += 1;
             continue;
         }
-        rows.push((
-            score,
-            json!({
-                "name": name,
-                "width": w,
-                "height": h,
-                "quality_height": short_edge,
-                "url": url,
-                "key_hex": hex::encode(&key),
-            }),
-        ));
+        rows.push((score, variant_row(w, h, &url, &key)));
     }
     rows.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     counts.kept = rows.len();
     VariantBatch { rows, counts }
+}
+
+fn variant_row(w: i64, h: i64, url: &str, key: &[u8]) -> Value {
+    let short_edge = w.min(h).max(0);
+    json!({
+        "name": variant_display_name(short_edge),
+        "width": w,
+        "height": h,
+        "quality_height": short_edge,
+        "url": url,
+        "key_hex": hex::encode(key),
+    })
 }
 
 pub(crate) fn decode_video_model_str(s: &str) -> Option<Map<String, Value>> {
@@ -2450,41 +2696,51 @@ fn fallback_api_url(model: &Map<String, Value>) -> String {
     u
 }
 
-/// The same `fallback_api` endpoint re-served as H.265.
-///
-/// Some 漫剧 episodes only carry `bytevc2` (ByteDance VVC) tiers, and
-/// `codec_type=4` in the fallback URL asks for exactly those. For callers
-/// without the ByteVC2 transcoder, the endpoint returns `h265_hvc1` when asked for
-/// `codec_type=1`. Rewriting that one query parameter is enough to get a
-/// playable stream, so parse the parameter instead of matching the raw string.
+/// VOD returned identical HEVC media for 1 and 3 in the sampled episodes.
+/// Omitting encode_user_tag with 3 also made AVC available on decoder retry.
+fn codec_swap_url(url: &str, decoder_retry: bool) -> Option<String> {
+    rewrite_codec_url(url, "3", decoder_retry)
+}
+
 fn h265_fallback_url(url: &str) -> Option<String> {
+    rewrite_codec_url(url, "1", false)
+}
+
+/// Preserve the original spelling of unrelated parameters (including repeated
+/// fields, escaped delimiters and signed values). Only edit top-level fields.
+fn rewrite_codec_url(url: &str, codec: &str, drop_tag: bool) -> Option<String> {
     let mut parsed = url::Url::parse(url).ok()?;
-    let codec = parsed
-        .query_pairs()
-        .find_map(|(key, value)| (key == "codec_type").then_some(value.into_owned()));
-    match codec.as_deref() {
-        None | Some("1") => None,
-        Some(_) => {
-            let fragment = parsed.fragment().map(str::to_string);
-            let pairs: Vec<(String, String)> = parsed
-                .query_pairs()
-                .map(|(key, value)| (key.into_owned(), value.into_owned()))
-                .collect();
-            let mut encoded = url::form_urlencoded::Serializer::new(String::new());
-            for (key, value) in pairs {
-                if key == "codec_type" {
-                    encoded.append_pair(&key, "1");
-                } else {
-                    encoded.append_pair(&key, &value);
-                }
-            }
-            parsed.set_query(Some(&encoded.finish()));
-            if let Some(fragment) = fragment {
-                parsed.set_fragment(Some(&fragment));
-            }
-            Some(parsed.into())
+    let replacement = format!("codec_type={codec}");
+    let mut fields = Vec::new();
+    let mut has_codec = false;
+    let mut changed = false;
+    for field in parsed
+        .query()
+        .into_iter()
+        .flat_map(|query| query.split('&'))
+    {
+        let Some((key, value)) = url::form_urlencoded::parse(field.as_bytes()).next() else {
+            fields.push(field);
+            continue;
+        };
+        if key == "codec_type" {
+            has_codec = true;
+            changed |= value != codec;
+            fields.push(replacement.as_str());
+        } else if drop_tag && key == "encode_user_tag" {
+            changed = true;
+        } else {
+            fields.push(field);
         }
     }
+    if !has_codec && codec == "3" {
+        fields.push(&replacement);
+    } else if !has_codec || !changed {
+        return None;
+    }
+    let query = fields.join("&");
+    parsed.set_query(Some(&query));
+    Some(parsed.into())
 }
 
 async fn fetch_fallback_video_info(
@@ -2573,6 +2829,12 @@ fn extract_fallback_video_source(
     }
 }
 
+fn has_quality_metadata(info: &Map<String, Value>) -> bool {
+    ["vwidth", "vheight", "bitrate", "real_bitrate", "video_meta"]
+        .iter()
+        .any(|field| info.contains_key(*field))
+}
+
 fn select_video_source<'a>(
     variants: impl Iterator<Item = &'a Value>,
     mut resolve: impl FnMut(&Map<String, Value>) -> Option<(String, Vec<u8>)>,
@@ -2580,11 +2842,7 @@ fn select_video_source<'a>(
 ) -> VideoSourceResolution {
     let mut unresolved = VideoSourceResolution::NotFound;
     let entries: Vec<_> = variants.filter_map(Value::as_object).collect();
-    let has_quality_metadata = entries.iter().any(|info| {
-        ["vwidth", "vheight", "bitrate", "real_bitrate", "video_meta"]
-            .iter()
-            .any(|field| info.contains_key(*field))
-    });
+    let has_quality_metadata = entries.iter().copied().any(has_quality_metadata);
     let mut infos: Vec<_> = entries
         .into_iter()
         .filter_map(|info| {

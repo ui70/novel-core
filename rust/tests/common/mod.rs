@@ -299,12 +299,24 @@ impl MockUpstream {
     where
         F: Fn(&Recorded) -> MockReply + Send + Sync + 'static,
     {
+        Self::start_with_delay(respond, |_| None).await
+    }
+
+    /// Delay selected responses without blocking the client's timeout driver.
+    pub async fn start_with_delay<F>(
+        respond: F,
+        delay: impl Fn(&Recorded) -> Option<std::time::Duration> + Send + Sync + 'static,
+    ) -> Self
+    where
+        F: Fn(&Recorded) -> MockReply + Send + Sync + 'static,
+    {
         let recorded: Arc<Mutex<Vec<Recorded>>> = Arc::new(Mutex::new(Vec::new()));
         let responder: Responder = Arc::new(respond);
 
         let state = MockHandlerState {
             recorded: recorded.clone(),
             responder,
+            delay: Arc::new(delay),
         };
 
         let app = Router::new().fallback(mock_handler).with_state(state);
@@ -372,6 +384,9 @@ async fn mock_handler(
     if let Ok(mut log) = state.recorded.lock() {
         log.push(recorded.clone());
     }
+    if let Some(delay) = (state.delay)(&recorded) {
+        tokio::time::sleep(delay).await;
+    }
     let reply = (state.responder)(&recorded);
 
     let mut builder = AxumResponse::builder()
@@ -393,7 +408,10 @@ async fn mock_handler(
 pub struct MockHandlerState {
     recorded: Arc<Mutex<Vec<Recorded>>>,
     responder: Responder,
+    delay: ResponseDelay,
 }
+
+type ResponseDelay = Arc<dyn Fn(&Recorded) -> Option<std::time::Duration> + Send + Sync>;
 
 /// Convenience: parse the recorded query into a map.
 pub fn query_map(query: &str) -> HashMap<String, String> {
