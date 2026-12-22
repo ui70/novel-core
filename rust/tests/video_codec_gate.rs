@@ -221,6 +221,119 @@ async fn unrecognized_payload_keeps_legacy_raw_response_compatibility() {
 }
 
 #[tokio::test]
+async fn bytevc2_requests_hevc_before_the_original_and_reuses_its_ladder() {
+    let _guard = exclusive();
+    let upstream = MockUpstream::start(with_identity_setup(|req| {
+        if req.path == "/fallback" {
+            if !req.query.contains("codec_type=3") {
+                return MockReply::status(503);
+            }
+            return MockReply::json(json!({"video_info":{"data":{"video_list":[
+                {"main_url":"https://example.invalid/hevc.mp4","codec_type":"h265_hvc1",
+                 "vwidth":1920,"vheight":1080,"spade_a":SPADE_A},
+                {"main_url":ALLOWED_URL,"codec_type":"h264","vwidth":1280,"vheight":720},
+                {"main_url":REJECTED_URL,"codec_type":"bytevc2","vwidth":3840,"vheight":2160}
+            ]}}}));
+        }
+        MockReply::json(json!({"data":{"video_model":{
+            "fallback_api":{"fallback_api":"https://example.invalid/fallback?x=a%20b&codec_type=4&encode_user_tag=keep&x=%2F"},
+            "video_list":{"a":{"main_url":REJECTED_URL,"codec_type":"bytevc2"}}
+        }}}))
+    })).await;
+    let dir = TempDir::new("bytevc2-swap");
+    let server = build_server(&dir, Some(upstream.origin.clone()), &[], &[], &pool_json(5)).await;
+    let (status, body) = request_video(&server, "mode=stream").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["video_url"], "https://example.invalid/hevc.mp4");
+    assert_eq!(body["key_hex"], KEY_HEX);
+    assert_eq!(body["variants"][0]["url"], body["video_url"]);
+    assert_eq!(body["variants"][1]["url"], ALLOWED_URL);
+    assert!(!body.to_string().contains(REJECTED_URL));
+    let requests = upstream.requests();
+    let calls: Vec<_> = requests.iter().filter(|r| r.path == "/fallback").collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].query,
+        "x=a%20b&codec_type=3&encode_user_tag=keep&x=%2F"
+    );
+}
+
+#[tokio::test]
+async fn failed_swap_preserves_the_legacy_hevc_path() {
+    let _guard = exclusive();
+    let upstream = MockUpstream::start(with_identity_setup(|req| {
+        if req.path == "/fallback" {
+            let row = match req.query.as_str() {
+                "codec_type=3" => return MockReply::status(503),
+                "codec_type=1" => {
+                    json!({"main_url":ALLOWED_URL,"codec_type":"h264","vwidth":1280,"vheight":720})
+                }
+                _ => json!({"main_url":REJECTED_URL,"codec_type":"bytevc2"}),
+            };
+            return MockReply::json(json!({"video_info":{"data":{"video_list":[row]}}}));
+        }
+        MockReply::json(json!({"data":{"video_model":{
+            "fallback_api":"https://example.invalid/fallback?codec_type=4",
+            "video_list":[{"main_url":REJECTED_URL,"video_meta":{"codec_type":"bytevc2"}}]
+        }}}))
+    }))
+    .await;
+    let dir = TempDir::new("bytevc2-swap-legacy");
+    let server = build_server(&dir, Some(upstream.origin.clone()), &[], &[], &pool_json(5)).await;
+    let (status, body) = request_video(&server, "mode=stream").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["video_url"], ALLOWED_URL);
+    let calls: Vec<_> = upstream
+        .requests()
+        .into_iter()
+        .filter(|r| r.path == "/fallback")
+        .map(|r| r.query.clone())
+        .collect();
+    assert_eq!(calls, ["codec_type=3", "codec_type=4", "codec_type=1"]);
+}
+
+#[tokio::test]
+async fn decoder_retry_replaces_a_playable_primary_without_changing_normal_selection() {
+    let _guard = exclusive();
+    let upstream = MockUpstream::start(with_identity_setup(|req| {
+        if req.path == "/fallback" {
+            if req.query == "codec_type=3&x=ok" {
+                return MockReply::json(json!({"video_info":{"data":{"video_list":{
+                    "a":{"main_url":ALLOWED_URL,"codec_type":"h264","vwidth":1280,"vheight":720}
+                }}}}));
+            }
+            return MockReply::status(503);
+        }
+        MockReply::json(json!({"data":{"video_model":{
+            "fallback_api":"https://example.invalid/fallback?codec_type=4&encode_user_tag=old&x=ok",
+            "video_list":[{"main_url":"https://example.invalid/failed.mp4","codec_type":"bytevc1",
+                "vwidth":1920,"vheight":1080,"spade_a":SPADE_A}]
+        }}}))
+    }))
+    .await;
+    let dir = TempDir::new("bytevc2-decoder-retry");
+    let server = build_server(&dir, Some(upstream.origin.clone()), &[], &[], &pool_json(5)).await;
+    for query in ["mode=stream", "mode=stream&transcode=1&codec_fallback=1"] {
+        let (status, body) = request_video(&server, query).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["video_url"], "https://example.invalid/failed.mp4");
+    }
+    let (status, body) = request_video(&server, "mode=stream&codec_fallback=1").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["video_url"], ALLOWED_URL);
+    assert_eq!(body["key_hex"], "");
+    assert!(!body.to_string().contains("failed.mp4"));
+    assert_eq!(
+        upstream
+            .requests()
+            .iter()
+            .filter(|r| r.query.contains("codec_type=3"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn fallback_rejection_requires_a_conclusive_codec_decision() {
     let _guard = exclusive();
     let model = json!({
