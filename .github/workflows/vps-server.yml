@@ -1,0 +1,128 @@
+name: VPS Server CI
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'vps-server/**'
+      - 'rust/**'
+      - 'rustfmt.toml'
+      - 'deploy/vps/**'
+      - '.github/workflows/vps-server.yml'
+  push:
+    branches: [main]
+    tags: ['vps-v*']
+    paths:
+      - 'vps-server/**'
+      - 'rust/**'
+      - 'rustfmt.toml'
+      - 'deploy/vps/**'
+      - '.github/workflows/vps-server.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vps-server-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    name: Rust & deploy checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Ensure rustfmt and clippy components
+        run: |
+          rustup component add rustfmt clippy
+          rustc --version
+          cargo --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: vps-server
+          key: vps-checks
+      - name: Check formatting
+        run: rustfmt --config-path rustfmt.toml --check vps-server/src/*.rs vps-server/tests/*.rs
+      - name: Run clippy
+        run: cargo clippy --manifest-path vps-server/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --manifest-path vps-server/Cargo.toml --locked
+      - name: Validate deploy script syntax
+        run: bash -n deploy/vps/deploy.sh
+
+  build-linux:
+    name: Build Linux x86_64 release
+    needs: checks
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Ensure x86_64-unknown-linux-gnu target
+        run: rustup target add x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: vps-server
+          key: vps-build-linux-x86_64
+      - name: Build release binary
+        run: >-
+          cargo build
+          --manifest-path vps-server/Cargo.toml
+          --release
+          --locked
+          --target x86_64-unknown-linux-gnu
+      - name: Package binary and SHA256SUMS
+        run: |
+          mkdir -p dist
+          cp vps-server/target/x86_64-unknown-linux-gnu/release/novel-core-server dist/novel-core-server-linux-x86_64
+          chmod 0755 dist/novel-core-server-linux-x86_64
+          (cd dist && sha256sum novel-core-server-linux-x86_64 > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Upload private build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: novel-core-server-linux-x86_64
+          path: |
+            dist/novel-core-server-linux-x86_64
+            dist/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    name: Publish private GitHub Release
+    needs: build-linux
+    if: startsWith(github.ref, 'refs/tags/vps-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Download built artifact from this run
+        run: >-
+          gh run download "$GITHUB_RUN_ID"
+          --repo "$GITHUB_REPOSITORY"
+          --name novel-core-server-linux-x86_64
+          --dir dist
+      - name: Verify checksum before publishing
+        run: (cd dist && sha256sum -c SHA256SUMS)
+      - name: Create private release in novel-core only
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          gh release create "${TAG_NAME}" \
+            dist/novel-core-server-linux-x86_64 \
+            dist/SHA256SUMS \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --title "VPS Server ${TAG_NAME}" \
+            --generate-notes

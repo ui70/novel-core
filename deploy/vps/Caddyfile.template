@@ -1,0 +1,53 @@
+# Caddy v2 site configuration template for novel-core-server.
+# Replace __DOMAIN__ with your HTTPS domain (e.g., api.example.com)
+# and __UPSTREAM__ with the loopback listen address (default: 127.0.0.1:18921).
+
+__DOMAIN__ {
+    encode zstd gzip
+
+    # Hard request body limit at edge (server also enforces a 16 KiB cap).
+    request_body {
+        max_size 64KB
+    }
+
+    # Privacy-safe access logs: strip sensitive headers and query strings.
+    log {
+        output file /var/log/caddy/novel-core-access.log {
+            roll_size 20MiB
+            roll_keep 5
+            roll_keep_for 168h
+        }
+        format filter {
+            wrap json
+            fields {
+                request>uri regexp \?.*$ ""
+                request>headers>X-Fq-Signature delete
+                request>headers>X-Fq-Nonce delete
+                request>headers>X-Fq-Instance delete
+                request>headers>Authorization delete
+                request>headers>Cookie delete
+            }
+        }
+    }
+
+    # Do not log signed media capability URLs (/_signed/<exp>/<instance>/<sig>/src/*).
+    @signed_media path /_signed/*
+    log_skip @signed_media
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+        X-Frame-Options "DENY"
+        -Server
+    }
+
+    reverse_proxy __UPSTREAM__ {
+        header_up X-Real-IP {remote_host}
+        flush_interval -1
+        transport http {
+            dial_timeout 5s
+            response_header_timeout 100s
+        }
+    }
+}
