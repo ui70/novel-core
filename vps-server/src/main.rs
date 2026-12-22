@@ -4,15 +4,11 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fqapi_core::config::Config;
-use fqapi_core::device::DevicePool;
-use fqapi_core::endpoints::{Ctx, Server};
-use fqapi_core::filter::FilterManager;
-use fqapi_core::sign::Manager;
-use fqapi_core::upstream::UpstreamClient;
 use tokio_util::sync::CancellationToken;
 
 use vps_server::app;
 use vps_server::config::ServerConfig;
+use vps_server::instances::InstanceRegistry;
 
 struct StderrLogger {
     max_level: log::LevelFilter,
@@ -120,40 +116,33 @@ async fn run() -> Result<(), String> {
         );
     }
 
+    // Process-wide shared state (not instance crosstalk): the pool
+    // encryption key provisioned above and the upstream App identity from
+    // the shared config.json. Everything else — DevicePool file, src/
+    // cache, filter.json — is per install instance under
+    // $NOVEL_CORE_DATA_DIR/instances/<sha256(instance)[..32]>/, created
+    // lazily by the registry on each instance's first request.
     fqapi_core::device::register::set_upstream_identity(core_cfg.upstream.clone());
 
-    let src_dir = server_cfg.data_dir.join("src");
-    std::fs::create_dir_all(&src_dir)
-        .map_err(|e| format!("create src dir {}: {e}", src_dir.display()))?;
-    if let Some(parent) = server_cfg.pool_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create pool parent dir {}: {e}", parent.display()))?;
-    }
+    let instances_dir = server_cfg.data_dir.join("instances");
+    std::fs::create_dir_all(&instances_dir)
+        .map_err(|e| format!("create instances dir {}: {e}", instances_dir.display()))?;
 
-    let pool = DevicePool::for_runtime(&server_cfg.pool_path).await?;
-    let signer = Manager::new();
-    let up = Arc::new(UpstreamClient::new(pool.clone(), signer)?);
-    let filters = Arc::new(FilterManager::load_with_base(
-        &server_cfg.filter_path.to_string_lossy(),
-        &server_cfg.data_dir.to_string_lossy(),
-    )?);
-
-    let ctx = Arc::new(Ctx {
-        up,
-        pool: pool.clone(),
-        cfg: Arc::new(core_cfg),
-        src_dir: src_dir.to_string_lossy().into_owned(),
-        filters,
-    });
-    let server = Arc::new(Server::new(ctx));
+    let instances = Arc::new(InstanceRegistry::for_runtime(
+        server_cfg.data_dir.clone(),
+        server_cfg.max_instances,
+        Arc::new(core_cfg),
+    ));
 
     let shutdown = CancellationToken::new();
     let bind_addr = server_cfg.bind_addr;
     let allow_device_writes = server_cfg.allow_device_writes;
     let allow_account_routes = server_cfg.allow_account_routes;
     let trust_proxy_headers = server_cfg.trust_proxy_headers;
+    let max_instances = server_cfg.max_instances;
+    let disabled = server_cfg.is_disabled();
 
-    let router = app::build_router(server, server_cfg, shutdown.clone());
+    let router = app::build_router(instances.clone(), server_cfg, shutdown.clone());
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
         .map_err(|e| format!("bind {bind_addr}: {e}"))?;
@@ -162,8 +151,13 @@ async fn run() -> Result<(), String> {
         .map_err(|e| format!("local_addr: {e}"))?;
 
     log::info!(
-        "novel-core-server listening on {local_addr} (trust_proxy_headers={trust_proxy_headers}, allow_device_writes={allow_device_writes}, allow_account_routes={allow_account_routes})"
+        "novel-core-server listening on {local_addr} (trust_proxy_headers={trust_proxy_headers}, allow_device_writes={allow_device_writes}, allow_account_routes={allow_account_routes}, max_instances={max_instances}, disabled={disabled})"
     );
+    if disabled {
+        log::warn!(
+            "kill switch is ON (NOVEL_CORE_DISABLED or DISABLED file): all routes incl. /healthz return 503 until it is cleared"
+        );
+    }
 
     let serve_result = axum::serve(
         listener,
@@ -173,7 +167,7 @@ async fn run() -> Result<(), String> {
     .await
     .map_err(|e| format!("server error: {e}"));
 
-    pool.retire().await;
+    instances.retire_all().await;
     log::info!("novel-core-server stopped cleanly");
     serve_result
 }

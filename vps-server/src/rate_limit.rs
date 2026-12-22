@@ -1,40 +1,13 @@
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use axum::http::HeaderMap;
 
-pub const DEFAULT_MAX_IP_BUCKETS: usize = 50_000;
+pub const DEFAULT_MAX_INSTANCE_BUCKETS: usize = 50_000;
 pub const DEFAULT_IDLE_EVICT_SECS: u64 = 300;
 const MIN_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
-
-/// Bucket key normalizing IPv6 addresses to their `/64` prefix and unwrapping
-/// IPv4-mapped IPv6 addresses to IPv4.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ClientKey {
-    V4(Ipv4Addr),
-    V6Prefix64(u64),
-}
-
-impl ClientKey {
-    pub fn from_ip(ip: IpAddr) -> Self {
-        match ip {
-            IpAddr::V4(v4) => ClientKey::V4(v4),
-            IpAddr::V6(v6) => {
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    return ClientKey::V4(v4);
-                }
-                let octets = v6.octets();
-                let prefix = u64::from_be_bytes([
-                    octets[0], octets[1], octets[2], octets[3], octets[4], octets[5], octets[6],
-                    octets[7],
-                ]);
-                ClientKey::V6Prefix64(prefix)
-            }
-        }
-    }
-}
 
 fn is_loopback_peer(peer: IpAddr) -> bool {
     match peer {
@@ -46,7 +19,10 @@ fn is_loopback_peer(peer: IpAddr) -> bool {
     }
 }
 
-/// Extracts the logical client IP for rate limiting.
+/// Extracts the logical client IP for logging only. Rate limiting is keyed
+/// by install instance (plus a global bucket), never by IP: installs behind
+/// one NAT must not throttle each other, and one install roaming across IPs
+/// keeps a single bucket.
 ///
 /// Proxy headers (`X-Real-IP`, then rightmost valid `X-Forwarded-For` entry)
 /// are honored ONLY when `trust_proxy_headers == true` AND the TCP peer is
@@ -118,37 +94,43 @@ impl TokenBucket {
     }
 }
 
-struct PerIpTable {
-    buckets: HashMap<ClientKey, TokenBucket>,
+struct InstanceTable {
+    buckets: HashMap<String, TokenBucket>,
     last_sweep: Option<Instant>,
 }
 
+/// Two-level limiter: one bucket per install instance plus one global
+/// bucket. The global bucket is charged for every request (including
+/// unauthenticated ones, so auth floods stay bounded); the instance bucket
+/// is charged only after authentication succeeds, so a forged
+/// `X-FQ-Instance` header or signed URL cannot burn a victim instance's
+/// bucket. Signed-media requests charge the instance named in the path.
 pub struct RateLimiter {
-    ip_rps: u32,
-    ip_burst: u32,
+    instance_rps: u32,
+    instance_burst: u32,
     global_rps: u32,
     global_burst: u32,
     max_buckets: usize,
     idle_ttl: Duration,
     global: Mutex<TokenBucket>,
-    per_ip: Mutex<PerIpTable>,
+    per_instance: Mutex<InstanceTable>,
 }
 
 impl RateLimiter {
-    pub fn new(ip_rps: u32, ip_burst: u32, global_rps: u32, global_burst: u32) -> Self {
+    pub fn new(instance_rps: u32, instance_burst: u32, global_rps: u32, global_burst: u32) -> Self {
         Self::with_limits(
-            ip_rps,
-            ip_burst,
+            instance_rps,
+            instance_burst,
             global_rps,
             global_burst,
-            DEFAULT_MAX_IP_BUCKETS,
+            DEFAULT_MAX_INSTANCE_BUCKETS,
             Duration::from_secs(DEFAULT_IDLE_EVICT_SECS),
         )
     }
 
     pub fn with_limits(
-        ip_rps: u32,
-        ip_burst: u32,
+        instance_rps: u32,
+        instance_burst: u32,
         global_rps: u32,
         global_burst: u32,
         max_buckets: usize,
@@ -156,58 +138,45 @@ impl RateLimiter {
     ) -> Self {
         let now = Instant::now();
         RateLimiter {
-            ip_rps: ip_rps.max(1),
-            ip_burst: ip_burst.max(1),
+            instance_rps: instance_rps.max(1),
+            instance_burst: instance_burst.max(1),
             global_rps: global_rps.max(1),
             global_burst: global_burst.max(1),
             max_buckets: max_buckets.max(1),
             idle_ttl,
             global: Mutex::new(TokenBucket::new(global_burst.max(1), now)),
-            per_ip: Mutex::new(PerIpTable {
+            per_instance: Mutex::new(InstanceTable {
                 buckets: HashMap::new(),
                 last_sweep: None,
             }),
         }
     }
 
-    /// Attempts to acquire one token for `ip`.
-    ///
-    /// For existing IPs, checks per-IP first so one abusive client cannot drain
-    /// the global bucket. For unseen IPs, checks global FIRST so an IPv6 `/48`
-    /// flood cannot fill `per_ip` with 50k buckets or trigger O(N) sweeps.
-    pub fn check(&self, ip: IpAddr) -> Result<(), u64> {
-        self.check_at(ip, Instant::now())
+    /// Charges the global bucket. Called for every request before auth.
+    pub fn check_global(&self) -> Result<(), u64> {
+        self.check_global_at(Instant::now())
     }
 
-    pub fn check_at(&self, ip: IpAddr, now: Instant) -> Result<(), u64> {
-        let key = ClientKey::from_ip(ip);
+    pub fn check_global_at(&self, now: Instant) -> Result<(), u64> {
+        let mut global = self.global.lock().unwrap_or_else(|e| e.into_inner());
+        global.try_take(self.global_rps, self.global_burst, now)
+    }
 
-        // Fast path for already-tracked IPs: per-IP first, then global.
-        let is_known = {
-            let mut table = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(bucket) = table.buckets.get_mut(&key) {
-                bucket.try_take(self.ip_rps, self.ip_burst, now)?;
-                true
-            } else {
-                false
-            }
-        };
+    /// Charges `instance`'s own bucket. Called only after the request has
+    /// authenticated as that instance (HMAC header or signed-media path).
+    pub fn check_instance(&self, instance: &str) -> Result<(), u64> {
+        self.check_instance_at(instance, Instant::now())
+    }
 
-        // Check global before allocating any new per-IP bucket.
-        {
-            let mut global = self.global.lock().unwrap_or_else(|e| e.into_inner());
-            global.try_take(self.global_rps, self.global_burst, now)?;
+    pub fn check_instance_at(&self, instance: &str, now: Instant) -> Result<(), u64> {
+        let mut table = self.per_instance.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bucket) = table.buckets.get_mut(instance) {
+            return bucket.try_take(self.instance_rps, self.instance_burst, now);
         }
-
-        if is_known {
-            return Ok(());
-        }
-
-        // Insert new bucket (with throttled idle eviction when at capacity).
-        let mut table = self.per_ip.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(bucket) = table.buckets.get_mut(&key) {
-            return bucket.try_take(self.ip_rps, self.ip_burst, now);
-        }
+        // New bucket: throttled idle eviction when at capacity, then fail
+        // closed rather than growing without bound. Buckets deliberately
+        // outlive instance-registry eviction (idle TTL), so cycling
+        // instances cannot reset a bucket instantly.
         if table.buckets.len() >= self.max_buckets {
             let may_sweep = table
                 .last_sweep
@@ -224,10 +193,17 @@ impl RateLimiter {
         if table.buckets.len() >= self.max_buckets {
             return Err(1);
         }
-        let mut bucket = TokenBucket::new(self.ip_burst, now);
-        let res = bucket.try_take(self.ip_rps, self.ip_burst, now);
-        table.buckets.insert(key, bucket);
+        let mut bucket = TokenBucket::new(self.instance_burst, now);
+        let res = bucket.try_take(self.instance_rps, self.instance_burst, now);
+        table.buckets.insert(instance.to_string(), bucket);
         res
+    }
+
+    /// Global + instance in one call (the order the request path uses,
+    /// split around authentication).
+    pub fn check(&self, instance: &str) -> Result<(), u64> {
+        self.check_global()?;
+        self.check_instance(instance)
     }
 }
 
@@ -273,55 +249,47 @@ mod tests {
         );
     }
 
+    const INST_A: &str = "0123456789abcdef0123456789abcdef";
+    const INST_B: &str = "fedcba9876543210fedcba9876543210";
+    const INST_C: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
     #[test]
-    fn ipv6_addresses_share_64_prefix_bucket() {
-        let a: IpAddr = "2001:db8:abcd:0012::1".parse().unwrap();
-        let b: IpAddr = "2001:db8:abcd:0012:ffff::99".parse().unwrap();
-        let c: IpAddr = "2001:db8:abcd:0013::1".parse().unwrap();
+    fn instances_have_independent_buckets() {
+        // Burst 2 per instance, generous global: exhausting A must not
+        // affect B (the same-IP-different-install case at HTTP level).
+        let limiter = RateLimiter::with_limits(1, 2, 100, 100, 100, Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert!(limiter.check_instance_at(INST_A, t0).is_ok());
+        assert!(limiter.check_instance_at(INST_A, t0).is_ok());
+        assert!(limiter.check_instance_at(INST_A, t0).is_err());
+        assert!(limiter.check_instance_at(INST_B, t0).is_ok());
+        assert!(limiter.check_instance_at(INST_B, t0).is_ok());
+        assert!(limiter.check_instance_at(INST_B, t0).is_err());
+        // Refill is per instance too.
+        let t1 = t0 + Duration::from_secs(1);
+        assert!(limiter.check_instance_at(INST_A, t1).is_ok());
+    }
 
-        assert_eq!(ClientKey::from_ip(a), ClientKey::from_ip(b));
-        assert_ne!(ClientKey::from_ip(a), ClientKey::from_ip(c));
-
-        // IPv4-mapped IPv6 maps to IPv4 key.
-        let mapped: IpAddr = "::ffff:198.51.100.9".parse().unwrap();
-        let plain_v4: IpAddr = "198.51.100.9".parse().unwrap();
-        assert_eq!(ClientKey::from_ip(mapped), ClientKey::from_ip(plain_v4));
+    #[test]
+    fn global_bucket_is_shared_across_instances() {
+        let limiter = RateLimiter::with_limits(100, 100, 1, 2, 100, Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert!(limiter.check_global_at(t0).is_ok());
+        assert!(limiter.check_global_at(t0).is_ok());
+        assert!(limiter.check_global_at(t0).is_err());
     }
 
     #[test]
     fn evicts_idle_buckets_and_caps_active_buckets() {
         let limiter = RateLimiter::with_limits(10, 5, 100, 100, 2, Duration::from_secs(60));
         let t0 = Instant::now();
-        let ip1: IpAddr = "198.51.100.1".parse().unwrap();
-        let ip2: IpAddr = "198.51.100.2".parse().unwrap();
-        let ip3: IpAddr = "198.51.100.3".parse().unwrap();
-
-        assert!(limiter.check_at(ip1, t0).is_ok());
-        assert!(limiter.check_at(ip2, t0).is_ok());
+        assert!(limiter.check_instance_at(INST_A, t0).is_ok());
+        assert!(limiter.check_instance_at(INST_B, t0).is_ok());
         // Active cap reached -> fail closed with Retry-After >= 1.
-        assert_eq!(limiter.check_at(ip3, t0), Err(1));
+        assert_eq!(limiter.check_instance_at(INST_C, t0), Err(1));
 
-        // After idle TTL, old buckets are evicted and ip3 succeeds.
+        // After idle TTL, old buckets are evicted and INST_C succeeds.
         let t1 = t0 + Duration::from_secs(61);
-        assert!(limiter.check_at(ip3, t1).is_ok());
-    }
-
-    #[test]
-    fn global_limit_rejects_unseen_ips_before_allocating_per_ip_bucket() {
-        let limiter = RateLimiter::with_limits(10, 5, 1, 1, 2, Duration::from_secs(60));
-        let t0 = Instant::now();
-        let ip1: IpAddr = "198.51.100.1".parse().unwrap();
-        let ip2: IpAddr = "198.51.100.2".parse().unwrap();
-        let ip3: IpAddr = "198.51.100.3".parse().unwrap();
-
-        // Exhaust global burst (1) using ip1.
-        assert!(limiter.check_at(ip1, t0).is_ok());
-        // Unseen ip2 is rejected by global limit without consuming a per_ip slot.
-        assert!(limiter.check_at(ip2, t0).is_err());
-        assert_eq!(limiter.per_ip.lock().unwrap().buckets.len(), 1);
-        // Once global refills, ip3 can still allocate the second bucket slot.
-        let t1 = t0 + Duration::from_secs(2);
-        assert!(limiter.check_at(ip3, t1).is_ok());
-        assert_eq!(limiter.per_ip.lock().unwrap().buckets.len(), 2);
+        assert!(limiter.check_instance_at(INST_C, t1).is_ok());
     }
 }

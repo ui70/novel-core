@@ -14,6 +14,7 @@ type HmacSha256 = Hmac<Sha256>;
 pub const HEADER_TIMESTAMP: &str = "x-fq-timestamp";
 pub const HEADER_NONCE: &str = "x-fq-nonce";
 pub const HEADER_SIGNATURE: &str = "x-fq-signature";
+pub const HEADER_INSTANCE: &str = "x-fq-instance";
 pub const HEADER_SERVER_TIME: &str = "x-fq-server-time";
 
 pub const SIGNED_MAX_TTL_SECS: i64 = 3600;
@@ -50,6 +51,24 @@ pub fn compute_hmac_hex(secret: &str, message: &str) -> String {
     hex::encode(compute_hmac_bytes(secret, message))
 }
 
+/// An install-instance ID is exactly 32 lowercase hex characters. It is
+/// generated per client install and is the isolation key for the upstream
+/// device pool, media cache, filter config, and rate-limit bucket.
+pub fn is_valid_instance_id(s: &str) -> bool {
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// On-disk directory key for an instance: first 32 hex chars of
+/// `sha256(instance)`, so the raw install ID never appears in paths/logs.
+pub fn instance_dir_key(instance: &str) -> String {
+    sha256_hex(instance.as_bytes())[..32].to_string()
+}
+
+/// HMAC canonical string (7 lines): METHOD, PATH, QUERY, TIMESTAMP, NONCE,
+/// BODY_SHA256, INSTANCE. Binding the instance into the signature means a
+/// captured request cannot be replayed under a different instance.
 pub fn canonical_request_string(
     method: &str,
     raw_path: &str,
@@ -57,21 +76,23 @@ pub fn canonical_request_string(
     timestamp: &str,
     nonce: &str,
     body_sha256_hex: &str,
+    instance: &str,
 ) -> String {
     let normalized_path = if raw_path.is_empty() { "/" } else { raw_path };
     format!(
-        "{}\n{}\n{}\n{}\n{}\n{}",
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}",
         method.to_ascii_uppercase(),
         normalized_path,
         raw_query,
         timestamp,
         nonce,
-        body_sha256_hex
+        body_sha256_hex,
+        instance
     )
 }
 
-pub fn signed_src_message(exp: &str) -> String {
-    format!("SRC-CAP\n{exp}")
+pub fn signed_src_message(exp: &str, instance: &str) -> String {
+    format!("SRC-CAP\n{exp}\n{instance}")
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +101,7 @@ pub struct ParsedHmacHeaders {
     pub timestamp: i64,
     pub nonce: String,
     pub signature: [u8; 32],
+    pub instance: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +142,18 @@ pub fn parse_and_validate_hmac_headers(
     now_secs: i64,
     skew_secs: u64,
 ) -> Result<ParsedHmacHeaders, HeaderAuthError> {
+    let instance = headers
+        .get(HEADER_INSTANCE)
+        .and_then(|v| v.to_str().ok())
+        .ok_or(HeaderAuthError::MissingOrInvalid(
+            "missing X-FQ-Instance header",
+        ))?;
+    if !is_valid_instance_id(instance) {
+        return Err(HeaderAuthError::MissingOrInvalid(
+            "invalid X-FQ-Instance format",
+        ));
+    }
+
     let ts_raw = headers
         .get(HEADER_TIMESTAMP)
         .and_then(|v| v.to_str().ok())
@@ -169,6 +203,7 @@ pub fn parse_and_validate_hmac_headers(
         timestamp,
         nonce: nonce.to_string(),
         signature,
+        instance: instance.to_string(),
     })
 }
 
@@ -236,6 +271,7 @@ impl ReplayCache {
     /// Must be called ONLY AFTER HMAC signature verification succeeds.
     pub fn check_and_insert(
         &self,
+        instance: &str,
         nonce: &str,
         ts: i64,
         now_secs: i64,
@@ -260,7 +296,10 @@ impl ReplayCache {
             }
         }
 
-        if inner.entries.contains_key(nonce) {
+        // Nonces are scoped per instance: one install cannot burn another
+        // install's nonce space (the signature binds instance + nonce).
+        let key = format!("{instance}\n{nonce}");
+        if inner.entries.contains_key(&key) {
             return Err(ReplayError::Replayed);
         }
 
@@ -268,7 +307,7 @@ impl ReplayCache {
             return Err(ReplayError::CacheFull);
         }
 
-        let owned = nonce.to_string();
+        let owned = key;
         inner.entries.insert(owned.clone(), ts);
         inner.expiry_heap.push(Reverse((ts, owned)));
         Ok(())
@@ -283,20 +322,37 @@ pub enum SignedSrcError {
     ForbiddenPath,
 }
 
-/// Validates and rewrites `/_signed/{exp}/{sig}/src/{rest}` -> `/src/{rest}`.
+/// A verified signed-media capability: the instance it was minted for
+/// (whose isolated `src/` cache serves it) and the rewritten `/src/*` path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedSrc {
+    pub instance: String,
+    pub path: String,
+}
+
+/// Validates and rewrites `/_signed/{exp}/{instance}/{sig}/src/{rest}`
+/// -> `/src/{rest}` for that instance. The legacy instance-less format
+/// `/_signed/{exp}/{sig}/src/{rest}` is rejected: its 64-hex signature
+/// lands in the instance slot and fails the 32-hex instance check.
 pub fn verify_signed_src_path(
     raw_path: &str,
     now_secs: i64,
     primary_secret: &str,
     prev_secret: Option<&str>,
-) -> Result<String, SignedSrcError> {
+) -> Result<SignedSrc, SignedSrcError> {
     let after_prefix = raw_path
         .strip_prefix("/_signed/")
         .ok_or(SignedSrcError::InvalidFormat)?;
     let (exp_str, after_exp) = after_prefix
         .split_once('/')
         .ok_or(SignedSrcError::InvalidFormat)?;
-    let (sig_str, target) = after_exp
+    let (instance, after_instance) = after_exp
+        .split_once('/')
+        .ok_or(SignedSrcError::InvalidFormat)?;
+    if !is_valid_instance_id(instance) {
+        return Err(SignedSrcError::InvalidFormat);
+    }
+    let (sig_str, target) = after_instance
         .split_once('/')
         .ok_or(SignedSrcError::InvalidFormat)?;
 
@@ -316,7 +372,7 @@ pub fn verify_signed_src_path(
     }
 
     let sig_bytes = decode_lowercase_hex_32(sig_str).ok_or(SignedSrcError::InvalidSignature)?;
-    let msg = signed_src_message(exp_str);
+    let msg = signed_src_message(exp_str, instance);
     if !verify_hmac_signature(&msg, &sig_bytes, primary_secret, prev_secret) {
         return Err(SignedSrcError::InvalidSignature);
     }
@@ -325,7 +381,10 @@ pub fn verify_signed_src_path(
         return Err(SignedSrcError::ForbiddenPath);
     }
 
-    Ok(format!("/src/{rest}"))
+    Ok(SignedSrc {
+        instance: instance.to_string(),
+        path: format!("/src/{rest}"),
+    })
 }
 
 /// Strict allowlist check for `/src/{rest}` paths.
@@ -390,6 +449,68 @@ fn validate_segments(path: &str) -> bool {
 mod tests {
     use super::*;
 
+    const INST_A: &str = "0123456789abcdef0123456789abcdef";
+    const INST_B: &str = "fedcba9876543210fedcba9876543210";
+
+    #[test]
+    fn instance_id_format_and_dir_key() {
+        assert!(is_valid_instance_id(INST_A));
+        for bad in [
+            "",
+            "0123456789abcdef0123456789abcde",   // 31 chars
+            "0123456789abcdef0123456789abcdef0", // 33 chars
+            "0123456789ABCDEF0123456789ABCDEF",  // uppercase
+            "0123456789abcdef0123456789abcdeg",  // non-hex
+            "../0123456789abcdef0123456789ab",   // traversal attempt
+        ] {
+            assert!(!is_valid_instance_id(bad), "expected invalid: {bad}");
+        }
+        let key = instance_dir_key(INST_A);
+        assert_eq!(key.len(), 32);
+        assert_eq!(key, &sha256_hex(INST_A.as_bytes())[..32]);
+        assert_ne!(key, instance_dir_key(INST_B));
+    }
+
+    #[test]
+    fn canonical_string_has_instance_as_seventh_line() {
+        let canonical = canonical_request_string(
+            "get",
+            "/api/v1/books",
+            "a=1",
+            "1700000000",
+            "nonce_0001",
+            &sha256_hex(b""),
+            INST_A,
+        );
+        assert_eq!(
+            canonical,
+            format!(
+                "GET\n/api/v1/books\na=1\n1700000000\nnonce_0001\n{}\n{INST_A}",
+                sha256_hex(b"")
+            )
+        );
+        assert_eq!(canonical.lines().count(), 7);
+    }
+
+    #[test]
+    fn replay_cache_scopes_nonces_per_instance() {
+        let cache = ReplayCache::with_capacity(4);
+        let now = 1_700_000_000;
+        assert_eq!(
+            cache.check_and_insert(INST_A, "nonce_same", now, now, 300),
+            Ok(())
+        );
+        // Same nonce under a different instance is not a replay.
+        assert_eq!(
+            cache.check_and_insert(INST_B, "nonce_same", now, now, 300),
+            Ok(())
+        );
+        assert_eq!(
+            cache.check_and_insert(INST_A, "nonce_same", now, now, 300),
+            Err(ReplayError::Replayed)
+        );
+    }
+
     #[test]
     fn empty_body_sha256_matches_protocol_vector() {
         assert_eq!(
@@ -404,27 +525,33 @@ mod tests {
         let now = 1_700_000_000;
         let skew = 300;
 
-        assert_eq!(cache.check_and_insert("nonce_0001", now, now, skew), Ok(()));
         assert_eq!(
-            cache.check_and_insert("nonce_0001", now, now, skew),
+            cache.check_and_insert(INST_A, "nonce_0001", now, now, skew),
+            Ok(())
+        );
+        assert_eq!(
+            cache.check_and_insert(INST_A, "nonce_0001", now, now, skew),
             Err(ReplayError::Replayed)
         );
-        assert_eq!(cache.check_and_insert("nonce_0002", now, now, skew), Ok(()));
+        assert_eq!(
+            cache.check_and_insert(INST_A, "nonce_0002", now, now, skew),
+            Ok(())
+        );
         // Unexpired cache is full: must fail closed instead of evicting nonce_0001.
         assert_eq!(
-            cache.check_and_insert("nonce_0003", now, now, skew),
+            cache.check_and_insert(INST_A, "nonce_0003", now, now, skew),
             Err(ReplayError::CacheFull)
         );
         // Existing unexpired nonce must still be rejected as replayed.
         assert_eq!(
-            cache.check_and_insert("nonce_0001", now, now, skew),
+            cache.check_and_insert(INST_A, "nonce_0001", now, now, skew),
             Err(ReplayError::Replayed)
         );
 
         // Advance time past skew so previous entries expire.
         let later = now + (skew as i64) + 1;
         assert_eq!(
-            cache.check_and_insert("nonce_0003", later, later, skew),
+            cache.check_and_insert(INST_A, "nonce_0003", later, later, skew),
             Ok(())
         );
     }
@@ -436,15 +563,18 @@ mod tests {
         let skew = 300;
 
         assert_eq!(
-            cache.check_and_insert("nonce_old", now - 301, now, skew),
+            cache.check_and_insert(INST_A, "nonce_old", now - 301, now, skew),
             Err(ReplayError::Replayed)
         );
         assert_eq!(
-            cache.check_and_insert("nonce_future", now + 301, now, skew),
+            cache.check_and_insert(INST_A, "nonce_future", now + 301, now, skew),
             Err(ReplayError::Replayed)
         );
         // Valid timestamp at the boundary still succeeds and wasn't poisoned.
-        assert_eq!(cache.check_and_insert("nonce_old", now, now, skew), Ok(()));
+        assert_eq!(
+            cache.check_and_insert(INST_A, "nonce_old", now, now, skew),
+            Ok(())
+        );
     }
 
     #[test]
@@ -500,29 +630,54 @@ mod tests {
         let primary = "primary-secret-at-least-16-bytes";
         let prev = "previous-secret-at-least-16-bytes";
 
-        let sig_primary = compute_hmac_hex(primary, &signed_src_message(&exp_str));
-        let path_primary = format!("/_signed/{exp_str}/{sig_primary}/src/manga/1.webp");
+        let sig_primary = compute_hmac_hex(primary, &signed_src_message(&exp_str, INST_A));
+        let path_primary = format!("/_signed/{exp_str}/{INST_A}/{sig_primary}/src/manga/1.webp");
         assert_eq!(
             verify_signed_src_path(&path_primary, now, primary, Some(prev)),
-            Ok("/src/manga/1.webp".to_string())
+            Ok(SignedSrc {
+                instance: INST_A.to_string(),
+                path: "/src/manga/1.webp".to_string(),
+            })
         );
 
-        let sig_prev = compute_hmac_hex(prev, &signed_src_message(&exp_str));
-        let path_prev = format!("/_signed/{exp_str}/{sig_prev}/src/video/clip.mp4");
+        let sig_prev = compute_hmac_hex(prev, &signed_src_message(&exp_str, INST_A));
+        let path_prev = format!("/_signed/{exp_str}/{INST_A}/{sig_prev}/src/video/clip.mp4");
         assert_eq!(
-            verify_signed_src_path(&path_prev, now, primary, Some(prev)),
+            verify_signed_src_path(&path_prev, now, primary, Some(prev)).map(|s| s.path),
             Ok("/src/video/clip.mp4".to_string())
         );
 
+        // Signature minted for INST_A does not verify under INST_B: a signed
+        // URL cannot be transplanted into another instance's src cache.
+        let transplanted = format!("/_signed/{exp_str}/{INST_B}/{sig_primary}/src/manga/1.webp");
+        assert_eq!(
+            verify_signed_src_path(&transplanted, now, primary, None),
+            Err(SignedSrcError::InvalidSignature)
+        );
+
+        // Legacy instance-less format is rejected outright.
+        let legacy = format!("/_signed/{exp_str}/{sig_primary}/src/manga/1.webp");
+        assert_eq!(
+            verify_signed_src_path(&legacy, now, primary, None),
+            Err(SignedSrcError::InvalidFormat)
+        );
+
+        // Malformed instance segment is rejected.
+        let bad_instance = format!("/_signed/{exp_str}/not-an-instance/{sig_primary}/src/a.jpg");
+        assert_eq!(
+            verify_signed_src_path(&bad_instance, now, primary, None),
+            Err(SignedSrcError::InvalidFormat)
+        );
+
         // Non-src route rejected even with valid signature.
-        let bad_target = format!("/_signed/{exp_str}/{sig_primary}/api/v1/health");
+        let bad_target = format!("/_signed/{exp_str}/{INST_A}/{sig_primary}/api/v1/health");
         assert_eq!(
             verify_signed_src_path(&bad_target, now, primary, None),
             Err(SignedSrcError::InvalidFormat)
         );
 
         // Key sidecar rejected with ForbiddenPath.
-        let key_path = format!("/_signed/{exp_str}/{sig_primary}/src/video/clip.mp4.key");
+        let key_path = format!("/_signed/{exp_str}/{INST_A}/{sig_primary}/src/video/clip.mp4.key");
         assert_eq!(
             verify_signed_src_path(&key_path, now, primary, None),
             Err(SignedSrcError::ForbiddenPath)
@@ -530,8 +685,8 @@ mod tests {
 
         // Expired rejected.
         let expired_str = (now - 1).to_string();
-        let sig_exp = compute_hmac_hex(primary, &signed_src_message(&expired_str));
-        let expired_path = format!("/_signed/{expired_str}/{sig_exp}/src/a.jpg");
+        let sig_exp = compute_hmac_hex(primary, &signed_src_message(&expired_str, INST_A));
+        let expired_path = format!("/_signed/{expired_str}/{INST_A}/{sig_exp}/src/a.jpg");
         assert_eq!(
             verify_signed_src_path(&expired_path, now, primary, None),
             Err(SignedSrcError::ExpiredOrFuture { server_time: now })
@@ -539,8 +694,8 @@ mod tests {
 
         // Too far in future (> 3600s) rejected.
         let far_str = (now + 3601).to_string();
-        let sig_far = compute_hmac_hex(primary, &signed_src_message(&far_str));
-        let far_path = format!("/_signed/{far_str}/{sig_far}/src/a.jpg");
+        let sig_far = compute_hmac_hex(primary, &signed_src_message(&far_str, INST_A));
+        let far_path = format!("/_signed/{far_str}/{INST_A}/{sig_far}/src/a.jpg");
         assert_eq!(
             verify_signed_src_path(&far_path, now, primary, None),
             Err(SignedSrcError::ExpiredOrFuture { server_time: now })

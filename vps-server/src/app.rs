@@ -8,7 +8,6 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::Router;
 use fqapi_core::dispatch::{dispatch, Request as DispatchRequest};
-use fqapi_core::endpoints::Server;
 use http_body_util::BodyExt;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -17,6 +16,7 @@ use crate::auth::{
     self, HeaderAuthError, ReplayCache, ReplayError, SignedSrcError, HEADER_SERVER_TIME,
 };
 use crate::config::ServerConfig;
+use crate::instances::InstanceRegistry;
 use crate::rate_limit::{self, RateLimiter};
 use crate::stream;
 
@@ -25,7 +25,8 @@ pub const MEDIA_ROUTE_MIN_TIMEOUT_SECS: u64 = 90;
 
 #[derive(Clone)]
 pub struct AppState {
-    pub server: Arc<Server>,
+    /// Per-install-instance core servers (isolated pool/src/filter each).
+    pub instances: Arc<InstanceRegistry>,
     pub config: Arc<ServerConfig>,
     pub rate_limiter: Arc<RateLimiter>,
     pub replay_cache: Arc<ReplayCache>,
@@ -33,7 +34,11 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(server: Arc<Server>, config: ServerConfig, shutdown: CancellationToken) -> Self {
+    pub fn new(
+        instances: Arc<InstanceRegistry>,
+        config: ServerConfig,
+        shutdown: CancellationToken,
+    ) -> Self {
         let rate_limiter = Arc::new(RateLimiter::new(
             config.rate_limit_rps,
             config.rate_limit_burst,
@@ -45,7 +50,7 @@ impl AppState {
             config.timestamp_skew_secs,
         ));
         AppState {
-            server,
+            instances,
             config: Arc::new(config),
             rate_limiter,
             replay_cache,
@@ -55,11 +60,11 @@ impl AppState {
 }
 
 pub fn build_router(
-    server: Arc<Server>,
+    instances: Arc<InstanceRegistry>,
     config: ServerConfig,
     shutdown: CancellationToken,
 ) -> Router {
-    build_router_with_state(AppState::new(server, config, shutdown))
+    build_router_with_state(AppState::new(instances, config, shutdown))
 }
 
 pub fn build_router_with_state(state: AppState) -> Router {
@@ -218,19 +223,20 @@ async fn handle_http(
     response
 }
 
+fn rate_limited(retry_after: u64) -> AxumResponse {
+    error_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate limit exceeded",
+        &[("retry-after", retry_after.to_string())],
+    )
+}
+
 async fn process_request(
     state: AppState,
-    client_ip: std::net::IpAddr,
+    // Logging only (in handle_http): rate limiting is per instance + global.
+    _client_ip: std::net::IpAddr,
     req: axum::extract::Request,
 ) -> AxumResponse {
-    if let Err(retry_after) = state.rate_limiter.check(client_ip) {
-        return error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate limit exceeded",
-            &[("retry-after", retry_after.to_string())],
-        );
-    }
-
     let method = req.method().as_str().to_string();
     let uri = req.uri().clone();
     let raw_path = if uri.path().is_empty() {
@@ -239,6 +245,27 @@ async fn process_request(
         uri.path()
     };
     let raw_query = uri.query().unwrap_or("");
+
+    // Kill switch first, before rate limiting, so a disabled server always
+    // answers 503 (never a masking 429) and clients fall back to local.
+    // /healthz is 503 too while disabled, 200 when running.
+    if state.config.is_disabled() {
+        if raw_path == "/healthz" {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "status": "disabled" }),
+                &[],
+            );
+        }
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "server disabled", &[]);
+    }
+
+    // Global bucket is charged for every request, authenticated or not, so
+    // auth floods stay bounded. The per-instance bucket is charged later,
+    // only after the request authenticates as that instance.
+    if let Err(retry_after) = state.rate_limiter.check_global() {
+        return rate_limited(retry_after);
+    }
 
     // Unauthenticated liveness probe (does not disclose device pool state).
     if raw_path == "/healthz" {
@@ -255,8 +282,10 @@ async fn process_request(
     let now = auth::unix_now_secs();
     let forwarded_headers = collect_forwarded_headers(req.headers());
 
-    // Signed media capability path: /_signed/{exp}/{sig}/src/{rest}
-    let dispatch_req = if raw_path == "/_signed" || raw_path.starts_with("/_signed/") {
+    // Signed media capability path: /_signed/{exp}/{instance}/{sig}/src/{rest}
+    // The instance in the path selects whose isolated src/ cache serves it
+    // and whose rate-limit bucket is charged.
+    let (instance, dispatch_req) = if raw_path == "/_signed" || raw_path.starts_with("/_signed/") {
         if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
             return error_response(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -267,13 +296,13 @@ async fn process_request(
         if declared_content_length_exceeds(req.headers(), MAX_REQUEST_BODY_BYTES) {
             return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large", &[]);
         }
-        let rewritten_path = match auth::verify_signed_src_path(
+        let signed = match auth::verify_signed_src_path(
             raw_path,
             now,
             &state.config.hmac_secret,
             state.config.hmac_secret_prev.as_deref().map(String::as_str),
         ) {
-            Ok(path) => path,
+            Ok(signed) => signed,
             Err(SignedSrcError::InvalidFormat) => {
                 return error_response(StatusCode::UNAUTHORIZED, "invalid signed media path", &[]);
             }
@@ -292,6 +321,10 @@ async fn process_request(
             }
         };
 
+        if let Err(retry_after) = state.rate_limiter.check_instance(&signed.instance) {
+            return rate_limited(retry_after);
+        }
+
         // Drain any unexpected body under the strict cap and timeout.
         if let Err(status) =
             read_bounded_body(req.into_body(), MAX_REQUEST_BODY_BYTES, &state.shutdown).await
@@ -305,13 +338,16 @@ async fn process_request(
             return error_response(status, msg, &[]);
         }
 
-        DispatchRequest {
-            method,
-            path: rewritten_path,
-            query: String::new(),
-            body: Vec::new(),
-            headers: forwarded_headers,
-        }
+        (
+            signed.instance,
+            DispatchRequest {
+                method,
+                path: signed.path,
+                query: String::new(),
+                body: Vec::new(),
+                headers: forwarded_headers,
+            },
+        )
     } else {
         // Pre-body HMAC header validation (rejects missing/malformed/skewed requests early).
         let parsed = match auth::parse_and_validate_hmac_headers(
@@ -372,6 +408,7 @@ async fn process_request(
             &parsed.timestamp_raw,
             &parsed.nonce,
             &body_sha256,
+            &parsed.instance,
         );
         if !auth::verify_hmac_signature(
             &canonical,
@@ -382,9 +419,18 @@ async fn process_request(
             return error_response(StatusCode::UNAUTHORIZED, "invalid signature", &[]);
         }
 
+        // Per-instance bucket, charged only now that the signature (which
+        // binds the instance) verified: a forged X-FQ-Instance cannot burn
+        // another install's bucket. Before the replay insert so a 429 does
+        // not consume the nonce.
+        if let Err(retry_after) = state.rate_limiter.check_instance(&parsed.instance) {
+            return rate_limited(retry_after);
+        }
+
         // Populate replay cache ONLY after signature verification succeeds,
         // using the fresh post-body timestamp.
         match state.replay_cache.check_and_insert(
+            &parsed.instance,
             &parsed.nonce,
             parsed.timestamp,
             now_after_body,
@@ -428,12 +474,29 @@ async fn process_request(
             }
         }
 
-        DispatchRequest {
-            method,
-            path: raw_path.to_string(),
-            query: raw_query.to_string(),
-            body,
-            headers: forwarded_headers,
+        (
+            parsed.instance,
+            DispatchRequest {
+                method,
+                path: raw_path.to_string(),
+                query: raw_query.to_string(),
+                body,
+                headers: forwarded_headers,
+            },
+        )
+    };
+
+    // Lazily create (or fetch) this instance's isolated core server. Only
+    // authenticated, gate-passing requests reach here, so instance
+    // directories/pools cannot be created by unauthenticated traffic.
+    let handle = match state.instances.get_or_create(&instance).await {
+        Ok(handle) => handle,
+        Err(err) => {
+            log::error!(
+                "instance {} unavailable: {err}",
+                auth::instance_dir_key(&instance)
+            );
+            return error_response(StatusCode::SERVICE_UNAVAILABLE, "instance unavailable", &[]);
         }
     };
 
@@ -445,7 +508,7 @@ async fn process_request(
         _ = shutdown.cancelled() => {
             error_response(StatusCode::SERVICE_UNAVAILABLE, "server shutting down", &[])
         }
-        result = tokio::time::timeout(timeout, dispatch(&state.server, &dispatch_req)) => {
+        result = tokio::time::timeout(timeout, dispatch(&handle.server, &dispatch_req)) => {
             match result {
                 Ok(resp) => stream::into_axum_response(resp, shutdown.child_token()).await,
                 Err(_) => error_response(StatusCode::GATEWAY_TIMEOUT, "request deadline exceeded", &[]),

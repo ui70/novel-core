@@ -185,7 +185,7 @@ ensure_system_user_and_dirs() {
     install -d -m 0755 "${INSTALL_ROOT}" "${RELEASES_DIR}"
     install -d -m 0750 -o root -g root "${CONFIG_DIR}"
     install -d -m 0750 -o "${SERVICE_USER}" -g "${SERVICE_USER}" \
-        "${DATA_DIR}" "${DATA_DIR}/config" "${DATA_DIR}/src"
+        "${DATA_DIR}" "${DATA_DIR}/config" "${DATA_DIR}/instances"
 }
 
 ensure_env_file() {
@@ -208,6 +208,8 @@ NOVEL_CORE_HMAC_SECRET=${hmac_secret}
 NOVEL_CORE_HMAC_SECRET_PREV=
 NOVEL_CORE_DEVICE_POOL_KEY=${pool_key}
 NOVEL_CORE_DATA_DIR=${DATA_DIR}
+NOVEL_CORE_MAX_INSTANCES=128
+NOVEL_CORE_DISABLED=false
 NOVEL_CORE_TIMESTAMP_SKEW_SECS=300
 NOVEL_CORE_RATE_LIMIT_RPS=10
 NOVEL_CORE_RATE_LIMIT_BURST=30

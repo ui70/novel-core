@@ -14,9 +14,14 @@
  novel-core-server (systemd 沙箱运行，封装 fqapi_core)
         │
         ▼
- /var/lib/novel-core/{config,src} (device_pool.json 强制加密落盘)
+ /var/lib/novel-core/instances/<sha256(实例ID)前32hex>/
+   ├─ config/device_pool.json (该安装的上游设备身份，强制加密落盘)
+   ├─ config/filter.json      (该安装的过滤配置)
+   └─ src/                    (该安装的媒体缓存)
 ```
 
+- **按安装实例隔离**：客户端每请求带 `X-FQ-Instance: <32 位小写 hex 安装实例 ID>`（缺失/非法直接 401），该值是 HMAC canonical string 的第 7 行；签名媒体路径为 `/_signed/{exp}/{instance}/{sig}/src/{rest}`，`sig = HMAC(secret, "SRC-CAP\n{exp}\n{instance}")`，旧的无实例格式不再接受。每个实例独立一份 `fqapi_core` Server：独立 DevicePool（上游设备身份/会话不共用）、独立 `src/` 缓存、独立 `config/`（`device_pool.json` + `filter.json`），目录为 `$NOVEL_CORE_DATA_DIR/instances/<sha256(instance) 前 32 hex>/`，首次鉴权请求时懒创建。书架导入/历史/评论配置等设备绑定个人数据随 pool 天然隔离。进程级共享的只有 pool 加密密钥与上游 App 身份配置（`config.json`），不构成实例间串话。注册表上限 `NOVEL_CORE_MAX_INSTANCES`（默认 128），超限淘汰最久未用实例并 retire 其 pool，目录保留、该安装回来时重新加载。
+- **限流按实例计**：`NOVEL_CORE_RATE_LIMIT_*` 是每实例 bucket（鉴权成功后才扣，伪造的 `X-FQ-Instance`/签名路径扣不到别人头上；签名媒体按路径里的实例扣），另加全局 bucket `NOVEL_CORE_GLOBAL_RATE_LIMIT_*` 兜底所有请求（含未鉴权与 `/healthz`）。不再按 IP 限流，IP 只进日志。
 - **安全默认项**：默认关闭设备绑定写路由（`NOVEL_CORE_ALLOW_DEVICE_WRITES=false`）与账号路由（`NOVEL_CORE_ALLOW_ACCOUNT_ROUTES=false`），仅回环代理可透传 `X-Real-IP`，Linux 下强制要求 `NOVEL_CORE_DEVICE_POOL_KEY`。
 - **隐私保护**：服务端与 Caddy 均不记录 Cookie、密钥、查询字符串和 `/_signed/*` 媒体令牌。
 - **严格私有构建**：Linux 服务端二进制仅在 `novel-core` 仓库私有 CI（`.github/workflows/vps-server.yml`）中构建和发布，绝不同步到公有仓库。
@@ -94,6 +99,22 @@ sudo ./deploy/vps/deploy.sh uninstall
 # 彻底卸载并删除 /etc/novel-core 与 /var/lib/novel-core
 sudo ./deploy/vps/deploy.sh uninstall --purge
 ```
+
+## 一键停用开关（客户端自动切回本地）
+
+停用时除 `/healthz` 外全部返回 503，`/healthz` 停用时也返回 503（正常时 200），客户端据此自动切回本地核心。两种方式：
+
+```bash
+# 方式一：文件开关（每请求检查，touch 即停、rm 即恢复，无需重启）
+sudo -u novel-core touch /var/lib/novel-core/DISABLED
+sudo rm /var/lib/novel-core/DISABLED
+
+# 方式二：环境变量（改后需重启服务）
+# /etc/novel-core/server.env 中设 NOVEL_CORE_DISABLED=true
+sudo systemctl restart novel-core-server
+```
+
+注意：停用期间 `deploy.sh upgrade/status` 的 `/healthz` 检查会失败（升级会触发自动回滚），升级前先确认开关已清除。
 
 ## 零停机 HMAC 密钥轮换
 
