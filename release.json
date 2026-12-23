@@ -2,7 +2,7 @@
   "app_version": "1.0.208+223",
   "app_repository": "ch6vip/novel-sound",
   "app_commit": "4364ad7b11b158a8be7885a58fb28a6941575460",
-  "rust_tree": "7a9ae64977512f48afb50af63d4ec56e571d3926",
+  "rust_tree": "82768cbd192b5b9aef9134177f1f526518064d09",
   "rust_toolchain": "1.99.1",
   "frb_version": "2.13.0",
   "ndk_version": "28.2.13676358",

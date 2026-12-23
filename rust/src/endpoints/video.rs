@@ -1749,7 +1749,7 @@ fn decoder_choice(model: &Map<String, Value>) -> Option<DecoderChoice> {
         .map(|(_, url, key, info)| {
             let w = video_quality_metric(info, &["vwidth"]);
             let h = video_quality_metric(info, &["vheight"]);
-            (w.min(h), variant_row(w, h, url, key))
+            (w.min(h), variant_row(w, h, url, key, info))
         })
         .collect();
     Some(DecoderChoice {
@@ -2504,23 +2504,97 @@ fn variant_rows_from_entries(
             counts.dropped.no_meta += 1;
             continue;
         }
-        rows.push((score, variant_row(w, h, &url, &key)));
+        rows.push((score, variant_row(w, h, &url, &key, info)));
     }
     rows.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     counts.kept = rows.len();
     VariantBatch { rows, counts }
 }
 
-fn variant_row(w: i64, h: i64, url: &str, key: &[u8]) -> Value {
+fn variant_row(w: i64, h: i64, url: &str, key: &[u8], info: &Map<String, Value>) -> Value {
     let short_edge = w.min(h).max(0);
-    json!({
+    let mut row = json!({
         "name": variant_display_name(short_edge),
         "width": w,
         "height": h,
         "quality_height": short_edge,
         "url": url,
         "key_hex": hex::encode(key),
-    })
+    });
+    for (name, fields) in [
+        ("bitrate_bps", ["bitrate", "real_bitrate"]),
+        ("size_bytes", ["size", "file_size"]),
+    ] {
+        let value = video_quality_metric(info, &fields);
+        if value > 0 {
+            row[name] = json!(value);
+        }
+    }
+    // Only explicit, directly usable alternatives on this same rendition.
+    // Never mix candidates from different resolutions or codec ladders.
+    let mut backups = Vec::new();
+    if url.starts_with("https://") {
+        for field in ["backup_url", "backup_url_1"] {
+            let Some(candidate) = info.get(field).and_then(Value::as_str).map(str::trim) else {
+                continue;
+            };
+            if candidate != url
+                && !backups.contains(&candidate)
+                && candidate.starts_with("https://")
+                && url::Url::parse(candidate).is_ok_and(|u| {
+                    u.has_host()
+                        && u.username().is_empty()
+                        && u.password().is_none()
+                        && u.port().is_none()
+                        && u.fragment().is_none()
+                })
+            {
+                backups.push(candidate);
+            }
+        }
+    }
+    if !backups.is_empty() {
+        row["backup_urls"] = json!(backups);
+    }
+    row
+}
+
+#[cfg(test)]
+mod delivery_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn direct_alternatives_are_scoped_and_deduplicated() {
+        let primary = "https://media.example.test/a";
+        let info = json!({"backup_url":"https://secondary.example.test/a",
+            "backup_url_1":"https://secondary.example.test/a",
+            "video_meta":{"bitrate":"1500000"},"size":123456});
+        let row = variant_row(720, 1280, primary, &[], info.as_object().unwrap());
+        assert_eq!(
+            row["backup_urls"],
+            json!(["https://secondary.example.test/a"])
+        );
+        assert_eq!(row["bitrate_bps"], 1500000);
+        assert_eq!(row["size_bytes"], 123456);
+    }
+
+    #[test]
+    fn bad_metadata_preserves_legacy_row() {
+        let primary = "https://media.example.test/a";
+        for bad in [
+            primary,
+            "/src/file",
+            "http://other.test/",
+            "https://user@other.test/x",
+            "opaque",
+        ] {
+            let info = json!({"backup_url":bad,"bitrate":-2,"file_size":0});
+            let row = variant_row(720, 1280, primary, &[], info.as_object().unwrap());
+            assert!(row.get("backup_urls").is_none());
+            assert!(row.get("bitrate_bps").is_none());
+            assert!(row.get("size_bytes").is_none());
+        }
+    }
 }
 
 pub(crate) fn decode_video_model_str(s: &str) -> Option<Map<String, Value>> {

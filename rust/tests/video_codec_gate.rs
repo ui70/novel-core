@@ -494,6 +494,8 @@ async fn stream_variants_merge_the_fallback_list_so_the_top_tier_survives() {
                     "video_2": {"main_url": "https://example.invalid/720.mp4",
                         "vwidth": 720, "vheight": 1280, "codec_type": "bytevc1", "spade_a": SPADE_A},
                     "video_3": {"main_url": "https://example.invalid/1080.mp4",
+                        "backup_url": "https://other.example.invalid/1080.mp4",
+                        "bitrate": "1600000", "size": 9000000,
                         "vwidth": 1080, "vheight": 1920, "codec_type": "bytevc1", "spade_a": SPADE_A}
                 }
             }}}));
@@ -517,6 +519,14 @@ async fn stream_variants_merge_the_fallback_list_so_the_top_tier_survives() {
     let server = build_server(&dir, Some(upstream.origin.clone()), &[], &[], &pool_json(5)).await;
     let (status, body) = request_video(&server, "mode=stream&_playback_purpose=prefetch").await;
     assert_eq!(status, 200, "{body}");
+    let tier = &body["variants"][0];
+    assert_eq!(
+        tier["backup_urls"],
+        json!(["https://other.example.invalid/1080.mp4"])
+    );
+    assert_eq!(tier["bitrate_bps"], 1600000);
+    assert_eq!(tier["size_bytes"], 9000000);
+    assert!(body["variants"][1].get("backup_urls").is_none());
     let names: Vec<&str> = body["variants"]
         .as_array()
         .expect("variants array")
