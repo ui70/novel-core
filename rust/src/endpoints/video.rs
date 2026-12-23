@@ -2511,6 +2511,20 @@ fn variant_rows_from_entries(
     VariantBatch { rows, counts }
 }
 
+// Byte counts and bitrates cannot use the prefix parser used by quality ranking.
+fn delivery_metric(info: &Map<String, Value>, names: &[&str]) -> Option<i64> {
+    let meta = info.get("video_meta").and_then(Value::as_object);
+    [meta, Some(info)].into_iter().flatten().find_map(|source| {
+        names.iter().find_map(|name| {
+            let value = source.get(*name)?;
+            value
+                .as_i64()
+                .or_else(|| value.as_str()?.trim().parse::<i64>().ok())
+                .filter(|n| *n > 0)
+        })
+    })
+}
+
 fn variant_row(w: i64, h: i64, url: &str, key: &[u8], info: &Map<String, Value>) -> Value {
     let short_edge = w.min(h).max(0);
     let mut row = json!({
@@ -2525,30 +2539,35 @@ fn variant_row(w: i64, h: i64, url: &str, key: &[u8], info: &Map<String, Value>)
         ("bitrate_bps", ["bitrate", "real_bitrate"]),
         ("size_bytes", ["size", "file_size"]),
     ] {
-        let value = video_quality_metric(info, &fields);
-        if value > 0 {
+        if let Some(value) = delivery_metric(info, &fields) {
             row[name] = json!(value);
         }
     }
     // Only explicit, directly usable alternatives on this same rendition.
     // Never mix candidates from different resolutions or codec ladders.
     let mut backups = Vec::new();
-    if url.starts_with("https://") {
+    if let Some(primary) = url
+        .strip_prefix("https://")
+        .and_then(|_| url::Url::parse(url).ok())
+    {
+        // Compare parsed URLs but forward the original signed strings.
+        let mut seen = vec![primary];
         for field in ["backup_url", "backup_url_1"] {
             let Some(candidate) = info.get(field).and_then(Value::as_str).map(str::trim) else {
                 continue;
             };
-            if candidate != url
-                && !backups.contains(&candidate)
-                && candidate.starts_with("https://")
-                && url::Url::parse(candidate).is_ok_and(|u| {
-                    u.has_host()
-                        && u.username().is_empty()
-                        && u.password().is_none()
-                        && u.port().is_none()
-                        && u.fragment().is_none()
-                })
+            let Ok(parsed) = url::Url::parse(candidate) else {
+                continue;
+            };
+            if candidate.starts_with("https://")
+                && parsed.has_host()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.port().is_none()
+                && parsed.fragment().is_none()
+                && !seen.contains(&parsed)
             {
+                seen.push(parsed);
                 backups.push(candidate);
             }
         }
@@ -2562,6 +2581,50 @@ fn variant_row(w: i64, h: i64, url: &str, key: &[u8], info: &Map<String, Value>)
 #[cfg(test)]
 mod delivery_metadata_tests {
     use super::*;
+
+    #[test]
+    fn equivalent_origins_do_not_consume_a_retry() {
+        let primary = "https://media.example.test/a?id=1";
+        let info = json!({"backup_url":"https://MEDIA.example.test:443/a?id=1",
+            "backup_url_1":"https://media.example.test/a?id=2"});
+        let row = variant_row(720, 1280, primary, &[], info.as_object().unwrap());
+        assert_eq!(
+            row["backup_urls"],
+            json!(["https://media.example.test/a?id=2"])
+        );
+        let info = json!({"backup_url":"https://CDN.example.test:443/b",
+            "backup_url_1":"https://cdn.example.test/b"});
+        let row = variant_row(720, 1280, primary, &[], info.as_object().unwrap());
+        assert_eq!(
+            row["backup_urls"],
+            json!(["https://CDN.example.test:443/b"])
+        );
+    }
+
+    #[test]
+    fn delivery_metrics_require_whole_positive_numbers() {
+        let info = json!({"video_meta":{"size":"720x1280","bitrate":"1.6Mbps"},
+            "file_size":9000000, "real_bitrate":"1600000"});
+        let row = variant_row(
+            720,
+            1280,
+            "https://media.example.test/a",
+            &[],
+            info.as_object().unwrap(),
+        );
+        assert_eq!(row["size_bytes"], 9000000);
+        assert_eq!(row["bitrate_bps"], 1600000);
+        let info = json!({"size":12.3,"file_size":"9223372036854775808","bitrate":"30 kbps"});
+        let row = variant_row(
+            720,
+            1280,
+            "https://media.example.test/a",
+            &[],
+            info.as_object().unwrap(),
+        );
+        assert!(row.get("size_bytes").is_none());
+        assert!(row.get("bitrate_bps").is_none());
+    }
 
     #[test]
     fn direct_alternatives_are_scoped_and_deduplicated() {
