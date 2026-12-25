@@ -517,6 +517,46 @@ class ParallelTests(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError):
                     build_core.parallel_tests()
 
+    def test_feature_gated_targets_use_cargo_in_both_cache_modes(self):
+        metadata = json.dumps({"packages": [{"targets": [
+            {"name": "suite", "test": True},
+            {"name": "optional", "test": True, "required-features": ["live"]},
+        ]}]})
+        test = ["cargo", "test"]
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_core, "ROOT", Path(tmp)):
+            cache = Path(tmp) / ".ci-state/core-tests"
+            cache.mkdir(parents=True)
+            manifest = cache / "binaries.json"
+            manifest.write_bytes(b"stale")
+            for mode in ("save", "restore"):
+                for selected in (["suite-abc"], ["suite-abc", "optional-def"]):
+                    messages = "\n".join(self.artifact(path) for path in selected)
+                    with self.subTest(mode=mode, selected=selected), \
+                            mock.patch.dict(os.environ, CORE_TEST_CACHE=mode), \
+                            mock.patch.object(build_core, "run", side_effect=[metadata, messages]) as cargo:
+                        binaries, restored = build_core.test_binaries(test)
+                        self.assertFalse(restored)
+                        self.assertEqual(binaries, selected)
+                        cargo.assert_called_with(*test, "--no-run", "--message-format=json-render-diagnostics",
+                                                 capture=True)
+                        self.assertEqual(manifest.read_bytes(), b"stale")
+
+    def test_cache_key_skips_feature_gated_tests_only(self):
+        target = {"name": "optional", "test": True, "required-features": ["live"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            for is_test in (True, False):
+                output.write_bytes(b"")
+                target["test"] = is_test
+                metadata = json.dumps({"packages": [{"targets": [{"name": "suite", "test": True}, target]}]})
+                with self.subTest(test=is_test), \
+                        mock.patch.dict(os.environ, GITHUB_OUTPUT=str(output), ImageOS="ubuntu24", ImageVersion="1"), \
+                        mock.patch.object(build_core, "run", return_value=metadata), \
+                        mock.patch.object(subprocess, "check_output", return_value=b"tree\n"):
+                    build_core.main(["test-cache-key"])
+                    expected = "" if is_test else "key=" + hashlib.sha256(b"tree\nubuntu24 1\n").hexdigest() + "\n"
+                    self.assertEqual(output.read_text(encoding="utf-8"), expected)
+
     def test_cache_save_replaces_partial_extraction(self):
         metadata = json.dumps({"packages": [{"targets": [{"name": "suite", "test": True}]}]})
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_core, "ROOT", Path(tmp)), \
@@ -531,13 +571,14 @@ class ParallelTests(unittest.TestCase):
             (cache / "stale").touch()
             (cache / "binaries.json").write_bytes(b"{")
 
-            with mock.patch.object(build_core, "run", side_effect=[self.artifact(str(binary)), metadata]):
+            with mock.patch.object(build_core, "run", side_effect=[metadata, self.artifact(str(binary))]):
                 build_core.test_binaries(["cargo", "test"])
             self.assertEqual(sibling.read_bytes(), b"keep")
             self.assertEqual(set(cache.iterdir()), {cache / binary.name, cache / "binaries.json"})
             os.environ["CORE_TEST_CACHE"] = "restore"
             with mock.patch.object(build_core, "run", return_value=metadata):
-                cached, = build_core.test_binaries([])
+                (cached,), restored = build_core.test_binaries([])
+            self.assertTrue(restored)
             self.assertTrue(Path(cached).samefile(binary))
             self.assertEqual(Path(cached).read_bytes(), b"rebuilt")
 
@@ -549,11 +590,12 @@ class ParallelTests(unittest.TestCase):
                 mock.patch.dict(os.environ, CORE_TEST_CACHE="save"):
             binary = Path(tmp) / "suite-abc"
             binary.write_bytes(b"test")
-            with mock.patch.object(build_core, "run", side_effect=[self.artifact(str(binary)), metadata]):
+            with mock.patch.object(build_core, "run", side_effect=[metadata, self.artifact(str(binary))]):
                 build_core.test_binaries(["cargo", "test"])
             os.environ["CORE_TEST_CACHE"] = "restore"
             with mock.patch.object(build_core, "run", return_value=metadata):
-                cached, = build_core.test_binaries([])
+                (cached,), restored = build_core.test_binaries([])
+                self.assertTrue(restored)
                 self.assertEqual(Path(cached).read_bytes(), b"test")
                 Path(cached).write_bytes(b"corrupt")
                 with self.assertRaisesRegex(ValueError, "Invalid cached"):
@@ -580,8 +622,25 @@ class WorkflowContractTests(unittest.TestCase):
         end = self.workflow.find("\n      - ", start + 1)
         return self.workflow[start:end]
 
-    def test_vps_full_artifact_requires_checks_but_public_pr_build_runs_in_parallel(self):
+    def test_pr_test_cache_requires_a_key(self):
+        inputs = self.step("Identify PR test inputs")
+        self.assertIn("if: github.event_name == 'pull_request'\n", inputs)
+        self.assertIn("run: python3 scripts/build_core.py test-cache-key", inputs)
+        restore = self.step("Restore matching PR test executables")
+        self.assertIn("if: steps.inputs.outputs.key != ''\n", restore)
+        checks = self.step("Check formatting, run Clippy and test the core")
+        self.assertIn("steps.inputs.outputs.key != '' && 'save' || ''", checks)
+
+    def test_vps_artifact_gates(self):
         self.workflow = (ROOT / ".github/workflows/vps-server.yml").read_text(encoding="utf-8")
+        checks = self.job("checks", "build-linux")
+        self.assertIn(
+            "\n      - run: python3 scripts/test_build_core.py WorkflowContractTests.test_vps_artifact_gates\n",
+            checks,
+        )
+        for event, following in (("pull_request", "push"), ("push", "workflow_dispatch")):
+            trigger = self.workflow.split(f"  {event}:\n", 1)[1].split(f"  {following}:\n", 1)[0]
+            self.assertIn("\n      - '.github/workflows/vps-server.yml'\n", trigger)
         build = self.job("build-linux", "build-linux-checked")
         checked = self.job("build-linux-checked", "release")
         release = self.job("release", "__end__")

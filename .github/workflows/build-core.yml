@@ -80,15 +80,9 @@ jobs:
       - name: Identify PR test inputs
         id: inputs
         if: github.event_name == 'pull_request'
-        run: |
-          inputs="$RUNNER_TEMP/core-test-inputs"
-          git ls-tree -r HEAD -- .cargo .gitattributes assets rust scripts release.json .github/workflows/build-core.yml > "$inputs"
-          test -s "$inputs"
-          echo "${ImageOS:?} ${ImageVersion:?}" >> "$inputs"
-          digest=$(sha256sum "$inputs")
-          echo "key=${digest%% *}" >> "$GITHUB_OUTPUT"
+        run: python3 scripts/build_core.py test-cache-key
       - name: Restore matching PR test executables
-        if: github.event_name == 'pull_request'
+        if: steps.inputs.outputs.key != ''
         id: tests
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -96,7 +90,7 @@ jobs:
           key: core-tests-pr-${{ steps.inputs.outputs.key }}
       - name: Check formatting, run Clippy and test the core
         env:
-          CORE_TEST_CACHE: ${{ steps.tests.outputs.cache-hit == 'true' && 'restore' || github.event_name == 'pull_request' && 'save' || '' }}
+          CORE_TEST_CACHE: ${{ steps.tests.outputs.cache-hit == 'true' && 'restore' || steps.inputs.outputs.key != '' && 'save' || '' }}
         run: python3 scripts/build_core.py checks --parallel-tests
 
   build:

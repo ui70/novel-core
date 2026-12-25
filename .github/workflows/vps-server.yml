@@ -37,6 +37,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - run: python3 scripts/test_build_core.py WorkflowContractTests.test_vps_artifact_gates
       - name: Ensure rustfmt and clippy components
         run: |
           installed=$(rustup component list --installed)

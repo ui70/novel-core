@@ -292,25 +292,48 @@ def check_format():
     run("rustfmt", "--config-path", "rustfmt.toml", "--config", "skip_children=true", "--check", *files)
 
 
-def verify_test_targets(binaries):
+def cacheable_test_targets():
     metadata = json.loads(run(
         "cargo", "metadata", "--manifest-path", "rust/Cargo.toml", "--locked",
         "--no-deps", "--format-version", "1", capture=True,
     ))
-    expected = sorted(
-        target["name"] for package in metadata["packages"]
-        for target in package["targets"] if target["test"]
-    )
+    targets = [target for package in metadata["packages"] for target in package["targets"]
+               if target["test"]]
+    # Metadata lists feature-gated targets even when Cargo will skip them.
+    if any(target.get("required-features") for target in targets):
+        print("Skipping executable cache so Cargo can select feature-gated tests")
+        return None
+    return sorted(target["name"] for target in targets)
+
+
+def test_cache_key():
+    if cacheable_test_targets() is None:
+        return
+    tree = subprocess.check_output([
+        "git", "ls-tree", "-r", "HEAD", "--", ".cargo", ".gitattributes", "assets",
+        "rust", "scripts", "release.json", ".github/workflows/build-core.yml",
+    ])
+    if not tree or not os.environ.get("ImageOS") or not os.environ.get("ImageVersion"):
+        raise ValueError("Missing test cache inputs or runner image version")
+    image = f"{os.environ['ImageOS']} {os.environ['ImageVersion']}\n"
+    key = hashlib.sha256(tree + image.encode()).hexdigest()
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        output.write(f"key={key}\n")
+
+
+def verify_test_targets(binaries, expected):
     actual = sorted(Path(binary).name.rsplit("-", 1)[0] for binary in binaries)
     if not expected or actual != expected:
         raise ValueError(f"Test executable mismatch: expected {expected}, found {actual}")
 
 
 def test_binaries(test):
+    """Return the runnable harnesses and whether they came from the cache."""
     cache = ROOT / ".ci-state/core-tests"
     manifest = cache / "binaries.json"
     mode = os.environ.get("CORE_TEST_CACHE")
-    if mode == "restore":
+    expected = cacheable_test_targets() if mode in ("save", "restore") else None
+    if mode == "restore" and expected is not None:
         records = json.loads(manifest.read_text(encoding="utf-8"))
         binaries = []
         for name, checksum in records.items():
@@ -318,8 +341,8 @@ def test_binaries(test):
             if Path(name).name != name or digest(binary) != checksum:
                 raise ValueError(f"Invalid cached test executable: {name}")
             binaries.append(str(binary))
-        verify_test_targets(binaries)
-        return binaries
+        verify_test_targets(binaries, expected)
+        return binaries, True
 
     messages = run(*test, "--no-run", "--message-format=json-render-diagnostics", capture=True)
     binaries = []
@@ -327,8 +350,8 @@ def test_binaries(test):
         item = json.loads(line)
         if item["reason"] == "compiler-artifact" and item["profile"]["test"] and item["executable"]:
             binaries.append(item["executable"])
-    if mode == "save":
-        verify_test_targets(binaries)
+    if mode == "save" and expected is not None:
+        verify_test_targets(binaries, expected)
         # A failed cache extraction can leave partial binaries and an old manifest.
         if cache.parent.is_symlink():
             raise ValueError(f"Refusing to clear test cache through a symlink: {cache.parent}")
@@ -345,13 +368,13 @@ def test_binaries(test):
             os.link(binary, cache / name)
             records[name] = digest(Path(binary))
         write_json(manifest, records)
-    return binaries
+    return binaries, False
 
 
 def parallel_tests():
     """Let Cargo build its default targets, then overlap independent test processes."""
     test = ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked"]
-    binaries = test_binaries(test)
+    binaries, restored = test_binaries(test)
     if not binaries:
         raise ValueError("Cargo reported no test executables")
 
@@ -366,7 +389,7 @@ def parallel_tests():
     # A cache hit still needs a library build for doctests. Use separate target
     # directories in that case so Cargo can lint while building the library.
     lint_dir = None
-    if os.environ.get("CORE_TEST_CACHE") == "restore" and (ROOT / "rust/target").is_dir():
+    if restored and (ROOT / "rust/target").is_dir():
         lint_dir = Path(os.environ["RUNNER_TEMP"]) / "lint"
         shutil.copytree(ROOT / "rust/target", lint_dir)
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -783,7 +806,7 @@ def main(argv=None):
     parser.add_argument(
         "command",
         choices=[
-            "validate", "setup", "checks", "build", "verify-ios-static",
+            "validate", "setup", "checks", "test-cache-key", "build", "verify-ios-static",
             "verify-ios", "assemble", "publish",
         ],
     )
@@ -812,6 +835,8 @@ def main(argv=None):
         globals()[args.command](args.platform)
     elif args.command == "checks":
         checks(parallel=args.parallel_tests)
+    elif args.command == "test-cache-key":
+        test_cache_key()
     elif args.command == "assemble":
         assemble(args.require_ios_runtime)
     else:
