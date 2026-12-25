@@ -1,0 +1,132 @@
+name: PR timing experiment
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/ci-experiment.yml']
+permissions:
+  contents: read
+concurrency:
+  group: pr-timing-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  release-profile:
+    if: github.event.pull_request.number == 20
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [original, library, bitcode, native, cgu4, ir, profile]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - run: rustup target add x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          workspaces: vps-server
+          shared-key: vps-build-linux-x86_64-build-linux
+          save-if: 'false'
+      - name: Compile and measure
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          lscpu | head -n 18
+          rustc -vV
+          cat > "$RUNNER_TEMP/wrapper" <<'WRAP'
+          #!/usr/bin/env bash
+          set -eu
+          case "${CARGO_CRATE_NAME:-}" in
+            fqapi_core)
+              echo "profiling $CARGO_CRATE_NAME" >&2
+              opts=()
+              while (( $# )); do
+                if [[ "$1" == --crate-type && ( "$2" == cdylib || "$2" == staticlib ) ]]; then
+                  shift 2
+                else
+                  opts+=("$1")
+                  shift
+                fi
+              done
+              opts+=(-C linker-plugin-lto)
+              case "$MODE" in
+                cgu4) opts+=(-C codegen-units=4);;
+                ir) opts+=(-C no-prepopulate-passes);;
+                profile) opts+=(-C llvm-args=-time-passes);;
+              esac
+              exec "${opts[@]}"
+              ;;
+            vps_server|novel_core_server)
+              echo "profiling $CARGO_CRATE_NAME" >&2
+              if [[ "$MODE" == profile ]]; then
+                exec "$@" -C llvm-args=-time-passes
+              fi
+              ;;
+          esac
+          exec "$@"
+          WRAP
+          chmod +x "$RUNNER_TEMP/wrapper"
+          build=(cargo build --manifest-path vps-server/Cargo.toml --release --locked --target x86_64-unknown-linux-gnu --timings)
+          case "$MODE" in
+            library) build+=(-p fqapi_core);;
+            original) ;;
+            native)
+              sed -i 's/^crate-type = \["cdylib", "staticlib", "rlib"\]$/crate-type = ["rlib"]/' rust/Cargo.toml
+              grep -Fx 'crate-type = ["rlib"]' rust/Cargo.toml
+              ;;
+            *) export RUSTC_WRAPPER="$RUNNER_TEMP/wrapper";;
+          esac
+          "${build[@]}" 2>&1 | tee "$RUNNER_TEMP/compile.log"
+          if [[ "$MODE" != library ]]; then
+            sha256sum vps-server/target/x86_64-unknown-linux-gnu/release/novel-core-server
+          fi
+          grep -E 'fqapi_core|vps.server|novel.core.server' vps-server/target/cargo-timings/cargo-timing.html | cut -c1-220 | head -15 || true
+  split:
+    if: github.event.pull_request.number == 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [lint, tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu
+          key: rust-linux-x64-rustfmt-clippy-1.99.1
+      - run: python3 scripts/build_core.py setup
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          workspaces: rust
+          shared-key: checks-checks
+          save-if: 'false'
+      - name: Check formatting and lint
+        if: matrix.part == 'lint'
+        run: |
+          python3 scripts/test_sync_core_release.py
+          python3 scripts/test_build_core.py
+          python3 scripts/test_codemagic.py
+          PYTHONPATH=scripts python3 -c 'import build_core as b; b.check_format(); b.clippy()'
+      - name: Test without simultaneous lint
+        if: matrix.part == 'tests'
+        run: |
+          PYTHONPATH=scripts python3 - <<'PY'
+          import build_core as b
+          import subprocess
+          from concurrent.futures import ThreadPoolExecutor
+          cmd = ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked"]
+          bins = b.test_binaries(cmd)
+          b.verify_test_targets(bins)
+          slow = {"playback_recovery", "device_pool", "decoder_retry_mixed", "device_pool_no_key"}
+          bins.sort(key=lambda path: b.Path(path).name.rsplit("-", 1)[0] not in slow)
+          with ThreadPoolExecutor(5) as pool:
+              doc = pool.submit(b.run, *cmd, "--doc")
+              list(pool.map(lambda binary: subprocess.run([binary], cwd="rust", check=True), bins))
+              doc.result()
+          PY
