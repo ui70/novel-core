@@ -57,7 +57,6 @@ jobs:
 
   build-linux:
     name: Build Linux x86_64 release
-    needs: checks
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -97,7 +96,7 @@ jobs:
 
   release:
     name: Publish private GitHub Release
-    needs: build-linux
+    needs: [checks, build-linux]
     if: startsWith(github.ref, 'refs/tags/vps-v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
