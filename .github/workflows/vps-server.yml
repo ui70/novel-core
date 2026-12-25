@@ -71,12 +71,37 @@ jobs:
           workspaces: vps-server
           key: vps-build-linux-x86_64
       - name: Build release binary
-        run: >-
-          cargo build
-          --manifest-path vps-server/Cargo.toml
-          --release
-          --locked
-          --target x86_64-unknown-linux-gnu
+        run: |
+          build=(cargo build --manifest-path vps-server/Cargo.toml --release --locked --target x86_64-unknown-linux-gnu)
+          if [[ "$GITHUB_EVENT_NAME" != pull_request || ! -d vps-server/target ]]; then
+            "${build[@]}"
+            exit 0
+          fi
+
+          # Build all core library formats concurrently with the server's rlib-only dependency.
+          cp -a vps-server/target "$RUNNER_TEMP/core-target"
+          "${build[@]}" -p fqapi_core --target-dir "$RUNNER_TEMP/core-target" &
+          core_pid=$!
+          cat > "$RUNNER_TEMP/server-rustc" <<'SH'
+          #!/usr/bin/env bash
+          set -eu
+          if [[ "${CARGO_CRATE_NAME:-}" == fqapi_core ]]; then
+            args=()
+            while (( $# )); do
+              if [[ "$1" == --crate-type && ( "$2" == cdylib || "$2" == staticlib ) ]]; then
+                shift 2
+              else
+                args+=("$1")
+                shift
+              fi
+            done
+            exec "${args[@]}"
+          fi
+          exec "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/server-rustc"
+          RUSTC_WRAPPER="$RUNNER_TEMP/server-rustc" "${build[@]}"
+          wait "$core_pid"
       - name: Package binary and SHA256SUMS
         run: |
           mkdir -p dist
