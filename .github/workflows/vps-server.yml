@@ -86,9 +86,13 @@ jobs:
           #!/usr/bin/env bash
           set -eu
           if [[ "${CARGO_CRATE_NAME:-}" == fqapi_core ]]; then
+            echo "Compiling the server dependency from $CARGO_CRATE_NAME" >&2
             args=()
             while (( $# )); do
               if [[ "$1" == --crate-type && ( "$2" == cdylib || "$2" == staticlib ) ]]; then
+                shift 2
+              elif [[ "$1" == -C && "$2" == lto ]]; then
+                args+=(-C linker-plugin-lto)
                 shift 2
               else
                 args+=("$1")

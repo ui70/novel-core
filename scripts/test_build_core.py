@@ -467,6 +467,42 @@ class BuildCoreStaticValidationTests(unittest.TestCase):
                     build_core.require_ios_group(fixture)
 
 
+class ParallelTests(unittest.TestCase):
+    def artifact(self, executable, test=True):
+        return json.dumps({
+            "reason": "compiler-artifact", "profile": {"test": test},
+            "executable": executable,
+        })
+
+    def test_runs_all_harnesses_and_doctests(self):
+        messages = "\n".join([
+            self.artifact(None, False), self.artifact("build-script", False),
+            self.artifact("fqapi_core-abc"), self.artifact("new_suite-def"),
+            json.dumps({"reason": "build-finished", "success": True}),
+        ])
+        with mock.patch.object(build_core, "run", return_value=messages) as cargo, \
+                mock.patch.object(subprocess, "run") as execute:
+            build_core.parallel_tests()
+        test = ("cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked")
+        self.assertEqual(cargo.call_args_list, [
+            mock.call(*test, "--no-run", "--message-format=json-render-diagnostics", capture=True),
+            mock.call(*test, "--doc"),
+        ])
+        self.assertCountEqual(execute.call_args_list, [
+            mock.call([binary], cwd=ROOT / "rust", check=True)
+            for binary in ("fqapi_core-abc", "new_suite-def")
+        ])
+
+    def test_fails_on_missing_harness_or_nonzero_exit(self):
+        with mock.patch.object(build_core, "run", return_value=self.artifact(None)):
+            with self.assertRaises(ValueError):
+                build_core.parallel_tests()
+        with mock.patch.object(build_core, "run", return_value=self.artifact("failed-suite")), \
+                mock.patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "test")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                build_core.parallel_tests()
+
+
 class WorkflowContractTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

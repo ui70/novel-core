@@ -2,6 +2,7 @@
 """Build and publish this repository's versioned native core libraries."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -291,11 +292,40 @@ def check_format():
     run("rustfmt", "--config-path", "rustfmt.toml", "--config", "skip_children=true", "--check", *files)
 
 
-def checks():
+def parallel_tests():
+    """Let Cargo build its default targets, then overlap independent test processes."""
+    test = ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked"]
+    messages = run(*test, "--no-run", "--message-format=json-render-diagnostics", capture=True)
+    binaries = []
+    for line in messages.splitlines():
+        item = json.loads(line)
+        if item["reason"] == "compiler-artifact" and item["profile"]["test"] and item["executable"]:
+            binaries.append(item["executable"])
+    if not binaries:
+        raise ValueError("Cargo reported no test executables")
+
+    # Start the suites with network timeouts first. New targets run automatically.
+    slow = {"playback_recovery", "device_pool", "decoder_retry_mixed", "device_pool_no_key"}
+    binaries.sort(key=lambda path: Path(path).name.rsplit("-", 1)[0] not in slow)
+
+    def execute(binary):
+        print(f"Running {binary}", flush=True)
+        subprocess.run([binary], cwd=ROOT / "rust", check=True)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(execute, binaries))
+    # --no-run does not build or run doctests.
+    run(*test, "--doc")
+
+
+def checks(parallel=False):
     validate()
     check_format()
     run("cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--locked", "--all-targets", "--", "-D", "warnings")
-    run("cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked")
+    if parallel:
+        parallel_tests()
+    else:
+        run("cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked")
 
 
 def build(platform):
@@ -692,6 +722,7 @@ def main(argv=None):
         ],
     )
     parser.add_argument("--platform", choices=TARGETS)
+    parser.add_argument("--parallel-tests", action="store_true", help="Run core test binaries concurrently")
     parser.add_argument("--shell", help="Read-only novel-sound source tree supplying the real FRB Dart bindings")
     parser.add_argument("--device", help="iOS device ID, or auto to boot an existing matching simulator")
     parser.add_argument("--team", help="Apple development team ID for signing the physical-device host")
@@ -713,6 +744,8 @@ def main(argv=None):
         if args.command == "build" and not args.platform:
             parser.error("build requires --platform")
         globals()[args.command](args.platform)
+    elif args.command == "checks":
+        checks(parallel=args.parallel_tests)
     elif args.command == "assemble":
         assemble(args.require_ios_runtime)
     else:

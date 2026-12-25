@@ -66,7 +66,7 @@ jobs:
       - run: python3 scripts/test_build_core.py
       - run: python3 scripts/test_codemagic.py
       - name: Check formatting, run Clippy and test the core
-        run: python3 scripts/build_core.py checks
+        run: python3 scripts/build_core.py checks --parallel-tests
 
   build:
     name: Build ${{ matrix.platform }}
