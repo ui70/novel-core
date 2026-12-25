@@ -517,6 +517,30 @@ class ParallelTests(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError):
                     build_core.parallel_tests()
 
+    def test_cache_save_replaces_partial_extraction(self):
+        metadata = json.dumps({"packages": [{"targets": [{"name": "suite", "test": True}]}]})
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_core, "ROOT", Path(tmp)), \
+                mock.patch.dict(os.environ, CORE_TEST_CACHE="save"):
+            binary = Path(tmp) / "suite-abc"
+            binary.write_bytes(b"rebuilt")
+            cache = Path(tmp) / ".ci-state/core-tests"
+            cache.mkdir(parents=True)
+            sibling = cache.parent / "unrelated"
+            sibling.write_bytes(b"keep")
+            (cache / binary.name).write_bytes(b"partial")
+            (cache / "stale").touch()
+            (cache / "binaries.json").write_bytes(b"{")
+
+            with mock.patch.object(build_core, "run", side_effect=[self.artifact(str(binary)), metadata]):
+                build_core.test_binaries(["cargo", "test"])
+            self.assertEqual(sibling.read_bytes(), b"keep")
+            self.assertEqual(set(cache.iterdir()), {cache / binary.name, cache / "binaries.json"})
+            os.environ["CORE_TEST_CACHE"] = "restore"
+            with mock.patch.object(build_core, "run", return_value=metadata):
+                cached, = build_core.test_binaries([])
+            self.assertTrue(Path(cached).samefile(binary))
+            self.assertEqual(Path(cached).read_bytes(), b"rebuilt")
+
     def test_cache_requires_complete_intact_test_binaries(self):
         metadata = json.dumps({"packages": [{"targets": [
             {"name": "suite", "test": True}, {"name": "example", "test": False},
@@ -555,6 +579,28 @@ class WorkflowContractTests(unittest.TestCase):
         start = self.workflow.index(f"      - name: {name}\n")
         end = self.workflow.find("\n      - ", start + 1)
         return self.workflow[start:end]
+
+    def test_vps_full_artifact_requires_checks_but_public_pr_build_runs_in_parallel(self):
+        self.workflow = (ROOT / ".github/workflows/vps-server.yml").read_text(encoding="utf-8")
+        build = self.job("build-linux", "build-linux-checked")
+        checked = self.job("build-linux-checked", "release")
+        release = self.job("release", "__end__")
+        public = "github.event_name == 'pull_request' && !github.event.repository.private"
+        full = "github.event_name != 'pull_request' || github.event.repository.private"
+        self.assertIn(f"\n    if: {public}\n", build)
+        self.assertNotIn("needs:", build)
+        self.assertIn("steps: &linux-build-steps", build)
+        self.assertIn(f"\n    if: {full}\n", checked)
+        self.assertIn("\n    needs: checks\n", checked)
+        self.assertIn("steps: *linux-build-steps", checked)
+        artifact = self.step("Upload private build artifact")
+        checksum = self.step("Upload checksum only for public pull requests")
+        self.assertIn(f"if: {full}\n", artifact)
+        self.assertIn("dist/novel-core-server-linux-x86_64\n            dist/SHA256SUMS", artifact)
+        self.assertIn(f"if: {public}\n", checksum)
+        self.assertIn("path: dist/SHA256SUMS\n", checksum)
+        self.assertIn("needs: [checks, build-linux-checked]", release)
+        self.assertIn("if: startsWith(github.ref, 'refs/tags/vps-v')", release)
 
     def test_pr_main_checks_and_release_matrix_contracts_are_preserved(self):
         checks = self.job("checks", "build")

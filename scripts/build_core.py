@@ -329,7 +329,14 @@ def test_binaries(test):
             binaries.append(item["executable"])
     if mode == "save":
         verify_test_targets(binaries)
-        cache.mkdir(parents=True, exist_ok=True)
+        # A failed cache extraction can leave partial binaries and an old manifest.
+        if cache.parent.is_symlink():
+            raise ValueError(f"Refusing to clear test cache through a symlink: {cache.parent}")
+        if cache.is_symlink() or cache.is_file():
+            cache.unlink()
+        elif cache.is_dir():
+            shutil.rmtree(cache)
+        cache.mkdir(parents=True)
         records = {}
         for binary in binaries:
             name = Path(binary).name
