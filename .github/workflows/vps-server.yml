@@ -39,7 +39,10 @@ jobs:
           persist-credentials: false
       - name: Ensure rustfmt and clippy components
         run: |
-          rustup component add rustfmt clippy
+          installed=$(rustup component list --installed)
+          if ! grep -q '^rustfmt-' <<< "$installed" || ! grep -q '^clippy-' <<< "$installed"; then
+            rustup component add rustfmt clippy
+          fi
           rustc --version
           cargo --version
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
@@ -121,8 +124,6 @@ jobs:
             args=()
             while (( $# )); do
               if [[ "$1" == --crate-type && ( "$2" == cdylib || "$2" == staticlib ) ]]; then
-                shift 2
-              elif [[ "$1" == -C && "$2" == lto ]]; then
                 shift 2
               else
                 args+=("$1")

@@ -57,6 +57,18 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Read pinned Rust version
+        id: rust
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        run: |
+          version=$(jq -er '.rust_toolchain | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))' release.json)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Restore the pinned Linux toolchain
+        if: steps.rust.outputs.version != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup/toolchains/${{ steps.rust.outputs.version }}-x86_64-unknown-linux-gnu
+          key: rust-linux-x64-rustfmt-clippy-${{ steps.rust.outputs.version }}
       - run: python3 scripts/build_core.py setup
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
