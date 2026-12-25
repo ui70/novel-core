@@ -48,10 +48,18 @@ jobs:
           key: vps-checks
       - name: Check formatting
         run: rustfmt --config-path rustfmt.toml --check vps-server/src/*.rs vps-server/tests/*.rs
-      - name: Run clippy
-        run: cargo clippy --manifest-path vps-server/Cargo.toml --locked --all-targets -- -D warnings
-      - name: Run tests
-        run: cargo test --manifest-path vps-server/Cargo.toml --locked
+      - name: Run Clippy and tests
+        run: |
+          # Different target directories avoid Cargo's exclusive build lock.
+          if [[ -d vps-server/target ]]; then
+            cp -a vps-server/target "$RUNNER_TEMP/lint"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/lint"
+          fi
+          cargo clippy --manifest-path vps-server/Cargo.toml --locked --all-targets -- -D warnings &
+          lint=$!
+          unset CARGO_TARGET_DIR
+          cargo test --manifest-path vps-server/Cargo.toml --locked
+          wait "$lint"
       - name: Validate deploy script syntax
         run: bash -n deploy/vps/deploy.sh
 
@@ -70,12 +78,15 @@ jobs:
         if: github.event_name == 'pull_request'
         id: inputs
         run: |
-          digest=$({
-            git ls-tree -r HEAD -- .cargo assets rust vps-server .github/workflows/vps-server.yml
+          inputs="$RUNNER_TEMP/vps-build-inputs"
+          git ls-tree -r HEAD -- .cargo .gitattributes assets rust vps-server .github/workflows/vps-server.yml > "$inputs"
+          test -s "$inputs"
+          {
             rustc -vV
             cargo -V
-            echo "$ImageOS $ImageVersion"
-          } | sha256sum)
+            echo "${ImageOS:?} ${ImageVersion:?}"
+          } >> "$inputs"
+          digest=$(sha256sum "$inputs")
           echo "key=${digest%% *}" >> "$GITHUB_OUTPUT"
       - name: Restore matching PR binary
         if: github.event_name == 'pull_request'

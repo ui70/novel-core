@@ -69,10 +69,11 @@ jobs:
         id: inputs
         if: github.event_name == 'pull_request'
         run: |
-          digest=$({
-            git ls-tree -r HEAD -- .cargo assets rust scripts release.json .github/workflows/build-core.yml
-            echo "$ImageOS $ImageVersion"
-          } | sha256sum)
+          inputs="$RUNNER_TEMP/core-test-inputs"
+          git ls-tree -r HEAD -- .cargo .gitattributes assets rust scripts release.json .github/workflows/build-core.yml > "$inputs"
+          test -s "$inputs"
+          echo "${ImageOS:?} ${ImageVersion:?}" >> "$inputs"
+          digest=$(sha256sum "$inputs")
           echo "key=${digest%% *}" >> "$GITHUB_OUTPUT"
       - name: Restore matching PR test executables
         if: github.event_name == 'pull_request'

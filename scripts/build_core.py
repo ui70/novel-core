@@ -292,6 +292,20 @@ def check_format():
     run("rustfmt", "--config-path", "rustfmt.toml", "--config", "skip_children=true", "--check", *files)
 
 
+def verify_test_targets(binaries):
+    metadata = json.loads(run(
+        "cargo", "metadata", "--manifest-path", "rust/Cargo.toml", "--locked",
+        "--no-deps", "--format-version", "1", capture=True,
+    ))
+    expected = sorted(
+        target["name"] for package in metadata["packages"]
+        for target in package["targets"] if target["test"]
+    )
+    actual = sorted(Path(binary).name.rsplit("-", 1)[0] for binary in binaries)
+    if not expected or actual != expected:
+        raise ValueError(f"Test executable mismatch: expected {expected}, found {actual}")
+
+
 def test_binaries(test):
     cache = ROOT / ".ci-state/core-tests"
     manifest = cache / "binaries.json"
@@ -304,6 +318,7 @@ def test_binaries(test):
             if Path(name).name != name or digest(binary) != checksum:
                 raise ValueError(f"Invalid cached test executable: {name}")
             binaries.append(str(binary))
+        verify_test_targets(binaries)
         return binaries
 
     messages = run(*test, "--no-run", "--message-format=json-render-diagnostics", capture=True)
@@ -313,6 +328,7 @@ def test_binaries(test):
         if item["reason"] == "compiler-artifact" and item["profile"]["test"] and item["executable"]:
             binaries.append(item["executable"])
     if mode == "save":
+        verify_test_targets(binaries)
         cache.mkdir(parents=True, exist_ok=True)
         records = {}
         for binary in binaries:
@@ -340,16 +356,25 @@ def parallel_tests():
         print(f"Running {binary}", flush=True)
         subprocess.run([binary], cwd=ROOT / "rust", check=True)
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        lint = pool.submit(clippy)
+    # A cache hit still needs a library build for doctests. Use separate target
+    # directories in that case so Cargo can lint while building the library.
+    lint_dir = None
+    if os.environ.get("CORE_TEST_CACHE") == "restore" and (ROOT / "rust/target").is_dir():
+        lint_dir = Path(os.environ["RUNNER_TEMP"]) / "lint"
+        shutil.copytree(ROOT / "rust/target", lint_dir)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        lint = pool.submit(clippy, lint_dir)
+        docs = pool.submit(run, *test, "--doc")
         list(pool.map(execute, binaries))
         lint.result()
-    # --no-run does not build or run doctests.
-    run(*test, "--doc")
+        docs.result()
 
 
-def clippy():
-    run("cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--locked", "--all-targets", "--", "-D", "warnings")
+def clippy(lint_dir=None):
+    cmd = ["cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--locked", "--all-targets"]
+    if lint_dir:
+        cmd.extend(["--target-dir", lint_dir])
+    run(*cmd, "--", "-D", "warnings")
 
 
 def checks(parallel=False):

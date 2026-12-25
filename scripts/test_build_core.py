@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -484,7 +485,7 @@ class ParallelTests(unittest.TestCase):
                 mock.patch.object(subprocess, "run") as execute:
             build_core.parallel_tests()
         test = ("cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked")
-        self.assertEqual(cargo.call_args_list, [
+        self.assertCountEqual(cargo.call_args_list, [
             mock.call(*test, "--no-run", "--message-format=json-render-diagnostics", capture=True),
             mock.call("cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--locked",
                       "--all-targets", "--", "-D", "warnings"),
@@ -503,6 +504,39 @@ class ParallelTests(unittest.TestCase):
                 mock.patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "test")):
             with self.assertRaises(subprocess.CalledProcessError):
                 build_core.parallel_tests()
+
+    def test_lint_and_doctest_failures_reach_ci(self):
+        for command in ("clippy", "--doc"):
+            def fail(*args, **kwargs):
+                if command in args:
+                    raise subprocess.CalledProcessError(1, args)
+                return self.artifact("suite-abc")
+
+            with self.subTest(command=command), mock.patch.object(build_core, "run", side_effect=fail), \
+                    mock.patch.object(subprocess, "run"):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    build_core.parallel_tests()
+
+    def test_cache_requires_complete_intact_test_binaries(self):
+        metadata = json.dumps({"packages": [{"targets": [
+            {"name": "suite", "test": True}, {"name": "example", "test": False},
+        ]}]})
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_core, "ROOT", Path(tmp)), \
+                mock.patch.dict(os.environ, CORE_TEST_CACHE="save"):
+            binary = Path(tmp) / "suite-abc"
+            binary.write_bytes(b"test")
+            with mock.patch.object(build_core, "run", side_effect=[self.artifact(str(binary)), metadata]):
+                build_core.test_binaries(["cargo", "test"])
+            os.environ["CORE_TEST_CACHE"] = "restore"
+            with mock.patch.object(build_core, "run", return_value=metadata):
+                cached, = build_core.test_binaries([])
+                self.assertEqual(Path(cached).read_bytes(), b"test")
+                Path(cached).write_bytes(b"corrupt")
+                with self.assertRaisesRegex(ValueError, "Invalid cached"):
+                    build_core.test_binaries([])
+                Path(cached).with_name("binaries.json").write_text("{}", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "mismatch"):
+                    build_core.test_binaries([])
 
 
 class WorkflowContractTests(unittest.TestCase):
