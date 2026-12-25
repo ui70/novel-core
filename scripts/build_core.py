@@ -312,19 +312,25 @@ def parallel_tests():
         print(f"Running {binary}", flush=True)
         subprocess.run([binary], cwd=ROOT / "rust", check=True)
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        lint = pool.submit(clippy)
         list(pool.map(execute, binaries))
+        lint.result()
     # --no-run does not build or run doctests.
     run(*test, "--doc")
+
+
+def clippy():
+    run("cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--locked", "--all-targets", "--", "-D", "warnings")
 
 
 def checks(parallel=False):
     validate()
     check_format()
-    run("cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--locked", "--all-targets", "--", "-D", "warnings")
     if parallel:
         parallel_tests()
     else:
+        clippy()
         run("cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked")
 
 

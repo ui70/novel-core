@@ -486,6 +486,8 @@ class ParallelTests(unittest.TestCase):
         test = ("cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked")
         self.assertEqual(cargo.call_args_list, [
             mock.call(*test, "--no-run", "--message-format=json-render-diagnostics", capture=True),
+            mock.call("cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--locked",
+                      "--all-targets", "--", "-D", "warnings"),
             mock.call(*test, "--doc"),
         ])
         self.assertCountEqual(execute.call_args_list, [

@@ -98,8 +98,6 @@ jobs:
                 shift
               fi
             done
-            printf 'Server dependency: %q ' "${args[@]:0:24}" >&2
-            echo >&2
             exec "${args[@]}" -C linker-plugin-lto
           fi
           exec "$@"
