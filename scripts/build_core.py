@@ -292,15 +292,43 @@ def check_format():
     run("rustfmt", "--config-path", "rustfmt.toml", "--config", "skip_children=true", "--check", *files)
 
 
-def parallel_tests():
-    """Let Cargo build its default targets, then overlap independent test processes."""
-    test = ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked"]
+def test_binaries(test):
+    cache = ROOT / ".ci-state/core-tests"
+    manifest = cache / "binaries.json"
+    mode = os.environ.get("CORE_TEST_CACHE")
+    if mode == "restore":
+        records = json.loads(manifest.read_text(encoding="utf-8"))
+        binaries = []
+        for name, checksum in records.items():
+            binary = cache / name
+            if Path(name).name != name or digest(binary) != checksum:
+                raise ValueError(f"Invalid cached test executable: {name}")
+            binaries.append(str(binary))
+        return binaries
+
     messages = run(*test, "--no-run", "--message-format=json-render-diagnostics", capture=True)
     binaries = []
     for line in messages.splitlines():
         item = json.loads(line)
         if item["reason"] == "compiler-artifact" and item["profile"]["test"] and item["executable"]:
             binaries.append(item["executable"])
+    if mode == "save":
+        cache.mkdir(parents=True, exist_ok=True)
+        records = {}
+        for binary in binaries:
+            name = Path(binary).name
+            if name in records:
+                raise ValueError(f"Duplicate test binary: {name}")
+            os.link(binary, cache / name)
+            records[name] = digest(Path(binary))
+        write_json(manifest, records)
+    return binaries
+
+
+def parallel_tests():
+    """Let Cargo build its default targets, then overlap independent test processes."""
+    test = ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked"]
+    binaries = test_binaries(test)
     if not binaries:
         raise ValueError("Cargo reported no test executables")
 

@@ -66,11 +66,31 @@ jobs:
           persist-credentials: false
       - name: Ensure x86_64-unknown-linux-gnu target
         run: rustup target add x86_64-unknown-linux-gnu
+      - name: Identify PR build inputs
+        if: github.event_name == 'pull_request'
+        id: inputs
+        run: |
+          digest=$({
+            git ls-tree -r HEAD -- .cargo assets rust vps-server .github/workflows/vps-server.yml
+            rustc -vV
+            cargo -V
+            echo "$ImageOS $ImageVersion"
+          } | sha256sum)
+          echo "key=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Restore matching PR binary
+        if: github.event_name == 'pull_request'
+        id: binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist
+          key: vps-linux-pr-${{ steps.inputs.outputs.key }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: steps.binary.outputs.cache-hit != 'true'
         with:
           workspaces: vps-server
           key: vps-build-linux-x86_64
       - name: Build release binary
+        if: steps.binary.outputs.cache-hit != 'true'
         run: |
           build=(cargo build --manifest-path vps-server/Cargo.toml --release --locked --target x86_64-unknown-linux-gnu)
           if [[ "$GITHUB_EVENT_NAME" != pull_request || ! -d vps-server/target ]]; then
@@ -106,12 +126,18 @@ jobs:
           RUSTC_WRAPPER="$RUNNER_TEMP/server-rustc" "${build[@]}"
           wait "$core_pid"
       - name: Package binary and SHA256SUMS
+        if: steps.binary.outputs.cache-hit != 'true'
         run: |
           mkdir -p dist
           cp vps-server/target/x86_64-unknown-linux-gnu/release/novel-core-server dist/novel-core-server-linux-x86_64
           chmod 0755 dist/novel-core-server-linux-x86_64
           (cd dist && sha256sum novel-core-server-linux-x86_64 > SHA256SUMS)
-          cat dist/SHA256SUMS
+      - name: Verify packaged binary
+        run: |
+          cd dist
+          test -x novel-core-server-linux-x86_64
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
       - name: Upload private build artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

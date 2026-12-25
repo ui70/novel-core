@@ -65,7 +65,25 @@ jobs:
       - run: python3 scripts/test_sync_core_release.py
       - run: python3 scripts/test_build_core.py
       - run: python3 scripts/test_codemagic.py
+      - name: Identify PR test inputs
+        id: inputs
+        if: github.event_name == 'pull_request'
+        run: |
+          digest=$({
+            git ls-tree -r HEAD -- .cargo assets rust scripts release.json .github/workflows/build-core.yml
+            echo "$ImageOS $ImageVersion"
+          } | sha256sum)
+          echo "key=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Restore matching PR test executables
+        if: github.event_name == 'pull_request'
+        id: tests
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-state/core-tests
+          key: core-tests-pr-${{ steps.inputs.outputs.key }}
       - name: Check formatting, run Clippy and test the core
+        env:
+          CORE_TEST_CACHE: ${{ steps.tests.outputs.cache-hit == 'true' && 'restore' || github.event_name == 'pull_request' && 'save' || '' }}
         run: python3 scripts/build_core.py checks --parallel-tests
 
   build:
