@@ -1,0 +1,320 @@
+name: PR timing experiment
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/ci-experiment.yml']
+permissions:
+  contents: read
+concurrency:
+  group: pr-timing-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  bench-linux-compiler:
+    if: github.event.pull_request.number == 20
+    name: Linux ${{ matrix.order }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sha: ef22ff8d0e25c28effacf7b4049c94d4011479e3
+            expected: f18bcc1f1c85a1839439e740b26f4f026e8f7bb07db0a9477f60853413283b45
+            order: pin paired thp
+          - sha: 9fe46f82ecbafc0942a698fbd8ca7967ae376c48
+            expected: 3ea8cbdf5d0f09a98fea0636081d5c3ee19c5db5cb4e469b6cf06dfc7d9dceda
+            order: paired thp pin
+          - sha: 3206f64d05b7f742e2b574fc2fd850e410ce1564
+            expected: c92334a0f04003c0938f4433d4dc0f9972cd9e25ade9dad9be6df184079ba4b0
+            order: thp pin paired
+          - sha: 9fe46f82ecbafc0942a698fbd8ca7967ae376c48
+            expected: 3ea8cbdf5d0f09a98fea0636081d5c3ee19c5db5cb4e469b6cf06dfc7d9dceda
+            order: pin thp paired
+          - sha: ef22ff8d0e25c28effacf7b4049c94d4011479e3
+            expected: f18bcc1f1c85a1839439e740b26f4f026e8f7bb07db0a9477f60853413283b45
+            order: thp paired pin
+          - sha: 3206f64d05b7f742e2b574fc2fd850e410ce1564
+            expected: c92334a0f04003c0938f4433d4dc0f9972cd9e25ade9dad9be6df184079ba4b0
+            order: paired pin thp
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - run: rustup target add x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          workspaces: vps-server
+          shared-key: vps-build-linux-x86_64-build-linux
+          save-if: 'false'
+      - name: Compile and measure
+        env:
+          ORDER: ${{ matrix.order }}
+          EXPECTED: ${{ matrix.expected }}
+        run: |
+          set -euo pipefail
+          lscpu -p=CPU,CORE,SOCKET
+          rustc -vV
+          cat /sys/kernel/mm/transparent_hugepage/enabled || echo 'No THP status'
+          MALLOC_CONF=confirm_conf:true,thp:always,metadata_thp:always rustc -V
+          masks=$(python3 - <<'PY'
+          import os, subprocess
+          cores = {}
+          for row in subprocess.check_output(['lscpu','-p=CPU,CORE,SOCKET'],text=True).splitlines():
+              if row.startswith('#'): continue
+              cpu, core, socket = row.split(',')
+              if int(cpu) in os.sched_getaffinity(0):
+                  cores.setdefault((socket, core), []).append(cpu)
+          if len(cores) == 2 and all(len(group) == 2 for group in cores.values()):
+              print(*[','.join(g) for g in cores.values()])
+          PY
+          )
+          echo "CPU groups: ${masks:-unavailable}"
+          cat > "$RUNNER_TEMP/server-rustc" <<'SH'
+          #!/usr/bin/env bash
+          set -eu
+          if [[ -n "${CARGO_CRATE_NAME:-}" ]]; then
+            echo "$$" > "$BENCH_PID"
+            if [[ "$BENCH_MODE" == thp ]]; then export MALLOC_CONF=thp:always,metadata_thp:always; fi
+          fi
+          if [[ "${CARGO_CRATE_NAME:-}" == fqapi_core ]]; then
+            echo "Compiling the server dependency from $CARGO_CRATE_NAME" >&2
+            args=()
+            while (( $# )); do
+              if [[ "$1" == --crate-type && ( "$2" == cdylib || "$2" == staticlib ) ]]; then
+                shift 2
+              else
+                args+=("$1")
+                shift
+              fi
+            done
+            exec "${args[@]}" -C linker-plugin-lto
+          fi
+          exec "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/server-rustc"
+          test -d vps-server/target
+          build=(cargo build --manifest-path vps-server/Cargo.toml --release --locked --target x86_64-unknown-linux-gnu)
+          for mode in $ORDER; do
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/$mode"
+            cp -a vps-server/target "$CARGO_TARGET_DIR"
+            core=() server=()
+            if [[ "$mode" == pin && -n "$masks" ]]; then
+              core=(taskset -c "${masks% *}")
+              server=(taskset -c "${masks#* }")
+            fi
+            export BENCH_PID="$RUNNER_TEMP/$mode.pid" BENCH_MODE="$mode"
+            (
+              peak=0 rss=0 count=0
+              while [[ ! -f "$BENCH_PID.done" ]]; do
+                sleep 2
+                [[ -s "$BENCH_PID" ]] || continue
+                pid=$(<"$BENCH_PID")
+                file="/proc/$pid/smaps_rollup"
+                [[ -r "$file" ]] || continue
+                read -r kb mem < <(awk '/^AnonHugePages:/{a=$2} /^Rss:/{b=$2} END{print a,b}' "$file" 2>/dev/null) || continue
+                [[ -n "$mem" ]] || continue
+                (( count+=1 ))
+                if (( kb > peak )); then peak=$kb; fi
+                if (( mem > rss )); then rss=$mem; fi
+              done
+              echo "Sampled $mode n=$count AnonHugePages_kB=$peak RSS_kB=$rss"
+            ) &
+            probe=$!
+            other="$RUNNER_TEMP/core-$mode"
+            start=$(date +%s%N)
+            cp -a "$CARGO_TARGET_DIR" "$other"
+            "${core[@]}" "${build[@]}" -p fqapi_core --target-dir "$other" &
+            core_pid=$!
+            RUSTC_WRAPPER="$RUNNER_TEMP/server-rustc" "${server[@]}" "${build[@]}"
+            wait "$core_pid"
+            elapsed=$((($(date +%s%N) - start) / 1000000))
+            touch "$BENCH_PID.done"
+            wait "$probe"
+            rel=x86_64-unknown-linux-gnu/release
+            bin="$CARGO_TARGET_DIR/$rel/novel-core-server"
+            for lib in "$other/$rel"/libfqapi_core.{so,a,rlib}; do test -s "$lib"; done
+            sha256sum "$bin"
+            echo "$EXPECTED  $bin" | sha256sum -c
+            echo "Measured $mode $elapsed ms"
+            if [[ "$mode" == paired ]]; then
+              for f in {"$CARGO_TARGET_DIR","$other"}/"$rel"/{*.d,deps/{fqapi_core,vps_server,novel_core_server}*.d}; do
+                [[ -f "$f" ]] || continue
+                printf 'Depfile %s ' "${f#"$RUNNER_TEMP"/}"
+                head -n 1 "$f" | cut -c 1-220
+              done
+            fi
+          done
+
+  bench-core-t04:
+    if: github.event.pull_request.number == 20
+    name: bench-core-${{ matrix.short }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - short: '30c3a69'
+            sha: '30c3a692c2aef31512d422579c91ce447700669c'
+            first: serial
+            second: overlap
+          - short: 'ef22ff8'
+            sha: 'ef22ff8d0e25c28effacf7b4049c94d4011479e3'
+            first: overlap
+            second: serial
+          - short: 'bf3ceb8'
+            sha: 'bf3ceb8d935939825cbb07ecb15d28e2d29da5da'
+            first: serial
+            second: overlap
+          - short: '9fe46f8'
+            sha: '9fe46f82ecbafc0942a698fbd8ca7967ae376c48'
+            first: overlap
+            second: serial
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - name: Confirm historical source and install current check scripts
+        id: rust
+        env:
+          CHECKS_SHA: ${{ github.event.pull_request.head.sha }}
+          SOURCE_SHA: ${{ matrix.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git fetch --no-tags --depth=1 https://github.com/ui70/novel-core.git "$CHECKS_SHA"
+          git archive FETCH_HEAD scripts .github/workflows | tar -xf -
+          git diff --exit-code HEAD -- rust release.json .cargo
+          git rev-parse HEAD:rust
+          version=$(jq -er '.rust_toolchain | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))' release.json)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          cat > "$RUNNER_TEMP/preflight" <<'SCRIPT'
+          set -euo pipefail
+          python3 scripts/build_core.py setup
+          python3 scripts/test_sync_core_release.py
+          python3 scripts/test_build_core.py
+          python3 scripts/test_codemagic.py
+          SCRIPT
+      - name: T04 first start
+        run: |
+          date +%s%3N > "$RUNNER_TEMP/start"
+          echo "T04 ${{ matrix.short }} ${{ matrix.first }} start"
+      - name: T04 first restore pinned toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.rustup/toolchains/${{ steps.rust.outputs.version }}-x86_64-unknown-linux-gnu
+          key: rust-linux-x64-rustfmt-clippy-${{ steps.rust.outputs.version }}
+      - name: T04 first launch preflight
+        run: |
+          set -euo pipefail
+          if [[ '${{ matrix.first }}' == overlap ]]; then
+            (
+              rc=0
+              bash "$RUNNER_TEMP/preflight" || rc=$?
+              echo "$rc" > "$RUNNER_TEMP/preflight.tmp"
+              mv "$RUNNER_TEMP/preflight.tmp" "$RUNNER_TEMP/preflight.done"
+            ) < /dev/null > "$RUNNER_TEMP/preflight.log" 2>&1 &
+          else
+            python3 scripts/build_core.py setup
+          fi
+      - name: T04 first stock dependency restore
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          workspaces: rust
+          shared-key: checks-checks
+          save-if: 'false'
+      - name: T04 first verify preflight
+        run: |
+          set -euo pipefail
+          if [[ '${{ matrix.first }}' == overlap ]]; then
+            deadline=$((SECONDS + 300))
+            until [[ -f "$RUNNER_TEMP/preflight.done" ]]; do
+              if (( SECONDS >= deadline )); then cat "$RUNNER_TEMP/preflight.log"; exit 1; fi
+              sleep .05
+            done
+            cat "$RUNNER_TEMP/preflight.log"
+            test "$(cat "$RUNNER_TEMP/preflight.done")" = 0
+          else
+            python3 scripts/test_sync_core_release.py
+            python3 scripts/test_build_core.py
+            python3 scripts/test_codemagic.py
+          fi
+          echo "T04 ${{ matrix.short }} ${{ matrix.first }} preflight_ms=$(( $(date +%s%3N) - $(cat "$RUNNER_TEMP/start") ))"
+      - name: T04 first full checks
+        env:
+          CORE_TEST_CACHE: save
+          CARGO_INCREMENTAL: '0'
+        run: |
+          set -euo pipefail
+          python3 scripts/build_core.py checks --parallel-tests
+          echo "T04 ${{ matrix.short }} ${{ matrix.first }} total_ms=$(( $(date +%s%3N) - $(cat "$RUNNER_TEMP/start") ))"
+          git diff --exit-code HEAD -- rust release.json .cargo
+      - name: Isolate the second run from the first run's local artifacts
+        env:
+          VERSION: ${{ steps.rust.outputs.version }}
+        run: |
+          set -euo pipefail
+          d="$RUNNER_TEMP/previous"
+          mkdir "$d"
+          mv rust/target "$d/target"
+          mv .ci-state/core-tests "$d/core-tests"
+          mv "$HOME/.rustup/toolchains/$VERSION-x86_64-unknown-linux-gnu" "$d/toolchain"
+          mv "$HOME/.cargo/registry" "$d/registry"
+          if [[ -d "$HOME/.cargo/git" ]]; then mv "$HOME/.cargo/git" "$d/git"; fi
+          git diff --exit-code HEAD -- rust release.json .cargo
+      - name: T04 second start
+        run: |
+          date +%s%3N > "$RUNNER_TEMP/start"
+          echo "T04 ${{ matrix.short }} ${{ matrix.second }} start"
+      - name: T04 second restore pinned toolchain
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.rustup/toolchains/${{ steps.rust.outputs.version }}-x86_64-unknown-linux-gnu
+          key: rust-linux-x64-rustfmt-clippy-${{ steps.rust.outputs.version }}
+      - name: T04 second launch preflight
+        run: |
+          set -euo pipefail
+          if [[ '${{ matrix.second }}' == overlap ]]; then
+            (
+              rc=0
+              bash "$RUNNER_TEMP/preflight" || rc=$?
+              echo "$rc" > "$RUNNER_TEMP/preflight.tmp"
+              mv "$RUNNER_TEMP/preflight.tmp" "$RUNNER_TEMP/preflight.done"
+            ) < /dev/null > "$RUNNER_TEMP/preflight.log" 2>&1 &
+          else
+            python3 scripts/build_core.py setup
+          fi
+      - name: T04 second stock dependency restore
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          workspaces: rust
+          shared-key: checks-checks
+          save-if: 'false'
+      - name: T04 second verify preflight
+        run: |
+          set -euo pipefail
+          if [[ '${{ matrix.second }}' == overlap ]]; then
+            deadline=$((SECONDS + 300))
+            until [[ -f "$RUNNER_TEMP/preflight.done" ]]; do
+              if (( SECONDS >= deadline )); then cat "$RUNNER_TEMP/preflight.log"; exit 1; fi
+              sleep .05
+            done
+            cat "$RUNNER_TEMP/preflight.log"
+            test "$(cat "$RUNNER_TEMP/preflight.done")" = 0
+          else
+            python3 scripts/test_sync_core_release.py
+            python3 scripts/test_build_core.py
+            python3 scripts/test_codemagic.py
+          fi
+          echo "T04 ${{ matrix.short }} ${{ matrix.second }} preflight_ms=$(( $(date +%s%3N) - $(cat "$RUNNER_TEMP/start") ))"
+      - name: T04 second full checks
+        env:
+          CORE_TEST_CACHE: save
+          CARGO_INCREMENTAL: '0'
+        run: |
+          set -euo pipefail
+          python3 scripts/build_core.py checks --parallel-tests
+          echo "T04 ${{ matrix.short }} ${{ matrix.second }} total_ms=$(( $(date +%s%3N) - $(cat "$RUNNER_TEMP/start") ))"
+          git diff --exit-code HEAD -- rust release.json .cargo

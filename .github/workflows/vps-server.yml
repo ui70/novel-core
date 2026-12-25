@@ -147,16 +147,28 @@ jobs:
       - name: Verify packaged binary
         run: |
           cd dist
-          test -x novel-core-server-linux-x86_64
+          binary=novel-core-server-linux-x86_64
+          [[ -f "$binary" && -x "$binary" && ! -L "$binary" ]]
+          [[ -f SHA256SUMS && ! -L SHA256SUMS ]]
+          sha256sum "$binary" | cmp - SHA256SUMS
           cat SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Upload private build artifact
+        if: github.event_name != 'pull_request' || github.event.repository.private
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: novel-core-server-linux-x86_64
           path: |
             dist/novel-core-server-linux-x86_64
             dist/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error
+      - name: Upload checksum only for public pull requests
+        if: github.event_name == 'pull_request' && !github.event.repository.private
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: novel-core-server-linux-x86_64-checksum
+          path: dist/SHA256SUMS
           retention-days: 14
           if-no-files-found: error
 
