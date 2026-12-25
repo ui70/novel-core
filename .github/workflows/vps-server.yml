@@ -92,14 +92,15 @@ jobs:
               if [[ "$1" == --crate-type && ( "$2" == cdylib || "$2" == staticlib ) ]]; then
                 shift 2
               elif [[ "$1" == -C && "$2" == lto ]]; then
-                args+=(-C linker-plugin-lto)
                 shift 2
               else
                 args+=("$1")
                 shift
               fi
             done
-            exec "${args[@]}"
+            printf 'Server dependency: %q ' "${args[@]:0:24}" >&2
+            echo >&2
+            exec "${args[@]}" -C linker-plugin-lto
           fi
           exec "$@"
           SH
