@@ -9,90 +9,733 @@ concurrency:
   group: pr-timing-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  release-profile:
+  before-ef22ff8-core:
+    name: before-ef22ff8-core
     if: github.event.pull_request.number == 20
-    strategy:
-      fail-fast: false
-      matrix:
-        mode: [reference, phases, sccache, allocator]
-    runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ef22ff8d0e25c28effacf7b4049c94d4011479e3
           persist-credentials: false
-      - run: rustup target add x86_64-unknown-linux-gnu
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+      - name: Confirm historical source
+        run: |
+          test "$(git rev-parse HEAD)" = "ef22ff8d0e25c28effacf7b4049c94d4011479e3"
+          git rev-parse HEAD:rust/src HEAD:vps-server
+
+          git fetch --no-tags --depth=1 https://github.com/ui70/novel-core.git "$GITHUB_HEAD_COMMIT"
+
+          git diff --exit-code HEAD -- rust vps-server release.json
+        env:
+          GITHUB_HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
+      - run: python3 scripts/build_core.py setup
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: rust
+          shared-key: checks-checks
+          save-if: 'false'
+      - run: python3 scripts/test_sync_core_release.py
+      - run: python3 scripts/test_build_core.py
+      - run: python3 scripts/test_codemagic.py
+      - run: python3 scripts/build_core.py checks
+
+  before-ef22ff8-vps:
+    name: before-ef22ff8-vps
+    if: github.event.pull_request.number == 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ef22ff8d0e25c28effacf7b4049c94d4011479e3
+          persist-credentials: false
+      - name: Confirm historical source
+        run: |
+          test "$(git rev-parse HEAD)" = "ef22ff8d0e25c28effacf7b4049c94d4011479e3"
+          git rev-parse HEAD:rust/src HEAD:vps-server
+      - name: Ensure rustfmt and clippy components
+        run: |
+          rustup component add rustfmt clippy
+          rustc --version
+          cargo --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: vps-server
+          shared-key: vps-checks-checks
+          save-if: 'false'
+      - name: Check formatting
+        run: rustfmt --config-path rustfmt.toml --check vps-server/src/*.rs vps-server/tests/*.rs
+      - name: Run clippy
+        run: cargo clippy --manifest-path vps-server/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --manifest-path vps-server/Cargo.toml --locked
+      - name: Validate deploy script syntax
+        run: bash -n deploy/vps/deploy.sh
+
+  before-ef22ff8-linux:
+    name: before-ef22ff8-linux
+    if: github.event.pull_request.number == 20
+    needs: before-ef22ff8-vps
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ef22ff8d0e25c28effacf7b4049c94d4011479e3
+          persist-credentials: false
+      - name: Confirm historical source
+        run: |
+          test "$(git rev-parse HEAD)" = "ef22ff8d0e25c28effacf7b4049c94d4011479e3"
+          git rev-parse HEAD:rust/src HEAD:vps-server
+      - name: Ensure x86_64-unknown-linux-gnu target
+        run: rustup target add x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: vps-server
           shared-key: vps-build-linux-x86_64-build-linux
           save-if: 'false'
-      - name: Compile and measure
-        env:
-          MODE: ${{ matrix.mode }}
+      - name: Build release binary
+        run: >-
+          cargo build
+          --manifest-path vps-server/Cargo.toml
+          --release
+          --locked
+          --target x86_64-unknown-linux-gnu
+      - name: Package binary and SHA256SUMS
         run: |
-          set -euo pipefail
-          lscpu | head -n 18
-          rustc -vV
-          if [[ "$MODE" == sccache ]]; then
-            tarball=sccache-v0.23.0-x86_64-unknown-linux-musl.tar.gz
-            curl -fsSL "https://github.com/mozilla/sccache/releases/download/v0.23.0/$tarball" -o "$RUNNER_TEMP/$tarball"
-            echo "14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb  $RUNNER_TEMP/$tarball" | sha256sum -c
-            tar xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP" --strip-components=1 "${tarball%.tar.gz}/sccache"
-            export PATH="$RUNNER_TEMP:$PATH"
-            sccache --start-server
+          mkdir -p dist
+          cp vps-server/target/x86_64-unknown-linux-gnu/release/novel-core-server dist/novel-core-server-linux-x86_64
+          chmod 0755 dist/novel-core-server-linux-x86_64
+          (cd dist && sha256sum novel-core-server-linux-x86_64 > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Upload private build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: before-ef22ff8-server
+          path: |
+            dist/novel-core-server-linux-x86_64
+            dist/SHA256SUMS
+          retention-days: 1
+          if-no-files-found: error
+
+  after-ef22ff8-core:
+    name: after-ef22ff8-core
+    if: github.event.pull_request.number == 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ef22ff8d0e25c28effacf7b4049c94d4011479e3
+          persist-credentials: false
+      - name: Confirm historical source
+        run: |
+          test "$(git rev-parse HEAD)" = "ef22ff8d0e25c28effacf7b4049c94d4011479e3"
+          git rev-parse HEAD:rust/src HEAD:vps-server
+
+          git fetch --no-tags --depth=1 https://github.com/ui70/novel-core.git "$GITHUB_HEAD_COMMIT"
+          git archive FETCH_HEAD scripts .github/workflows | tar -xf -
+
+          git diff --exit-code HEAD -- rust vps-server release.json
+        env:
+          GITHUB_HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
+      - name: Read pinned Rust version
+        id: rust
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        run: |
+          version=$(jq -er '.rust_toolchain | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))' release.json)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Restore the pinned Linux toolchain
+        if: steps.rust.outputs.version != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup/toolchains/${{ steps.rust.outputs.version }}-x86_64-unknown-linux-gnu
+          key: rust-linux-x64-rustfmt-clippy-${{ steps.rust.outputs.version }}
+      - run: python3 scripts/build_core.py setup
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: rust
+          shared-key: checks-checks
+          save-if: 'false'
+      - run: python3 scripts/test_sync_core_release.py
+      - run: python3 scripts/test_build_core.py
+      - run: python3 scripts/test_codemagic.py
+      - name: Identify PR test inputs
+        id: inputs
+        if: github.event_name == 'pull_request'
+        run: |
+          inputs="$RUNNER_TEMP/core-test-inputs"
+          git ls-tree -r HEAD -- .cargo .gitattributes assets rust scripts release.json .github/workflows/build-core.yml > "$inputs"
+          test -s "$inputs"
+          echo "${ImageOS:?} ${ImageVersion:?}" >> "$inputs"
+          digest=$(sha256sum "$inputs")
+          echo "key=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Restore matching PR test executables
+        if: github.event_name == 'pull_request'
+        id: tests
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-state/core-tests
+          key: timing-core-${{ steps.inputs.outputs.key }}
+      - name: Check formatting, run Clippy and test the core
+        env:
+          CORE_TEST_CACHE: ${{ steps.tests.outputs.cache-hit == 'true' && 'restore' || github.event_name == 'pull_request' && 'save' || '' }}
+        run: python3 scripts/build_core.py checks --parallel-tests
+
+  after-ef22ff8-vps:
+    name: after-ef22ff8-vps
+    if: github.event.pull_request.number == 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ef22ff8d0e25c28effacf7b4049c94d4011479e3
+          persist-credentials: false
+      - name: Confirm historical source
+        run: |
+          test "$(git rev-parse HEAD)" = "ef22ff8d0e25c28effacf7b4049c94d4011479e3"
+          git rev-parse HEAD:rust/src HEAD:vps-server
+      - name: Ensure rustfmt and clippy components
+        run: |
+          installed=$(rustup component list --installed)
+          if ! grep -q '^rustfmt-' <<< "$installed" || ! grep -q '^clippy-' <<< "$installed"; then
+            rustup component add rustfmt clippy
           fi
-          cat > "$RUNNER_TEMP/wrapper" <<'WRAP'
+          rustc --version
+          cargo --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: vps-server
+          shared-key: vps-checks-checks
+          save-if: 'false'
+      - name: Check formatting
+        run: rustfmt --config-path rustfmt.toml --check vps-server/src/*.rs vps-server/tests/*.rs
+      - name: Run Clippy and tests
+        run: |
+          # Different target directories avoid Cargo's exclusive build lock.
+          if [[ -d vps-server/target ]]; then
+            cp -a vps-server/target "$RUNNER_TEMP/lint"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/lint"
+          fi
+          cargo clippy --manifest-path vps-server/Cargo.toml --locked --all-targets -- -D warnings &
+          lint=$!
+          unset CARGO_TARGET_DIR
+          cargo test --manifest-path vps-server/Cargo.toml --locked
+          wait "$lint"
+      - name: Validate deploy script syntax
+        run: bash -n deploy/vps/deploy.sh
+
+  after-ef22ff8-linux:
+    name: after-ef22ff8-linux
+    if: github.event.pull_request.number == 20
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ef22ff8d0e25c28effacf7b4049c94d4011479e3
+          persist-credentials: false
+      - name: Confirm historical source
+        run: |
+          test "$(git rev-parse HEAD)" = "ef22ff8d0e25c28effacf7b4049c94d4011479e3"
+          git rev-parse HEAD:rust/src HEAD:vps-server
+      - name: Ensure x86_64-unknown-linux-gnu target
+        run: rustup target add x86_64-unknown-linux-gnu
+      - name: Identify PR build inputs
+        if: github.event_name == 'pull_request'
+        id: inputs
+        run: |
+          inputs="$RUNNER_TEMP/vps-build-inputs"
+          git ls-tree -r HEAD -- .cargo .gitattributes assets rust vps-server .github/workflows/vps-server.yml > "$inputs"
+          test -s "$inputs"
+          {
+            rustc -vV
+            cargo -V
+            echo "${ImageOS:?} ${ImageVersion:?}"
+          } >> "$inputs"
+          digest=$(sha256sum "$inputs")
+          echo "key=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Restore matching PR binary
+        if: github.event_name == 'pull_request'
+        id: binary
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist
+          key: timing-vps-${{ steps.inputs.outputs.key }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: steps.binary.outputs.cache-hit != 'true'
+        with:
+          workspaces: vps-server
+          shared-key: vps-build-linux-x86_64-build-linux
+          save-if: 'false'
+      - name: Build release binary
+        if: steps.binary.outputs.cache-hit != 'true'
+        run: |
+          build=(cargo build --manifest-path vps-server/Cargo.toml --release --locked --target x86_64-unknown-linux-gnu)
+          if [[ "$GITHUB_EVENT_NAME" != pull_request || ! -d vps-server/target ]]; then
+            "${build[@]}"
+            exit 0
+          fi
+
+          # Build all core library formats concurrently with the server's rlib-only dependency.
+          cp -a vps-server/target "$RUNNER_TEMP/core-target"
+          "${build[@]}" -p fqapi_core --target-dir "$RUNNER_TEMP/core-target" &
+          core_pid=$!
+          cat > "$RUNNER_TEMP/server-rustc" <<'SH'
           #!/usr/bin/env bash
           set -eu
-          case "${CARGO_CRATE_NAME:-}" in
-            fqapi_core)
-              echo "profiling $CARGO_CRATE_NAME" >&2
-              opts=()
-              while (( $# )); do
-                if [[ "$1" == --crate-type && ( "$2" == cdylib || "$2" == staticlib ) ]]; then
-                  shift 2
-                else
-                  opts+=("$1")
-                  shift
-                fi
-              done
-              opts+=(-C linker-plugin-lto)
-              set -- "${opts[@]}"
-              ;;
-            vps_server|novel_core_server)
-              echo "profiling $CARGO_CRATE_NAME" >&2
-              ;;
-            *) exec "$@" ;;
-          esac
-          case "$MODE" in
-            phases) RUSTC_BOOTSTRAP="$CARGO_CRATE_NAME" exec "$@" -Ztime-passes ;;
-            sccache) exec sccache "$@" ;;
-            allocator) MALLOC_CONF=background_thread:true,dirty_decay_ms:2000,muzzy_decay_ms:2000 MALLOC_ARENA_MAX=2 exec "$@" ;;
-            *) exec "$@" ;;
-          esac
-          WRAP
-          chmod +x "$RUNNER_TEMP/wrapper"
-          export RUSTC_WRAPPER="$RUNNER_TEMP/wrapper"
-          compile() {
-            cargo build --manifest-path vps-server/Cargo.toml --release --locked --target x86_64-unknown-linux-gnu --timings
-            sha256sum vps-server/target/x86_64-unknown-linux-gnu/release/novel-core-server
-          }
-          if [[ "$MODE" == sccache || "$MODE" == reference ]]; then
-            git fetch --no-tags --depth=1 https://github.com/ui70/novel-core.git 30c3a692c2aef31512d422579c91ce447700669c
-            git show FETCH_HEAD:rust/src/endpoints/video.rs > rust/src/endpoints/video.rs
-            git diff --exit-code FETCH_HEAD -- rust/src vps-server
-            compile
-            if [[ "$MODE" == sccache ]]; then
-              sccache --show-stats
-              sccache --zero-stats
-            fi
-            git show HEAD:rust/src/endpoints/video.rs > rust/src/endpoints/video.rs
-            git diff --exit-code -- rust/src
+          if [[ "${CARGO_CRATE_NAME:-}" == fqapi_core ]]; then
+            echo "Compiling the server dependency from $CARGO_CRATE_NAME" >&2
+            args=()
+            while (( $# )); do
+              if [[ "$1" == --crate-type && ( "$2" == cdylib || "$2" == staticlib ) ]]; then
+                shift 2
+              else
+                args+=("$1")
+                shift
+              fi
+            done
+            exec "${args[@]}" -C linker-plugin-lto
           fi
-          compile
-          if [[ "$MODE" == sccache ]]; then
-            sccache --show-stats
-            sccache --stop-server
+          exec "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/server-rustc"
+          RUSTC_WRAPPER="$RUNNER_TEMP/server-rustc" "${build[@]}"
+          wait "$core_pid"
+      - name: Package binary and SHA256SUMS
+        if: steps.binary.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p dist
+          cp vps-server/target/x86_64-unknown-linux-gnu/release/novel-core-server dist/novel-core-server-linux-x86_64
+          chmod 0755 dist/novel-core-server-linux-x86_64
+          (cd dist && sha256sum novel-core-server-linux-x86_64 > SHA256SUMS)
+      - name: Verify packaged binary
+        run: |
+          cd dist
+          test -x novel-core-server-linux-x86_64
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Upload private build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: after-ef22ff8-server
+          path: |
+            dist/novel-core-server-linux-x86_64
+            dist/SHA256SUMS
+          retention-days: 1
+          if-no-files-found: error
+
+  before-30c3a69-core:
+    name: before-30c3a69-core
+    if: github.event.pull_request.number == 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 30c3a692c2aef31512d422579c91ce447700669c
+          persist-credentials: false
+      - name: Confirm historical source
+        run: |
+          test "$(git rev-parse HEAD)" = "30c3a692c2aef31512d422579c91ce447700669c"
+          git rev-parse HEAD:rust/src HEAD:vps-server
+
+          git fetch --no-tags --depth=1 https://github.com/ui70/novel-core.git "$GITHUB_HEAD_COMMIT"
+
+          git diff --exit-code HEAD -- rust vps-server release.json
+        env:
+          GITHUB_HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
+      - run: python3 scripts/build_core.py setup
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: rust
+          shared-key: checks-checks
+          save-if: 'false'
+      - run: python3 scripts/test_sync_core_release.py
+      - run: python3 scripts/test_build_core.py
+      - run: python3 scripts/test_codemagic.py
+      - run: python3 scripts/build_core.py checks
+
+  before-30c3a69-vps:
+    name: before-30c3a69-vps
+    if: github.event.pull_request.number == 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 30c3a692c2aef31512d422579c91ce447700669c
+          persist-credentials: false
+      - name: Confirm historical source
+        run: |
+          test "$(git rev-parse HEAD)" = "30c3a692c2aef31512d422579c91ce447700669c"
+          git rev-parse HEAD:rust/src HEAD:vps-server
+      - name: Ensure rustfmt and clippy components
+        run: |
+          rustup component add rustfmt clippy
+          rustc --version
+          cargo --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: vps-server
+          shared-key: vps-checks-checks
+          save-if: 'false'
+      - name: Check formatting
+        run: rustfmt --config-path rustfmt.toml --check vps-server/src/*.rs vps-server/tests/*.rs
+      - name: Run clippy
+        run: cargo clippy --manifest-path vps-server/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Run tests
+        run: cargo test --manifest-path vps-server/Cargo.toml --locked
+      - name: Validate deploy script syntax
+        run: bash -n deploy/vps/deploy.sh
+
+  before-30c3a69-linux:
+    name: before-30c3a69-linux
+    if: github.event.pull_request.number == 20
+    needs: before-30c3a69-vps
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 30c3a692c2aef31512d422579c91ce447700669c
+          persist-credentials: false
+      - name: Confirm historical source
+        run: |
+          test "$(git rev-parse HEAD)" = "30c3a692c2aef31512d422579c91ce447700669c"
+          git rev-parse HEAD:rust/src HEAD:vps-server
+      - name: Ensure x86_64-unknown-linux-gnu target
+        run: rustup target add x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: vps-server
+          shared-key: vps-build-linux-x86_64-build-linux
+          save-if: 'false'
+      - name: Build release binary
+        run: >-
+          cargo build
+          --manifest-path vps-server/Cargo.toml
+          --release
+          --locked
+          --target x86_64-unknown-linux-gnu
+      - name: Package binary and SHA256SUMS
+        run: |
+          mkdir -p dist
+          cp vps-server/target/x86_64-unknown-linux-gnu/release/novel-core-server dist/novel-core-server-linux-x86_64
+          chmod 0755 dist/novel-core-server-linux-x86_64
+          (cd dist && sha256sum novel-core-server-linux-x86_64 > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Upload private build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: before-30c3a69-server
+          path: |
+            dist/novel-core-server-linux-x86_64
+            dist/SHA256SUMS
+          retention-days: 1
+          if-no-files-found: error
+
+  after-30c3a69-core:
+    name: after-30c3a69-core
+    if: github.event.pull_request.number == 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 30c3a692c2aef31512d422579c91ce447700669c
+          persist-credentials: false
+      - name: Confirm historical source
+        run: |
+          test "$(git rev-parse HEAD)" = "30c3a692c2aef31512d422579c91ce447700669c"
+          git rev-parse HEAD:rust/src HEAD:vps-server
+
+          git fetch --no-tags --depth=1 https://github.com/ui70/novel-core.git "$GITHUB_HEAD_COMMIT"
+          git archive FETCH_HEAD scripts .github/workflows | tar -xf -
+
+          git diff --exit-code HEAD -- rust vps-server release.json
+        env:
+          GITHUB_HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
+      - name: Read pinned Rust version
+        id: rust
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        run: |
+          version=$(jq -er '.rust_toolchain | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))' release.json)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Restore the pinned Linux toolchain
+        if: steps.rust.outputs.version != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup/toolchains/${{ steps.rust.outputs.version }}-x86_64-unknown-linux-gnu
+          key: rust-linux-x64-rustfmt-clippy-${{ steps.rust.outputs.version }}
+      - run: python3 scripts/build_core.py setup
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: rust
+          shared-key: checks-checks
+          save-if: 'false'
+      - run: python3 scripts/test_sync_core_release.py
+      - run: python3 scripts/test_build_core.py
+      - run: python3 scripts/test_codemagic.py
+      - name: Identify PR test inputs
+        id: inputs
+        if: github.event_name == 'pull_request'
+        run: |
+          inputs="$RUNNER_TEMP/core-test-inputs"
+          git ls-tree -r HEAD -- .cargo .gitattributes assets rust scripts release.json .github/workflows/build-core.yml > "$inputs"
+          test -s "$inputs"
+          echo "${ImageOS:?} ${ImageVersion:?}" >> "$inputs"
+          digest=$(sha256sum "$inputs")
+          echo "key=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Restore matching PR test executables
+        if: github.event_name == 'pull_request'
+        id: tests
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-state/core-tests
+          key: timing-core-${{ steps.inputs.outputs.key }}
+      - name: Check formatting, run Clippy and test the core
+        env:
+          CORE_TEST_CACHE: ${{ steps.tests.outputs.cache-hit == 'true' && 'restore' || github.event_name == 'pull_request' && 'save' || '' }}
+        run: python3 scripts/build_core.py checks --parallel-tests
+
+  after-30c3a69-vps:
+    name: after-30c3a69-vps
+    if: github.event.pull_request.number == 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 30c3a692c2aef31512d422579c91ce447700669c
+          persist-credentials: false
+      - name: Confirm historical source
+        run: |
+          test "$(git rev-parse HEAD)" = "30c3a692c2aef31512d422579c91ce447700669c"
+          git rev-parse HEAD:rust/src HEAD:vps-server
+      - name: Ensure rustfmt and clippy components
+        run: |
+          installed=$(rustup component list --installed)
+          if ! grep -q '^rustfmt-' <<< "$installed" || ! grep -q '^clippy-' <<< "$installed"; then
+            rustup component add rustfmt clippy
           fi
+          rustc --version
+          cargo --version
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: vps-server
+          shared-key: vps-checks-checks
+          save-if: 'false'
+      - name: Check formatting
+        run: rustfmt --config-path rustfmt.toml --check vps-server/src/*.rs vps-server/tests/*.rs
+      - name: Run Clippy and tests
+        run: |
+          # Different target directories avoid Cargo's exclusive build lock.
+          if [[ -d vps-server/target ]]; then
+            cp -a vps-server/target "$RUNNER_TEMP/lint"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/lint"
+          fi
+          cargo clippy --manifest-path vps-server/Cargo.toml --locked --all-targets -- -D warnings &
+          lint=$!
+          unset CARGO_TARGET_DIR
+          cargo test --manifest-path vps-server/Cargo.toml --locked
+          wait "$lint"
+      - name: Validate deploy script syntax
+        run: bash -n deploy/vps/deploy.sh
+
+  after-30c3a69-linux:
+    name: after-30c3a69-linux
+    if: github.event.pull_request.number == 20
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 30c3a692c2aef31512d422579c91ce447700669c
+          persist-credentials: false
+      - name: Confirm historical source
+        run: |
+          test "$(git rev-parse HEAD)" = "30c3a692c2aef31512d422579c91ce447700669c"
+          git rev-parse HEAD:rust/src HEAD:vps-server
+      - name: Ensure x86_64-unknown-linux-gnu target
+        run: rustup target add x86_64-unknown-linux-gnu
+      - name: Identify PR build inputs
+        if: github.event_name == 'pull_request'
+        id: inputs
+        run: |
+          inputs="$RUNNER_TEMP/vps-build-inputs"
+          git ls-tree -r HEAD -- .cargo .gitattributes assets rust vps-server .github/workflows/vps-server.yml > "$inputs"
+          test -s "$inputs"
+          {
+            rustc -vV
+            cargo -V
+            echo "${ImageOS:?} ${ImageVersion:?}"
+          } >> "$inputs"
+          digest=$(sha256sum "$inputs")
+          echo "key=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Restore matching PR binary
+        if: github.event_name == 'pull_request'
+        id: binary
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist
+          key: timing-vps-${{ steps.inputs.outputs.key }}
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: steps.binary.outputs.cache-hit != 'true'
+        with:
+          workspaces: vps-server
+          shared-key: vps-build-linux-x86_64-build-linux
+          save-if: 'false'
+      - name: Build release binary
+        if: steps.binary.outputs.cache-hit != 'true'
+        run: |
+          build=(cargo build --manifest-path vps-server/Cargo.toml --release --locked --target x86_64-unknown-linux-gnu)
+          if [[ "$GITHUB_EVENT_NAME" != pull_request || ! -d vps-server/target ]]; then
+            "${build[@]}"
+            exit 0
+          fi
+
+          # Build all core library formats concurrently with the server's rlib-only dependency.
+          cp -a vps-server/target "$RUNNER_TEMP/core-target"
+          "${build[@]}" -p fqapi_core --target-dir "$RUNNER_TEMP/core-target" &
+          core_pid=$!
+          cat > "$RUNNER_TEMP/server-rustc" <<'SH'
+          #!/usr/bin/env bash
+          set -eu
+          if [[ "${CARGO_CRATE_NAME:-}" == fqapi_core ]]; then
+            echo "Compiling the server dependency from $CARGO_CRATE_NAME" >&2
+            args=()
+            while (( $# )); do
+              if [[ "$1" == --crate-type && ( "$2" == cdylib || "$2" == staticlib ) ]]; then
+                shift 2
+              else
+                args+=("$1")
+                shift
+              fi
+            done
+            exec "${args[@]}" -C linker-plugin-lto
+          fi
+          exec "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/server-rustc"
+          RUSTC_WRAPPER="$RUNNER_TEMP/server-rustc" "${build[@]}"
+          wait "$core_pid"
+      - name: Package binary and SHA256SUMS
+        if: steps.binary.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p dist
+          cp vps-server/target/x86_64-unknown-linux-gnu/release/novel-core-server dist/novel-core-server-linux-x86_64
+          chmod 0755 dist/novel-core-server-linux-x86_64
+          (cd dist && sha256sum novel-core-server-linux-x86_64 > SHA256SUMS)
+      - name: Verify packaged binary
+        run: |
+          cd dist
+          test -x novel-core-server-linux-x86_64
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Upload private build artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: after-30c3a69-server
+          path: |
+            dist/novel-core-server-linux-x86_64
+            dist/SHA256SUMS
+          retention-days: 1
+          if-no-files-found: error
+
+  before-011213b-core:
+    name: before-011213b-core
+    if: github.event.pull_request.number == 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 011213b1f2e2a21671fbd641315566eecb389948
+          persist-credentials: false
+      - name: Confirm historical source
+        run: |
+          test "$(git rev-parse HEAD)" = "011213b1f2e2a21671fbd641315566eecb389948"
+          git rev-parse HEAD:rust/src HEAD:vps-server
+
+          git fetch --no-tags --depth=1 https://github.com/ui70/novel-core.git "$GITHUB_HEAD_COMMIT"
+
+          git diff --exit-code HEAD -- rust vps-server release.json
+        env:
+          GITHUB_HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
+      - run: python3 scripts/build_core.py setup
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: rust
+          shared-key: checks-checks
+          save-if: 'false'
+      - run: python3 scripts/test_sync_core_release.py
+      - run: python3 scripts/test_build_core.py
+      - run: python3 scripts/test_codemagic.py
+      - run: python3 scripts/build_core.py checks
+
+  after-011213b-core:
+    name: after-011213b-core
+    if: github.event.pull_request.number == 20
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 011213b1f2e2a21671fbd641315566eecb389948
+          persist-credentials: false
+      - name: Confirm historical source
+        run: |
+          test "$(git rev-parse HEAD)" = "011213b1f2e2a21671fbd641315566eecb389948"
+          git rev-parse HEAD:rust/src HEAD:vps-server
+
+          git fetch --no-tags --depth=1 https://github.com/ui70/novel-core.git "$GITHUB_HEAD_COMMIT"
+          git archive FETCH_HEAD scripts .github/workflows | tar -xf -
+
+          git diff --exit-code HEAD -- rust vps-server release.json
+        env:
+          GITHUB_HEAD_COMMIT: ${{ github.event.pull_request.head.sha }}
+      - name: Read pinned Rust version
+        id: rust
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        run: |
+          version=$(jq -er '.rust_toolchain | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))' release.json)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Restore the pinned Linux toolchain
+        if: steps.rust.outputs.version != ''
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup/toolchains/${{ steps.rust.outputs.version }}-x86_64-unknown-linux-gnu
+          key: rust-linux-x64-rustfmt-clippy-${{ steps.rust.outputs.version }}
+      - run: python3 scripts/build_core.py setup
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          workspaces: rust
+          shared-key: checks-checks
+          save-if: 'false'
+      - run: python3 scripts/test_sync_core_release.py
+      - run: python3 scripts/test_build_core.py
+      - run: python3 scripts/test_codemagic.py
+      - name: Identify PR test inputs
+        id: inputs
+        if: github.event_name == 'pull_request'
+        run: |
+          inputs="$RUNNER_TEMP/core-test-inputs"
+          git ls-tree -r HEAD -- .cargo .gitattributes assets rust scripts release.json .github/workflows/build-core.yml > "$inputs"
+          test -s "$inputs"
+          echo "${ImageOS:?} ${ImageVersion:?}" >> "$inputs"
+          digest=$(sha256sum "$inputs")
+          echo "key=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Restore matching PR test executables
+        if: github.event_name == 'pull_request'
+        id: tests
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-state/core-tests
+          key: timing-core-${{ steps.inputs.outputs.key }}
+      - name: Check formatting, run Clippy and test the core
+        env:
+          CORE_TEST_CACHE: ${{ steps.tests.outputs.cache-hit == 'true' && 'restore' || github.event_name == 'pull_request' && 'save' || '' }}
+        run: python3 scripts/build_core.py checks --parallel-tests
