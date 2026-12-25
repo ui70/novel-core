@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [original, library, bitcode, native, cgu4, ir, profile]
+        mode: [reference, phases, sccache, allocator]
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
@@ -35,6 +35,14 @@ jobs:
           set -euo pipefail
           lscpu | head -n 18
           rustc -vV
+          if [[ "$MODE" == sccache ]]; then
+            tarball=sccache-v0.23.0-x86_64-unknown-linux-musl.tar.gz
+            curl -fsSL "https://github.com/mozilla/sccache/releases/download/v0.23.0/$tarball" -o "$RUNNER_TEMP/$tarball"
+            echo "14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb  $RUNNER_TEMP/$tarball" | sha256sum -c
+            tar xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP" --strip-components=1 "${tarball%.tar.gz}/sccache"
+            export PATH="$RUNNER_TEMP:$PATH"
+            sccache --start-server
+          fi
           cat > "$RUNNER_TEMP/wrapper" <<'WRAP'
           #!/usr/bin/env bash
           set -eu
@@ -51,82 +59,40 @@ jobs:
                 fi
               done
               opts+=(-C linker-plugin-lto)
-              case "$MODE" in
-                cgu4) opts+=(-C codegen-units=4);;
-                ir) opts+=(-C no-prepopulate-passes);;
-                profile) opts+=(-C llvm-args=-time-passes);;
-              esac
-              exec "${opts[@]}"
+              set -- "${opts[@]}"
               ;;
             vps_server|novel_core_server)
               echo "profiling $CARGO_CRATE_NAME" >&2
-              if [[ "$MODE" == profile ]]; then
-                exec "$@" -C llvm-args=-time-passes
-              fi
               ;;
+            *) exec "$@" ;;
           esac
-          exec "$@"
+          case "$MODE" in
+            phases) RUSTC_BOOTSTRAP="$CARGO_CRATE_NAME" exec "$@" -Ztime-passes ;;
+            sccache) exec sccache "$@" ;;
+            allocator) MALLOC_CONF=background_thread:true,dirty_decay_ms:2000,muzzy_decay_ms:2000 MALLOC_ARENA_MAX=2 exec "$@" ;;
+            *) exec "$@" ;;
+          esac
           WRAP
           chmod +x "$RUNNER_TEMP/wrapper"
-          build=(cargo build --manifest-path vps-server/Cargo.toml --release --locked --target x86_64-unknown-linux-gnu --timings)
-          case "$MODE" in
-            library) build+=(-p fqapi_core);;
-            original) ;;
-            native)
-              sed -i 's/^crate-type = \["cdylib", "staticlib", "rlib"\]$/crate-type = ["rlib"]/' rust/Cargo.toml
-              grep -Fx 'crate-type = ["rlib"]' rust/Cargo.toml
-              ;;
-            *) export RUSTC_WRAPPER="$RUNNER_TEMP/wrapper";;
-          esac
-          "${build[@]}" 2>&1 | tee "$RUNNER_TEMP/compile.log"
-          if [[ "$MODE" != library ]]; then
+          export RUSTC_WRAPPER="$RUNNER_TEMP/wrapper"
+          compile() {
+            cargo build --manifest-path vps-server/Cargo.toml --release --locked --target x86_64-unknown-linux-gnu --timings
             sha256sum vps-server/target/x86_64-unknown-linux-gnu/release/novel-core-server
+          }
+          if [[ "$MODE" == sccache || "$MODE" == reference ]]; then
+            git fetch --no-tags --depth=1 https://github.com/ui70/novel-core.git 30c3a692c2aef31512d422579c91ce447700669c
+            git show FETCH_HEAD:rust/src/endpoints/video.rs > rust/src/endpoints/video.rs
+            git diff --exit-code FETCH_HEAD -- rust/src vps-server
+            compile
+            if [[ "$MODE" == sccache ]]; then
+              sccache --show-stats
+              sccache --zero-stats
+            fi
+            git show HEAD:rust/src/endpoints/video.rs > rust/src/endpoints/video.rs
+            git diff --exit-code -- rust/src
           fi
-          grep -E 'fqapi_core|vps.server|novel.core.server' vps-server/target/cargo-timings/cargo-timing.html | cut -c1-220 | head -15 || true
-  split:
-    if: github.event.pull_request.number == 20
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [lint, tests]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.rustup/toolchains/1.99.1-x86_64-unknown-linux-gnu
-          key: rust-linux-x64-rustfmt-clippy-1.99.1
-      - run: python3 scripts/build_core.py setup
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
-        with:
-          workspaces: rust
-          shared-key: checks-checks
-          save-if: 'false'
-      - name: Check formatting and lint
-        if: matrix.part == 'lint'
-        run: |
-          python3 scripts/test_sync_core_release.py
-          python3 scripts/test_build_core.py
-          python3 scripts/test_codemagic.py
-          PYTHONPATH=scripts python3 -c 'import build_core as b; b.check_format(); b.clippy()'
-      - name: Test without simultaneous lint
-        if: matrix.part == 'tests'
-        run: |
-          PYTHONPATH=scripts python3 - <<'PY'
-          import build_core as b
-          import subprocess
-          from concurrent.futures import ThreadPoolExecutor
-          cmd = ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked"]
-          bins = b.test_binaries(cmd)
-          b.verify_test_targets(bins)
-          slow = {"playback_recovery", "device_pool", "decoder_retry_mixed", "device_pool_no_key"}
-          bins.sort(key=lambda path: b.Path(path).name.rsplit("-", 1)[0] not in slow)
-          with ThreadPoolExecutor(5) as pool:
-              doc = pool.submit(b.run, *cmd, "--doc")
-              list(pool.map(lambda binary: subprocess.run([binary], cwd="rust", check=True), bins))
-              doc.result()
-          PY
+          compile
+          if [[ "$MODE" == sccache ]]; then
+            sccache --show-stats
+            sccache --stop-server
+          fi
