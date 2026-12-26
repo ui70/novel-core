@@ -472,6 +472,29 @@ class BuildCoreStaticValidationTests(unittest.TestCase):
                     build_core.require_ios_group(fixture)
 
 
+class ToolchainCacheTests(unittest.TestCase):
+    def test_only_a_complete_pinned_host_cache_skips_install(self):
+        host = build_core.TARGETS["linux-x86_64"][0]
+        version = build_core.META["rust_toolchain"]
+        components = ["cargo", "rustc", "rust-std", "rustfmt", "clippy"]
+        query = mock.call("rustup", "component", "list", "--installed", "--toolchain", version, capture=True)
+        cases = [("true", None, None), ("false", None, None), ("true", "linux-x86_64", None)]
+        cases.extend(("true", None, name) for name in components)
+        for hit, platform, missing in cases:
+            listing = "\n".join(f"{name}-{host}" for name in components if name != missing)
+            with self.subTest(hit=hit, platform=platform, missing=missing), \
+                    mock.patch.dict(os.environ, CORE_TOOLCHAIN_CACHE_HIT=hit), \
+                    mock.patch.object(build_core, "validate") as validate, \
+                    mock.patch.object(build_core, "run", return_value=listing) as tool:
+                build_core.setup(platform)
+                validate.assert_called_once_with()
+                calls = tool.call_args_list
+                self.assertEqual(query in calls, hit == "true" and not platform)
+                self.assertEqual(any(c.args[:3] == ("rustup", "toolchain", "install") for c in calls),
+                                 hit != "true" or platform is not None or missing is not None)
+                self.assertEqual(calls[-1], mock.call("rustc", "--version", "--verbose"))
+
+
 class ParallelTests(unittest.TestCase):
     TEST = ("cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked")
     CLIPPY = ("cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--locked",
@@ -522,6 +545,7 @@ class ParallelTests(unittest.TestCase):
             cache.mkdir(parents=True)
             binary = cache / "new_suite-def"
             binary.write_bytes(b"test")
+            binary.chmod(0o755)
             build_core.write_json(cache / "binaries.json", {binary.name: sha256(binary)})
             plan = ("new-suite", ["new_suite"])
             with mock.patch.object(build_core, "parallel_test_plan", return_value=plan), \
@@ -533,6 +557,37 @@ class ParallelTests(unittest.TestCase):
                 [mock.call(*self.TEST, "--doc"), mock.call(*self.CLIPPY)],
             )
             execute.assert_called_once_with(["fresh/new_suite-def"], check=True)
+
+    def test_invalid_restore_runs_native_checks_without_executing_cached_files(self):
+        plan = ("new-suite", ["new_suite"])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_core, "ROOT", Path(tmp)), \
+                mock.patch.dict(os.environ, CORE_TEST_CACHE="restore"), \
+                mock.patch.object(build_core, "parallel_test_plan", return_value=plan), \
+                mock.patch.object(subprocess, "run") as execute:
+            cache = Path(tmp) / ".ci-state/core-tests"
+            cache.mkdir(parents=True)
+            manifest = cache / "binaries.json"
+            binary = cache / "new_suite-def"
+            binary.write_bytes(b"corrupt")
+            binary.chmod(0o755)
+            for data in (None, b"{", b"[]", b"{}", b'{"new_suite-missing":"abc"}',
+                         b'{"new_suite-def":"wrong"}', b'{"../new_suite-def":"abc"}'):
+                with self.subTest(data=data), mock.patch.object(build_core, "run") as cargo, \
+                        mock.patch.object(sys, "stderr") as warning:
+                    if data is not None:
+                        manifest.write_bytes(data)
+                    build_core.parallel_tests()
+                    self.assertEqual(cargo.call_args_list, [mock.call(*self.CLIPPY), mock.call(*self.TEST)])
+                    self.assertIn("Ignoring invalid test cache", warning.write.call_args_list[0].args[0])
+            execute.assert_not_called()
+            for failure in (self.CLIPPY, self.TEST):
+                def fail(*args):
+                    if args == failure:
+                        raise subprocess.CalledProcessError(101, args)
+
+                with self.subTest(failure=failure), mock.patch.object(build_core, "run", side_effect=fail), \
+                        mock.patch.object(sys, "stderr"), self.assertRaises(subprocess.CalledProcessError):
+                    build_core.parallel_tests()
 
     def test_stale_restore_runs_all_tests_with_cargo_and_propagates_failure(self):
         plan = ("new-suite", ["fqapi_core", "new_suite"])
@@ -692,6 +747,7 @@ class ParallelTests(unittest.TestCase):
                 mock.patch.dict(os.environ, CORE_TEST_CACHE="save"):
             binary = Path(tmp) / "suite-abc"
             binary.write_bytes(b"rebuilt")
+            binary.chmod(0o755)
             cache = Path(tmp) / ".ci-state/core-tests"
             cache.mkdir(parents=True)
             sibling = cache.parent / "unrelated"
@@ -726,6 +782,7 @@ class ParallelTests(unittest.TestCase):
             binaries = [Path(tmp) / f"fast_check-{suffix}" for suffix in ("abc", "def")]
             for binary in binaries:
                 binary.write_bytes(b"test")
+                binary.chmod(0o755)
             messages = "\n".join(self.artifact(str(binary)) for binary in binaries)
             with mock.patch.object(build_core, "run", return_value=messages):
                 build_core.test_binaries(["cargo", "test"], expected)
@@ -822,11 +879,14 @@ class WorkflowContractTests(unittest.TestCase):
         checks = self.check_steps(jobs)
         gate = self.required_step(checks, "run", command)
         self.assertNotIn("if", gate)
-        self.required_script(checks, "Run Clippy and tests", (
+        self.required_script(checks, "Check formatting, run Clippy and tests", (
+            "rustfmt --config-path rustfmt.toml --check vps-server/src/*.rs vps-server/tests/*.rs &",
+            "fmt=$!",
             "cargo clippy --manifest-path vps-server/Cargo.toml --locked --all-targets -- -D warnings &",
             "lint=$!",
             "cargo test --manifest-path vps-server/Cargo.toml --locked",
             'wait "$lint"',
+            'wait "$fmt"',
         ))
 
         build = jobs["build-linux"]
@@ -874,7 +934,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assert_vps_gates(self.vps_workflow)
 
     def test_vps_checks_and_binary_verification_cannot_be_skipped(self):
-        for name in ("Run Clippy and tests", "Verify packaged binary"):
+        for name in ("Check formatting, run Clippy and tests", "Verify packaged binary"):
             marker = f"      - name: {name}\n"
             self.assertEqual(self.vps_workflow.count(marker), 1)
             for condition in ("if: false", "continue-on-error: true"):
@@ -901,6 +961,7 @@ class WorkflowContractTests(unittest.TestCase):
             (self.vps_workflow, self.assert_vps_gates, (
                 f"        if: {self.FULL_BUILD}",
                 f"        if: {self.PUBLIC_PR}",
+                '          wait "$fmt"',
                 '          wait "$lint"',
                 '          sha256sum "$binary" | cmp - SHA256SUMS',
                 "          sha256sum -c SHA256SUMS",

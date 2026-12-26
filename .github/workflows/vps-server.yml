@@ -55,10 +55,10 @@ jobs:
         with:
           workspaces: vps-server
           key: vps-checks
-      - name: Check formatting
-        run: rustfmt --config-path rustfmt.toml --check vps-server/src/*.rs vps-server/tests/*.rs
-      - name: Run Clippy and tests
+      - name: Check formatting, run Clippy and tests
         run: |
+          rustfmt --config-path rustfmt.toml --check vps-server/src/*.rs vps-server/tests/*.rs &
+          fmt=$!
           # Different target directories avoid Cargo's exclusive build lock.
           if [[ -d vps-server/target ]]; then
             cp -a vps-server/target "$RUNNER_TEMP/lint"
@@ -69,6 +69,7 @@ jobs:
           unset CARGO_TARGET_DIR
           cargo test --manifest-path vps-server/Cargo.toml --locked
           wait "$lint"
+          wait "$fmt"
       - name: Validate deploy script syntax
         run: bash -n deploy/vps/deploy.sh
 

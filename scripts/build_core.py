@@ -267,6 +267,19 @@ def validate():
         raise ValueError(f"Only the exact current App tag {TAG} may publish")
 
 
+def cached_linux_toolchain_ready():
+    if os.environ.get("CORE_TOOLCHAIN_CACHE_HIT") != "true":
+        return False
+    # Avoid a network sync only when rustup recognizes the complete pinned host toolchain.
+    try:
+        installed = run("rustup", "component", "list", "--installed", "--toolchain",
+                        META["rust_toolchain"], capture=True).splitlines()
+    except subprocess.CalledProcessError:
+        return False
+    host = TARGETS["linux-x86_64"][0]
+    return all(f"{name}-{host}" in installed for name in ("cargo", "rustc", "rust-std", "rustfmt", "clippy"))
+
+
 def setup(platform):
     validate()
     if platform and platform.startswith("ios-"):
@@ -277,7 +290,8 @@ def setup(platform):
         args += ["--target", TARGETS[platform][0]]
     if platform and platform.startswith("ios-"):
         args += ["--component", "llvm-tools-preview"]
-    run(*args)
+    if platform or not cached_linux_toolchain_ready():
+        run(*args)
     run("rustc", "--version", "--verbose")
 
 
@@ -372,11 +386,16 @@ def test_binaries(test, expected):
     manifest = cache / "binaries.json"
     mode = os.environ.get("CORE_TEST_CACHE")
     if mode == "restore":
+        if cache.parent.is_symlink() or cache.is_symlink() or manifest.is_symlink():
+            raise ValueError("Unexpected symlink in the test cache")
         records = json.loads(manifest.read_text(encoding="utf-8"))
+        if not isinstance(records, dict):
+            raise ValueError("Invalid test cache manifest")
         binaries = []
         for name, checksum in records.items():
             binary = cache / name
-            if Path(name).name != name or digest(binary) != checksum:
+            if (Path(name).name != name or binary.is_symlink() or not binary.is_file()
+                    or not os.access(binary, os.X_OK) or digest(binary) != checksum):
                 raise ValueError(f"Invalid cached test executable: {name}")
             binaries.append(str(binary))
         verify_test_targets(binaries, expected)
@@ -418,7 +437,16 @@ def parallel_tests():
         run(*test)
         return
     integration, expected = plan
-    binaries = test_binaries(test, expected)
+    try:
+        binaries = test_binaries(test, expected)
+    except (OSError, ValueError) as error:
+        if os.environ.get("CORE_TEST_CACHE") != "restore":
+            raise
+        # No cached harness has run. Use Cargo's complete suite, including doctests.
+        print(f"Ignoring invalid test cache ({error}). Running cargo test.", file=sys.stderr)
+        clippy()
+        run(*test)
+        return
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as pool:
         manifest = Path(tmp) / "tests.json"
         write_json(manifest, binaries)
