@@ -2,6 +2,11 @@ name: Validate iDroid archives in novel-sound +224
 
 on:
   workflow_dispatch:
+    inputs:
+      simulator_only:
+        description: 'Run only the simulator after validating the device IPA'
+        type: boolean
+        default: false
 
 permissions:
   actions: read
@@ -15,11 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: device
-            rust: aarch64-apple-ios
-          - target: simulator
-            rust: aarch64-apple-ios-sim
+        target: ${{ fromJSON(inputs.simulator_only && '["simulator"]' || '["device","simulator"]') }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
       FQAPP_BUILD_CHANNEL: ci
@@ -45,7 +46,7 @@ jobs:
         run: |
           test "$(uname -m)" = arm64
           xcodebuild -version
-          python3 .github/experiments/check_ios_app.py prepare
+          python3 .github/experiments/check_ios_app.py prepare ${{ matrix.target }}
           git -C app diff --stat
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
@@ -57,8 +58,9 @@ jobs:
         run: |
           flutter config --no-enable-swift-package-manager
           flutter pub get --enforce-lockfile
-          rustup target add ${{ matrix.rust }}
+          rustup target add ${{ matrix.target == 'device' && 'aarch64-apple-ios' || 'aarch64-apple-ios-sim' }}
       - name: Build using the App's iOS script
+        id: build
         working-directory: app
         run: bash scripts/build_ios.sh ${{ matrix.target }}
       - name: Verify all staged slices, the link map and the App's core symbols
@@ -80,7 +82,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Launch the App in a fresh iOS simulator and verify local Rust health
-        if: matrix.target == 'simulator'
+        if: ${{ !cancelled() && matrix.target == 'simulator' && steps.build.outcome == 'success' }}
         run: python3 -u .github/experiments/run_ios_app.py
       - name: Upload only the verification results and simulator screenshot
         if: always()

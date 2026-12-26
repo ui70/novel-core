@@ -21,7 +21,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def prepare():
+def prepare(build_target):
     archive = Path("candidate.zip")
     if digest(archive.read_bytes()) != ZIP_SHA:
         raise ValueError("Expected the original artifact from run 51965960335")
@@ -45,9 +45,19 @@ def prepare():
         path.write_bytes(data)
     script.write_text(checks, encoding="utf-8")
     EVIDENCE.mkdir(exist_ok=True)
-    with (APP / "ios/Flutter/Core.xcconfig").open("a", encoding="utf-8") as config:
-        config.write("\nLD_GENERATE_MAP_FILE = YES\n")
-        config.write("LD_MAP_FILE_PATH = $(SRCROOT)/../../evidence/$(PLATFORM_NAME)-$(CURRENT_ARCH).map\n")
+    config = APP / "ios/Flutter/Core.xcconfig"
+    map_path = "$(SRCROOT)/../../evidence/$(PLATFORM_NAME)-$(CURRENT_ARCH).map"
+    if build_target == "simulator":
+        # A Debug build may also link a launcher stub. Ask for the map on the
+        # same linker command that force-loads the core, keeping the debug dylib.
+        flags = config.read_text(encoding="utf-8")
+        load_core = "-force_load $(FQAPI_CORE_LIBRARY)"
+        if flags.count(load_core) != 1:
+            raise ValueError("Expected a single App core linker input")
+        config.write_text(flags.replace(load_core, f"{load_core} -Wl,-map,{map_path}"), encoding="utf-8")
+    else:
+        with config.open("a", encoding="utf-8") as output:
+            output.write(f"\nLD_GENERATE_MAP_FILE = YES\nLD_MAP_FILE_PATH = {map_path}\n")
 
 
 def verify(target):
@@ -64,21 +74,32 @@ def verify(target):
         if digest(thin.read_bytes()) != ARCHIVES[f"ios-sim-{arch}"]:
             raise ValueError(f"Simulator slice {arch} changed")
 
-    link_map = (EVIDENCE / f"{sdk}-arm64.map").read_text(errors="replace")
-    linked = [line.strip() for line in link_map.splitlines()
-              if f"/{sdk}/libfqapi_core.a" in line]
-    if not linked:
-        raise ValueError("No iDroid core objects in the App link map")
-
     bundle = APP / "build/ios" / sdk / "Runner.app"
     binaries = [bundle / "Runner"]
     if (bundle / "Runner.debug.dylib").exists():
         binaries.append(bundle / "Runner.debug.dylib")
     required = {"_frb_get_rust_content_hash", "_frb_init_frb_dart_api_dl", "_fq_desktop_media_open"}
-    output = subprocess.check_output(["xcrun", "nm", "-arch", "arm64", "-gU", *binaries], text=True)
-    missing = required.difference(output.split())
-    if missing:
-        raise ValueError(f"Missing core symbols: {missing}")
+    exports = {}
+    for binary in binaries:
+        output = subprocess.check_output(["xcrun", "nm", "-arch", "arm64", "-gU", binary], text=True)
+        exports[binary.name] = sorted(required.intersection(output.split()))
+
+    maps = {}
+    linked = []
+    for path in EVIDENCE.glob("*.map"):
+        lines = path.read_text(errors="replace").splitlines()
+        headers = [line for line in lines if line.startswith(("# Path:", "# Arch:"))]
+        objects = [line.strip() for line in lines if "libfqapi_core.a" in line]
+        maps[path.name] = {"headers": headers, "sample": objects[:2]}
+        if "# Arch: arm64" in headers:
+            linked.extend(line for line in objects if f"/{sdk}/libfqapi_core.a" in line)
+    details = json.dumps({"symbols": exports, "maps": maps}, indent=2)
+    print(details, flush=True)
+    (EVIDENCE / f"{target}-diagnostics.json").write_text(details + "\n")
+    if not linked:
+        raise ValueError("No iDroid core objects in the arm64 App link map")
+    if not any(set(symbols) == required for symbols in exports.values()):
+        raise ValueError("No App binary exports all of the required core symbols")
     result = {
         "sdk": sdk, "arch": "arm64", "source_artifact": 17919527682,
         "app_commit": subprocess.check_output(["git", "-C", APP, "rev-parse", "HEAD"], text=True).strip(),
@@ -93,6 +114,6 @@ def verify(target):
 
 if __name__ == "__main__":
     if sys.argv[1] == "prepare":
-        prepare()
+        prepare(sys.argv[2])
     else:
         verify(sys.argv[1])
