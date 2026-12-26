@@ -343,7 +343,17 @@ def test_cache_key():
     if not tree or not os.environ.get("ImageOS") or not os.environ.get("ImageVersion"):
         raise ValueError("Missing test cache inputs or runner image version")
     image = f"{os.environ['ImageOS']} {os.environ['ImageVersion']}\n"
-    key = hashlib.sha256(tree + image.encode()).hexdigest()
+    # Cargo accepts compiler and profile overrides outside the checked-in tree.
+    compiler_env = {
+        name: value for name, value in os.environ.items()
+        if name in {"RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS",
+                    "CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"}
+        or name.startswith("CARGO_PROFILE_")
+        or re.fullmatch(r"(CARGO_BUILD_)?RUSTC(_WRAPPER|_WORKSPACE_WRAPPER)?", name)
+        or re.fullmatch(r"CARGO_TARGET_.*_(RUSTFLAGS|LINKER)", name)
+    }
+    inputs = tree + image.encode() + json.dumps(compiler_env, sort_keys=True).encode()
+    key = hashlib.sha256(inputs).hexdigest()
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write(f"key={key}\n")
 
@@ -420,6 +430,11 @@ def parallel_tests():
         run(*test, "--doc")
         clippy()
         harnesses.result()
+        if os.environ.get("CORE_TEST_CACHE") == "restore" and manifest.with_suffix(".stale").is_file():
+            # No harness ran. Let Cargo rebuild and run all test targets, excluding
+            # the doctests already run above.
+            run(*test, "--tests")
+            return
         if not manifest.with_suffix(".done").is_file():
             raise ValueError("Cargo did not complete the parallel test runner")
 

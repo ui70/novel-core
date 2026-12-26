@@ -534,6 +534,39 @@ class ParallelTests(unittest.TestCase):
             )
             execute.assert_called_once_with(["fresh/new_suite-def"], check=True)
 
+    def test_stale_restore_runs_all_tests_with_cargo_and_propagates_failure(self):
+        plan = ("new-suite", ["fqapi_core", "new_suite"])
+        with mock.patch.dict(os.environ, CORE_TEST_CACHE="restore"), \
+                mock.patch.object(build_core, "parallel_test_plan", return_value=plan), \
+                mock.patch.object(build_core, "test_binaries", return_value=["fqapi_core-old", "new_suite-old"]), \
+                mock.patch.object(subprocess, "run") as execute:
+            with mock.patch.object(build_core, "run", side_effect=self.cargo) as cargo:
+                build_core.parallel_tests()
+            self.assertCountEqual(cargo.call_args_list, [
+                mock.call(*self.TEST, "--test", "new-suite", "--config", mock.ANY),
+                mock.call(*self.TEST, "--doc"), mock.call(*self.CLIPPY),
+                mock.call(*self.TEST, "--tests"),
+            ])
+
+            def fail(*args, **kwargs):
+                if "--tests" in args:
+                    raise subprocess.CalledProcessError(101, args)
+                return self.cargo(*args, **kwargs)
+
+            with mock.patch.object(build_core, "run", side_effect=fail), \
+                    self.assertRaises(subprocess.CalledProcessError):
+                build_core.parallel_tests()
+            execute.assert_not_called()
+
+    def test_uncached_runner_rejects_unknown_executable(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, CORE_TEST_CACHE="save"), \
+                mock.patch.object(subprocess, "run") as execute:
+            manifest = Path(tmp) / "tests.json"
+            build_core.write_json(manifest, ["new_suite-old"])
+            with self.assertRaisesRegex(ValueError, "unexpected test executable"):
+                run_core_tests.main(manifest, "fresh/new_suite-def")
+            execute.assert_not_called()
+
     def test_fails_on_missing_harness_or_runner(self):
         with mock.patch.object(build_core, "parallel_test_plan", return_value=("suite", ["suite"])):
             for artifact, error in ((None, "mismatch"), ("suite-abc", "did not complete")):
@@ -605,6 +638,33 @@ class ParallelTests(unittest.TestCase):
                 build_core.parallel_tests()
                 self.assertEqual(cargo.call_args_list[1:], [mock.call(*self.CLIPPY), mock.call(*self.TEST)])
 
+    def test_cache_key_tracks_compiler_inputs_only_and_is_order_independent(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(build_core, "parallel_test_plan", return_value=("suite", ["suite"])), \
+                mock.patch.object(subprocess, "check_output", return_value=b"tree\n"):
+            output = Path(tmp) / "key"
+
+            def key(**env):
+                output.write_bytes(b"")
+                with mock.patch.dict(os.environ, clear=True, GITHUB_OUTPUT=str(output),
+                                     ImageOS="ubuntu24", ImageVersion="1", **env):
+                    build_core.test_cache_key()
+                value = output.read_text(encoding="utf-8")
+                self.assertRegex(value, r"\Akey=[0-9a-f]{64}\n\Z")
+                return value
+
+            default = key()
+            self.assertEqual(default, key(GITHUB_RUN_ATTEMPT="2"))
+            for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS",
+                         "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+                         "CARGO_PROFILE_TEST_OPT_LEVEL", "RUSTC_WORKSPACE_WRAPPER",
+                         "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_INCREMENTAL"):
+                with self.subTest(name=name):
+                    self.assertNotEqual(default, key(**{name: "one"}))
+                    self.assertNotEqual(key(**{name: "one"}), key(**{name: "two"}))
+            self.assertEqual(key(RUSTFLAGS="one", RUSTC="two"), key(RUSTC="two", RUSTFLAGS="one"))
+            self.assertNotEqual(key(RUSTFLAGS="one"), key(CARGO_ENCODED_RUSTFLAGS="one"))
+
     def test_cache_key_skips_feature_gated_tests_only(self):
         suite = {"name": "suite", "kind": ["test"], "test": True}
         target = {"name": "optional", "kind": ["test"], "test": True, "required-features": ["live"]}
@@ -616,11 +676,12 @@ class ParallelTests(unittest.TestCase):
                 target["test"] = is_test
                 metadata = json.dumps({"packages": [{"targets": [suite, target]}]})
                 with self.subTest(test=is_test), \
-                        mock.patch.dict(os.environ, GITHUB_OUTPUT=str(output), ImageOS="ubuntu24", ImageVersion="1"), \
+                        mock.patch.dict(os.environ, clear=True, GITHUB_OUTPUT=str(output),
+                                        ImageOS="ubuntu24", ImageVersion="1"), \
                         mock.patch.object(build_core, "run", return_value=metadata), \
                         mock.patch.object(subprocess, "check_output", return_value=b"tree\n"):
                     build_core.main(["test-cache-key"])
-                    expected = "" if is_test else "key=" + hashlib.sha256(b"tree\nubuntu24 1\n").hexdigest() + "\n"
+                    expected = "" if is_test else "key=" + hashlib.sha256(b"tree\nubuntu24 1\n{}").hexdigest() + "\n"
                     self.assertEqual(output.read_text(encoding="utf-8"), expected)
 
     def test_cache_save_replaces_partial_extraction(self):
