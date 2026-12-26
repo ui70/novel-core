@@ -2,6 +2,7 @@
 """Build and publish this repository's versioned native core libraries."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -266,6 +267,19 @@ def validate():
         raise ValueError(f"Only the exact current App tag {TAG} may publish")
 
 
+def cached_linux_toolchain_ready():
+    if os.environ.get("CORE_TOOLCHAIN_CACHE_HIT") != "true":
+        return False
+    # Avoid a network sync only when rustup recognizes the complete pinned host toolchain.
+    try:
+        installed = run("rustup", "component", "list", "--installed", "--toolchain",
+                        META["rust_toolchain"], capture=True).splitlines()
+    except subprocess.CalledProcessError:
+        return False
+    host = TARGETS["linux-x86_64"][0]
+    return all(f"{name}-{host}" in installed for name in ("cargo", "rustc", "rust-std", "rustfmt", "clippy"))
+
+
 def setup(platform):
     validate()
     if platform and platform.startswith("ios-"):
@@ -276,7 +290,8 @@ def setup(platform):
         args += ["--target", TARGETS[platform][0]]
     if platform and platform.startswith("ios-"):
         args += ["--component", "llvm-tools-preview"]
-    run(*args)
+    if platform or not cached_linux_toolchain_ready():
+        run(*args)
     run("rustc", "--version", "--verbose")
 
 
@@ -291,11 +306,182 @@ def check_format():
     run("rustfmt", "--config-path", "rustfmt.toml", "--config", "skip_children=true", "--check", *files)
 
 
-def checks():
+def custom_test_runner():
+    if "CARGO_BUILD_TARGET" in os.environ or any(
+        re.fullmatch(r"CARGO_TARGET_.*_RUNNER", key) for key in os.environ
+    ):
+        return True
+    # Cargo searches from the invocation directory, not the manifest directory.
+    home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+    for directory in [*(path / ".cargo" for path in (ROOT, *ROOT.parents)), home]:
+        for name in ("config", "config.toml"):
+            path = directory / name
+            if not path.is_file():
+                continue
+            config = tomllib.loads(path.read_text(encoding="utf-8"))
+            if "include" in config or "target" in config.get("build", {}) or any(
+                "runner" in target for target in config.get("target", {}).values()
+            ):
+                return True
+    return False
+
+
+def parallel_test_plan():
+    """Only share a Cargo runner across ordinary tests of one library package."""
+    metadata = json.loads(run(
+        "cargo", "metadata", "--manifest-path", "rust/Cargo.toml", "--locked",
+        "--no-deps", "--format-version", "1", capture=True,
+    ))
+    if len(metadata["packages"]) != 1 or custom_test_runner():
+        return None
+    targets = metadata["packages"][0]["targets"]
+    # Binaries, build scripts and feature selection can require additional outputs
+    # or cause Cargo to skip targets listed by metadata.
+    if any(set(t["kind"]) - {"lib", "rlib", "staticlib", "cdylib", "test"} for t in targets):
+        return None
+    tests = [t for t in targets if t["test"]]
+    integration = next((t for t in tests if t["kind"] == ["test"]), None)
+    if not integration or any(t.get("required-features") for t in tests):
+        return None
+    return integration["name"], sorted(t["name"].replace("-", "_") for t in tests)
+
+
+def test_cache_key():
+    if parallel_test_plan() is None:
+        print("Using native cargo test without executable caching")
+        return
+    tree = subprocess.check_output([
+        "git", "ls-tree", "-r", "HEAD", "--", ".cargo", ".gitattributes", "assets",
+        "rust", "scripts", "release.json", ".github/workflows/build-core.yml",
+    ])
+    if not tree or not os.environ.get("ImageOS") or not os.environ.get("ImageVersion"):
+        raise ValueError("Missing test cache inputs or runner image version")
+    image = f"{os.environ['ImageOS']} {os.environ['ImageVersion']}\n"
+    # Cargo accepts compiler and profile overrides outside the checked-in tree.
+    compiler_env = {
+        name: value for name, value in os.environ.items()
+        if name in {"RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS",
+                    "CARGO_INCREMENTAL", "CARGO_BUILD_INCREMENTAL"}
+        or name.startswith("CARGO_PROFILE_")
+        or re.fullmatch(r"(CARGO_BUILD_)?RUSTC(_WRAPPER|_WORKSPACE_WRAPPER)?", name)
+        or re.fullmatch(r"CARGO_TARGET_.*_(RUSTFLAGS|LINKER)", name)
+    }
+    # Tests using env!("CARGO_MANIFEST_DIR") embed the absolute checkout path.
+    inputs = tree + image.encode() + os.fsencode(ROOT) + b"\0"
+    inputs += json.dumps(compiler_env, sort_keys=True).encode()
+    key = hashlib.sha256(inputs).hexdigest()
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+        output.write(f"key={key}\n")
+
+
+def verify_test_targets(binaries, expected):
+    actual = sorted(Path(binary).name.rsplit("-", 1)[0] for binary in binaries)
+    if not expected or actual != expected:
+        raise ValueError(f"Test executable mismatch: expected {expected}, found {actual}")
+
+
+def test_binaries(test, expected):
+    """Return the complete set of runnable harnesses."""
+    cache = ROOT / ".ci-state/core-tests"
+    manifest = cache / "binaries.json"
+    mode = os.environ.get("CORE_TEST_CACHE")
+    if mode == "restore":
+        if cache.parent.is_symlink() or cache.is_symlink() or manifest.is_symlink():
+            raise ValueError("Unexpected symlink in the test cache")
+        records = json.loads(manifest.read_text(encoding="utf-8"))
+        if not isinstance(records, dict):
+            raise ValueError("Invalid test cache manifest")
+        binaries = []
+        for name, checksum in records.items():
+            binary = cache / name
+            if (Path(name).name != name or binary.is_symlink() or not binary.is_file()
+                    or not os.access(binary, os.X_OK) or digest(binary) != checksum):
+                raise ValueError(f"Invalid cached test executable: {name}")
+            binaries.append(str(binary))
+        verify_test_targets(binaries, expected)
+        return binaries
+
+    messages = run(*test, "--no-run", "--message-format=json-render-diagnostics", capture=True)
+    binaries = []
+    for line in messages.splitlines():
+        item = json.loads(line)
+        if item["reason"] == "compiler-artifact" and item["profile"]["test"] and item["executable"]:
+            binaries.append(item["executable"])
+    verify_test_targets(binaries, expected)
+    if mode == "save":
+        # A failed cache extraction can leave partial binaries and an old manifest.
+        if cache.parent.is_symlink():
+            raise ValueError(f"Refusing to clear test cache through a symlink: {cache.parent}")
+        if cache.is_symlink() or cache.is_file():
+            cache.unlink()
+        elif cache.is_dir():
+            shutil.rmtree(cache)
+        cache.mkdir(parents=True)
+        records = {}
+        for binary in binaries:
+            name = Path(binary).name
+            if name in records:
+                raise ValueError(f"Duplicate test binary: {name}")
+            os.link(binary, cache / name)
+            records[name] = digest(Path(binary))
+        write_json(manifest, records)
+    return binaries
+
+
+def parallel_tests():
+    """Run the harnesses under Cargo so they inherit its working directory and environment."""
+    test = ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked"]
+    plan = parallel_test_plan()
+    if plan is None:
+        clippy()
+        run(*test)
+        return
+    integration, expected = plan
+    try:
+        binaries = test_binaries(test, expected)
+    except (OSError, ValueError) as error:
+        if os.environ.get("CORE_TEST_CACHE") != "restore":
+            raise
+        # No cached harness has run. Use Cargo's complete suite, including doctests.
+        print(f"Ignoring invalid test cache ({error}). Running cargo test.", file=sys.stderr)
+        clippy()
+        run(*test)
+        return
+    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as pool:
+        manifest = Path(tmp) / "tests.json"
+        write_json(manifest, binaries)
+        runner = [sys.executable, str(Path(__file__).with_name("run_core_tests.py")), str(manifest)]
+        # Both test commands need the same library. Let Cargo share that build,
+        # then lint while the harnesses run with the build lock released.
+        harnesses = pool.submit(
+            run, *test, "--test", integration, "--config",
+            "target.'cfg(all())'.runner=" + json.dumps(runner, ensure_ascii=False),
+        )
+        run(*test, "--doc")
+        clippy()
+        harnesses.result()
+        if os.environ.get("CORE_TEST_CACHE") == "restore" and manifest.with_suffix(".stale").is_file():
+            # No harness ran. Let Cargo rebuild and run all test targets, excluding
+            # the doctests already run above.
+            run(*test, "--tests")
+            return
+        if not manifest.with_suffix(".done").is_file():
+            raise ValueError("Cargo did not complete the parallel test runner")
+
+
+def clippy():
+    run("cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--locked",
+        "--all-targets", "--", "-D", "warnings")
+
+
+def checks(parallel=False):
     validate()
     check_format()
-    run("cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--locked", "--all-targets", "--", "-D", "warnings")
-    run("cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked")
+    if parallel:
+        parallel_tests()
+    else:
+        clippy()
+        run("cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked")
 
 
 def build(platform):
@@ -687,11 +873,12 @@ def main(argv=None):
     parser.add_argument(
         "command",
         choices=[
-            "validate", "setup", "checks", "build", "verify-ios-static",
+            "validate", "setup", "checks", "test-cache-key", "build", "verify-ios-static",
             "verify-ios", "assemble", "publish",
         ],
     )
     parser.add_argument("--platform", choices=TARGETS)
+    parser.add_argument("--parallel-tests", action="store_true", help="Run core test binaries concurrently")
     parser.add_argument("--shell", help="Read-only novel-sound source tree supplying the real FRB Dart bindings")
     parser.add_argument("--device", help="iOS device ID, or auto to boot an existing matching simulator")
     parser.add_argument("--team", help="Apple development team ID for signing the physical-device host")
@@ -713,6 +900,10 @@ def main(argv=None):
         if args.command == "build" and not args.platform:
             parser.error("build requires --platform")
         globals()[args.command](args.platform)
+    elif args.command == "checks":
+        checks(parallel=args.parallel_tests)
+    elif args.command == "test-cache-key":
+        test_cache_key()
     elif args.command == "assemble":
         assemble(args.require_ios_runtime)
     else:
