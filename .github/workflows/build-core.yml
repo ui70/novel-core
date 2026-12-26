@@ -88,25 +88,32 @@ jobs:
           PYTHONPATH: ${{ runner.temp }}/workflow-deps
       - run: python3 scripts/test_verify_idroid.py
       - run: python3 scripts/test_codemagic.py
-      - name: Identify PR test inputs
+        env:
+          PYTHONPATH: ${{ runner.temp }}/workflow-deps
+      - name: Identify test build inputs
         id: inputs
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         run: python3 scripts/build_core.py test-cache-key
-      - name: Restore matching PR test executables
+      - name: Restore test executables on PRs or seed the cache from main
         if: steps.inputs.outputs.key != ''
         id: tests
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ci-state/core-tests
-          key: core-tests-pr-${{ steps.inputs.outputs.key }}
+          key: core-tests-v2-${{ steps.inputs.outputs.key }}
+          # Main always compiles from source. Only upload after a successful miss.
+          lookup-only: ${{ github.event_name == 'push' }}
       - name: Check formatting, run Clippy and test the core
         env:
-          CORE_TEST_CACHE: ${{ steps.tests.outputs.cache-hit == 'true' && 'restore' || steps.inputs.outputs.key != '' && 'save' || '' }}
+          CORE_TEST_CACHE: >-
+            ${{ github.event_name == 'pull_request' && steps.tests.outputs.cache-hit == 'true' && 'restore' ||
+            steps.inputs.outputs.key != '' && steps.tests.outputs.cache-hit != 'true' && 'save' || '' }}
         run: python3 scripts/build_core.py checks --parallel-tests
 
   build:
     name: Build ${{ matrix.platform }}
-    needs: checks
+    # Each target validates the release metadata during setup. Let runners
+    # queue alongside Rust checks, then join both gates before assembly.
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.validate_release)
@@ -149,7 +156,6 @@ jobs:
           retention-days: 14
 
   ios:
-    needs: checks
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.validate_release)
@@ -159,7 +165,7 @@ jobs:
 
   assemble:
     name: Validate iOS static checks and Release assembly
-    needs: [build, ios]
+    needs: [checks, build, ios]
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.validate_release)

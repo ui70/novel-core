@@ -7,8 +7,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+from threading import Barrier
 import unittest
 from unittest import mock
+
+import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -105,6 +108,40 @@ class CodemagicWorkflowContractTests(unittest.TestCase):
         ):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, self.workflow)
+
+    def assert_bootstrap_before_build(self, source):
+        workflows = yaml.safe_load(source)["workflows"]
+        for name in ("core-validation", "core-release"):
+            steps = workflows[name]["scripts"]
+            positions = []
+            for command in ("bootstrap", "build"):
+                expected = f"python3 scripts/run_codemagic.py {command}"
+                matches = [i for i, step in enumerate(steps) if step.get("script") == expected]
+                self.assertEqual(len(matches), 1, (name, command))
+                step = steps[matches[0]]
+                self.assertNotIn("when", step)
+                self.assertFalse(step.get("ignore_failure", False))
+                positions.append(matches[0])
+            self.assertLess(*positions, name)
+
+    def test_both_workflows_bootstrap_before_build(self):
+        self.assert_bootstrap_before_build(self.workflow)
+
+    def test_rejects_inactive_duplicate_or_late_bootstrap(self):
+        bootstrap = (
+            "      - name: Bootstrap Rust and cross-compile tools\n"
+            "        script: python3 scripts/run_codemagic.py bootstrap\n"
+        )
+        commented = "".join("      # " + line.lstrip() for line in bootstrap.splitlines(True))
+        for name in ("core-validation", "core-release"):
+            start = self.workflow.index(f"  {name}:\n")
+            prefix, job = self.workflow[:start], self.workflow[start:]
+            for replacement in (commented, bootstrap * 2, bootstrap + "        ignore_failure: true\n"):
+                with self.subTest(name=name, replacement=replacement), self.assertRaises(AssertionError):
+                    self.assert_bootstrap_before_build(prefix + job.replace(bootstrap, replacement, 1))
+            with self.subTest(name=name, order="late"), self.assertRaises(AssertionError):
+                late = job.replace(bootstrap, "", 1).replace("    artifacts:", bootstrap + "    artifacts:", 1)
+                self.assert_bootstrap_before_build(prefix + late)
 
     def test_validation_builds_all_platforms_without_publish_credentials(self):
         self.assertNotIn("groups:", self.validation)
@@ -261,6 +298,65 @@ class CrossBuildContractTests(unittest.TestCase):
 
 
 class CodemagicRunnerTests(unittest.TestCase):
+    def test_installs_overlap_and_verify_all_targets_once(self):
+        ready = Barrier(3, timeout=10)
+        with (
+            mock.patch.object(run_codemagic, "assert_free_machine", return_value="Apple M2"),
+            mock.patch.object(run_codemagic, "download_rustup", side_effect=ready.wait),
+            mock.patch.object(run_codemagic, "ensure_llvm", side_effect=ready.wait),
+            mock.patch.object(run_codemagic, "ensure_python_tools", side_effect=ready.wait),
+            mock.patch.object(run_codemagic, "run") as run,
+            mock.patch.object(run_codemagic, "verify_bootstrap_toolchain") as verify,
+        ):
+            result = run_codemagic.bootstrap()
+        run.assert_called_once()
+        args = run.call_args.args[0]
+        self.assertEqual(args[:4], ["rustup", "toolchain", "install", build_core.META["rust_toolchain"]])
+        targets = [args[i + 1] for i, arg in enumerate(args) if arg == "--target"]
+        self.assertCountEqual(targets, [build_core.TARGETS[k][0] for k in run_codemagic.PLATFORMS])
+        self.assertIn("llvm-tools-preview", args)
+        verify.assert_called_once_with(run_codemagic.tool_env(), targets)
+        self.assertEqual(result, {"machine": "Apple M2", "tools": verify.return_value})
+
+    def test_installer_failure_stops_bootstrap_before_verification(self):
+        for failed in range(3):
+            with (
+                self.subTest(failed=failed),
+                mock.patch.object(run_codemagic, "assert_free_machine"),
+                mock.patch.object(run_codemagic, "install_rust") as rust,
+                mock.patch.object(run_codemagic, "ensure_llvm") as llvm,
+                mock.patch.object(run_codemagic, "ensure_python_tools") as python,
+                mock.patch.object(run_codemagic, "verify_bootstrap_toolchain") as verify,
+            ):
+                (rust, llvm, python)[failed].side_effect = RuntimeError("install failed")
+                with self.assertRaisesRegex(RuntimeError, "install failed"):
+                    run_codemagic.bootstrap()
+                verify.assert_not_called()
+
+    def test_build_reuses_toolchain_and_keeps_all_validation(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(run_codemagic, "ROOT", Path(tmp)),
+            mock.patch.object(run_codemagic, "assert_free_machine"),
+            mock.patch.object(run_codemagic, "run_python") as run,
+        ):
+            expected = []
+            for key in run_codemagic.PLATFORMS:
+                folder = Path(tmp) / "dist" / key
+                folder.mkdir(parents=True)
+                (folder / "metadata.json").write_text("{}", encoding="utf-8")
+                expected.append(("scripts/build_core.py", "build", "--platform", key))
+                if key.startswith("ios-"):
+                    expected.append(("scripts/build_core.py", "verify-ios-static",
+                                     "--platform", key, "--shell", ".ios-shell"))
+            expected.append(("scripts/build_core.py", "assemble"))
+            result = run_codemagic.build_all()
+            self.assertEqual([call.args for call in run.call_args_list], expected)
+            self.assertEqual([item["platform"] for item in result["platforms"]],
+                             list(run_codemagic.PLATFORMS))
+            for key in run_codemagic.PLATFORMS:
+                self.assertTrue((Path(tmp) / "incoming" / f"core-{key}" / "metadata.json").is_file())
+
     def test_stage_state_records_success_and_failure(self):
         with tempfile.TemporaryDirectory() as temporary:
             state = Path(temporary) / "state.json"
@@ -395,10 +491,11 @@ class CodemagicRunnerTests(unittest.TestCase):
         self.assertIn("PyYAML", run_codemagic.PYTHON_TOOLS)
         with mock.patch.object(run_codemagic, "run") as run:
             run_codemagic.checks()
-        run.assert_any_call(
-            [run_codemagic.VENV / "bin" / "python", ROOT / "scripts/test_build_core.py"],
-            env=run_codemagic.tool_env(), cwd=ROOT,
-        )
+        for test in ("test_build_core.py", "test_codemagic.py"):
+            run.assert_any_call(
+                [run_codemagic.VENV / "bin" / "python", ROOT / "scripts" / test],
+                env=run_codemagic.tool_env(), cwd=ROOT,
+            )
 
     def test_python_bootstrap_exposes_zig_and_cargo_tool_paths(self):
         with tempfile.TemporaryDirectory() as temporary:
