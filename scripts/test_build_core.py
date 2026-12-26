@@ -1045,6 +1045,16 @@ class WorkflowContractTests(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         check(source.replace(original, f"\n{commented}\n"))
 
+    def test_matrix_starts_independently_but_assembly_and_publish_wait_for_checks(self):
+        jobs = yaml.load(self.workflow, Loader=yaml.BaseLoader)["jobs"]
+        self.assertNotIn("needs", jobs["build"])
+        self.assertEqual(jobs["assemble"]["needs"], ["checks", "build"])
+        self.assertEqual(jobs["release"]["needs"], ["checks", "build", "assemble"])
+        for name in ("checks", "build", "assemble"):
+            self.assertNotIn("continue-on-error", jobs[name])
+        for name in ("assemble", "release"):
+            self.assertNotRegex(jobs[name]["if"], r"(?:always|failure|cancelled)\s*\(")
+
     def test_pr_main_checks_and_release_matrix_contracts_are_preserved(self):
         checks = self.job("checks", "build")
         build = self.job("build", "assemble")

@@ -103,7 +103,8 @@ jobs:
 
   build:
     name: Build ${{ matrix.platform }}
-    needs: checks
+    # Each target validates the release metadata during setup. Let runners
+    # queue alongside Rust checks, then join both gates before assembly.
     if: >-
       startsWith(github.ref, 'refs/tags/core-v') ||
       (github.event_name == 'workflow_dispatch' && inputs.validate_release)
@@ -201,7 +202,7 @@ jobs:
 
   assemble:
     name: Validate iOS static checks and Release assembly
-    needs: build
+    needs: [checks, build]
     if: >-
       startsWith(github.ref, 'refs/tags/core-v') ||
       (github.event_name == 'workflow_dispatch' && inputs.validate_release)
