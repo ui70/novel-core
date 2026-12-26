@@ -389,8 +389,12 @@ async fn paragraph_reply_pages_forward_cursor_and_count() {
         request.method = "POST".to_string();
         let (status, _) = json_body(dispatch(&server, &request).await).await;
         assert_eq!(status, 200);
-        let sent: Value =
-            serde_json::from_slice(&upstream.last_request().expect("reply request").body).unwrap();
+        let recorded = upstream.last_request().expect("reply request");
+        let params = query_map(&recorded.query);
+        assert_eq!(params.get("os_api").map(String::as_str), Some("28"));
+        assert_eq!(params.get("os_version").map(String::as_str), Some("9"));
+        let sent: Value = serde_json::from_slice(&recorded.body).unwrap();
+        assert_eq!(sent["comment_source"], 503);
         assert_eq!(sent["count"], expected_count);
         assert_eq!(sent["business_param"]["need_count"], cursor.is_empty());
         if cursor.is_empty() {
@@ -406,5 +410,16 @@ async fn paragraph_reply_pages_forward_cursor_and_count() {
             );
         }
     }
+
+    let mut request = api_get("/api/v1/comments/c/replies", "book_id=b&group_id=g");
+    request.method = "POST".to_string();
+    let (status, _) = json_body(dispatch(&server, &request).await).await;
+    assert_eq!(status, 200);
+    let recorded = upstream.last_request().expect("book reply request");
+    let params = query_map(&recorded.query);
+    assert_eq!(params.get("os_api").map(String::as_str), Some("36"));
+    assert_eq!(params.get("os_version").map(String::as_str), Some("16"));
+    let sent: Value = serde_json::from_slice(&recorded.body).unwrap();
+    assert_eq!(sent["comment_source"], 501);
     upstream.shutdown();
 }

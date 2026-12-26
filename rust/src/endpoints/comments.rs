@@ -5,8 +5,8 @@ use futures::future::BoxFuture;
 use serde_json::{json, Value};
 
 use crate::endpoints::base::{
-    reading724_large_screen_params, reading724_params, reading724_with, Upstream, UpstreamMode,
-    UpstreamRequestSpec, CONTENT_TYPE_JSON, HOST_FQNOVEL, HOST_FQNOVELC,
+    reading724_large_screen_params, reading724_params, reading724_with, set_param, Upstream,
+    UpstreamMode, UpstreamRequestSpec, CONTENT_TYPE_JSON, HOST_FQNOVEL, HOST_FQNOVELC,
 };
 use crate::endpoints::book::{reading_list_headers, KLINK_EGDI};
 use crate::endpoints::util::{clean_item_ids, default_val, int_default};
@@ -710,6 +710,13 @@ fn handle_comment_replies<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a,
                 "缺少参数: comment_id / group_id / book_id 均为必填".to_string(),
             ));
         }
+        let source = int_default(&params.get_str("comment_source"), 501);
+        let mut query = reading724_large_screen_params();
+        if source == 503 {
+            // Request JPEG/PNG avatars for paragraph replies. HEIC support varies by device.
+            set_param(&mut query, "os_api", "28");
+            set_param(&mut query, "os_version", "9");
+        }
         let cursor = params.get_str("cursor");
         let mut body = json!({
             "business_param": {
@@ -717,7 +724,7 @@ fn handle_comment_replies<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a,
                 "need_count": cursor.is_empty(),
             },
             "comment_id": comment_id,
-            "comment_source": int_default(&params.get_str("comment_source"), 501),
+            "comment_source": source,
             "comment_type": int_default(&params.get_str("comment_type"), 2),
             "count": int_default(&params.get_str("count"), 20).clamp(1, 50),
             "group_id": group_id,
@@ -744,7 +751,7 @@ fn handle_comment_replies<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a,
         Upstream::new(ctx.up.clone())
             .device_post_json(
                 format!("{COMMENT_REPLIES_PATH}{}/v1/", go_path_escape(&comment_id)),
-                reading724_large_screen_params(),
+                query,
                 &body,
             )
             .await
