@@ -638,7 +638,7 @@ class ParallelTests(unittest.TestCase):
                 build_core.parallel_tests()
                 self.assertEqual(cargo.call_args_list[1:], [mock.call(*self.CLIPPY), mock.call(*self.TEST)])
 
-    def test_cache_key_tracks_compiler_inputs_only_and_is_order_independent(self):
+    def test_cache_key_tracks_checkout_and_compiler_inputs_and_is_order_independent(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(build_core, "parallel_test_plan", return_value=("suite", ["suite"])), \
                 mock.patch.object(subprocess, "check_output", return_value=b"tree\n"):
@@ -655,6 +655,8 @@ class ParallelTests(unittest.TestCase):
 
             default = key()
             self.assertEqual(default, key(GITHUB_RUN_ATTEMPT="2"))
+            with mock.patch.object(build_core, "ROOT", Path(tmp) / "other checkout"):
+                self.assertNotEqual(default, key())
             for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_RUSTFLAGS",
                          "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
                          "CARGO_PROFILE_TEST_OPT_LEVEL", "RUSTC_WORKSPACE_WRAPPER",
@@ -681,7 +683,8 @@ class ParallelTests(unittest.TestCase):
                         mock.patch.object(build_core, "run", return_value=metadata), \
                         mock.patch.object(subprocess, "check_output", return_value=b"tree\n"):
                     build_core.main(["test-cache-key"])
-                    expected = "" if is_test else "key=" + hashlib.sha256(b"tree\nubuntu24 1\n{}").hexdigest() + "\n"
+                    inputs = b"tree\nubuntu24 1\n" + os.fsencode(ROOT) + b"\0{}"
+                    expected = "" if is_test else "key=" + hashlib.sha256(inputs).hexdigest() + "\n"
                     self.assertEqual(output.read_text(encoding="utf-8"), expected)
 
     def test_cache_save_replaces_partial_extraction(self):
@@ -772,6 +775,14 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", matches[0])
         return matches[0]
 
+    def required_script(self, steps, name, commands):
+        step = self.required_step(steps, "name", name)
+        self.assertNotIn("if", step)
+        lines = step.get("run", "").splitlines()
+        for command in commands:
+            self.assertIn(command, lines, name)
+        return step
+
     def check_steps(self, jobs):
         checks = jobs["checks"]
         self.assertNotIn("if", checks)
@@ -808,8 +819,15 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn(".github/workflows/vps-server.yml", workflow["on"][event]["paths"])
         jobs = workflow["jobs"]
         command = "python3 scripts/test_build_core.py WorkflowContractTests.test_vps_artifact_gates"
-        gate = self.required_step(self.check_steps(jobs), "run", command)
+        checks = self.check_steps(jobs)
+        gate = self.required_step(checks, "run", command)
         self.assertNotIn("if", gate)
+        self.required_script(checks, "Run Clippy and tests", (
+            "cargo clippy --manifest-path vps-server/Cargo.toml --locked --all-targets -- -D warnings &",
+            "lint=$!",
+            "cargo test --manifest-path vps-server/Cargo.toml --locked",
+            'wait "$lint"',
+        ))
 
         build = jobs["build-linux"]
         checked = jobs["build-linux-checked"]
@@ -818,6 +836,10 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(checked.get("if"), self.FULL_BUILD)
         self.assertEqual(checked.get("needs"), "checks")
         self.assertIs(checked["steps"], build["steps"])
+        verify = self.required_script(build["steps"], "Verify packaged binary", (
+            'sha256sum "$binary" | cmp - SHA256SUMS',
+            "sha256sum -c SHA256SUMS",
+        ))
 
         for name, job in jobs.items():
             self.assertNotIn("continue-on-error", job)
@@ -831,6 +853,7 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertEqual(len(uploads), 2, name)
             artifact, checksum = uploads
             for upload in uploads:
+                self.assertLess(job["steps"].index(verify), job["steps"].index(upload))
                 self.assertNotIn("continue-on-error", upload)
                 self.assertEqual(upload["with"]["if-no-files-found"], "error")
             self.assertEqual(artifact.get("if"), self.FULL_BUILD)
@@ -850,6 +873,16 @@ class WorkflowContractTests(unittest.TestCase):
     def test_vps_artifact_gates(self):
         self.assert_vps_gates(self.vps_workflow)
 
+    def test_vps_checks_and_binary_verification_cannot_be_skipped(self):
+        for name in ("Run Clippy and tests", "Verify packaged binary"):
+            marker = f"      - name: {name}\n"
+            self.assertEqual(self.vps_workflow.count(marker), 1)
+            for condition in ("if: false", "continue-on-error: true"):
+                with self.subTest(step=name, condition=condition):
+                    modified = self.vps_workflow.replace(marker, f"{marker}        {condition}\n")
+                    with self.assertRaises(AssertionError):
+                        self.assert_vps_gates(modified)
+
     def test_checks_must_run_and_propagate_failures(self):
         for source, check in ((self.workflow, self.assert_test_cache),
                               (self.vps_workflow, self.assert_vps_gates)):
@@ -868,6 +901,9 @@ class WorkflowContractTests(unittest.TestCase):
             (self.vps_workflow, self.assert_vps_gates, (
                 f"        if: {self.FULL_BUILD}",
                 f"        if: {self.PUBLIC_PR}",
+                '          wait "$lint"',
+                '          sha256sum "$binary" | cmp - SHA256SUMS',
+                "          sha256sum -c SHA256SUMS",
                 "    needs: [checks, build-linux-checked]",
                 "    if: startsWith(github.ref, 'refs/tags/vps-v')",
             )),
@@ -876,8 +912,10 @@ class WorkflowContractTests(unittest.TestCase):
                 with self.subTest(gate=line.strip()):
                     original = f"\n{line}\n"
                     self.assertEqual(source.count(original), 1)
+                    # Keep shell comments inside the YAML block scalar.
+                    commented = re.sub(r"^(\s*)", r"\1# ", line)
                     with self.assertRaises(AssertionError):
-                        check(source.replace(original, f"\n#{line}\n"))
+                        check(source.replace(original, f"\n{commented}\n"))
 
     def test_pr_main_checks_and_release_matrix_contracts_are_preserved(self):
         checks = self.job("checks", "build")

@@ -352,7 +352,9 @@ def test_cache_key():
         or re.fullmatch(r"(CARGO_BUILD_)?RUSTC(_WRAPPER|_WORKSPACE_WRAPPER)?", name)
         or re.fullmatch(r"CARGO_TARGET_.*_(RUSTFLAGS|LINKER)", name)
     }
-    inputs = tree + image.encode() + json.dumps(compiler_env, sort_keys=True).encode()
+    # Tests using env!("CARGO_MANIFEST_DIR") embed the absolute checkout path.
+    inputs = tree + image.encode() + os.fsencode(ROOT) + b"\0"
+    inputs += json.dumps(compiler_env, sort_keys=True).encode()
     key = hashlib.sha256(inputs).hexdigest()
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write(f"key={key}\n")
