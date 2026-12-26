@@ -1,204 +1,94 @@
-name: iOS core on Linux ARM64 (iDroid experiment)
+name: Validate iDroid archives in novel-sound +224
 
 on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
-  ios:
-    name: Compare three iOS archives with core-v1.0.208+224
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 80
+  app:
+    name: iOS App (${{ matrix.target }})
+    runs-on: macos-15
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: device
+            rust: aarch64-apple-ios
+          - target: simulator
+            rust: aarch64-apple-ios-sim
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+      FQAPP_BUILD_CHANNEL: ci
+      CODE_SIGNING_ALLOWED: 'NO'
     steps:
-      # The release and main have different Rust trees despite the same app version.
-      - name: Check out the released source
+      - name: Check out validation scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: 9dd9875bd6bb0d267efaf425867df211c096b7fb
-          path: source
           persist-credentials: false
-
-      - name: Check out the release's FRB bindings
+          sparse-checkout: .github/experiments
+      - name: Check out the App after the +224 core sync
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ch6vip/novel-sound
-          ref: 4bad6352db719c659cb2b7f5a1c02ab84a2fd22f
-          path: bindings
-          sparse-checkout: lib/src/rust
+          ref: 0a32e0c383664d977a03e8430feed24eca24c2b8
+          path: app
           persist-credentials: false
-
-      - name: Fetch and verify the three reference archives
+      - name: Fetch the exact iDroid artifact from run 51965960335
         env:
           GH_TOKEN: ${{ github.token }}
+        run: gh api repos/ui70/novel-core/actions/artifacts/17919527682/zip > candidate.zip
+      - name: Verify both sets of archives and stage the experiment in the App checkout
         run: |
-          set -euo pipefail
-          python3 source/scripts/build_core.py validate
-          gh release download 'core-v1.0.208+224' --repo ui70/novel-core \
-            --pattern '*-ios-*.a' --dir reference
-          cd reference
-          sha256sum --check <<'SHA256'
-          49461f2b606da2d893e3e6d2c986b1f028b4d4c09dea614f124f47b103962ecd  fqapi_core-1.0.208+224-ios-arm64.a
-          8df4f34b683f9a90735de507d6777073f39469811adabf8915a3698b85b2f7fc  fqapi_core-1.0.208+224-ios-sim-arm64.a
-          66d67125713cfcb916a19121a3a0b91d5dfaad56d21768731b35a9f2480aad86  fqapi_core-1.0.208+224-ios-sim-x86_64.a
-          SHA256
-
-      # Stage Darwin binaries on Linux. Only the macOS guest executes them.
-      - name: Prepare ARM64 macOS Python, Rust and locked crates
-        run: |
-          set -euo pipefail
-          curl --fail --location --silent --show-error --retry 2 -o python.tar.gz \
-            'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz'
-          echo '608715a9847420a9928bdf8d2fb8138b85fdd688880a5f957c25513160597255  python.tar.gz' | sha256sum -c -
-          tar -xzf python.tar.gz
-          test -x python/bin/python3
-          RUSTUP_HOME="$PWD/guest-rust" rustup toolchain install 1.99.1-aarch64-apple-darwin \
-            --force-non-host --profile minimal --no-self-update --component llvm-tools-preview \
-            --target aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
-          test -x guest-rust/toolchains/1.99.1-aarch64-apple-darwin/bin/rustc
-          CARGO_HOME="$PWD/guest-cargo" cargo fetch --manifest-path source/rust/Cargo.toml --locked
-
-      - name: Provision iDroid and Apple Xcode 27.3
-        id: xcode
-        uses: owngoal-dev/xcodebuild-linux-action-arm64@c0ca50d52c8bb23a05502d997573c8e765a6c0a5
-        with:
-          enable-network: 'false'
-          toolchain-tag: toolchain-xcode-27.3
-          toolchain-asset: xcode-27.3-trimmed.tar.zst
-          toolchain-extras-asset: ''
-
-      - name: Build and verify the released static libraries inside iDroid
-        env:
-          RUNNER: ${{ steps.xcode.outputs.runner }}
-          ROOTFS: ${{ steps.xcode.outputs.root }}
-          IKERNEL: ${{ steps.xcode.outputs.ikernel }}
-        run: |
-          set -euo pipefail
-          cat > guest.sh <<'GUEST'
-          set -euo pipefail
-          cd /work/workspace
-          export PATH="$PWD/python/bin:$PWD/guest-rust/toolchains/1.99.1-aarch64-apple-darwin/bin:$PATH"
-          export CARGO_HOME="$PWD/guest-cargo" CARGO_NET_OFFLINE=true CODE_SIGNING_ALLOWED=NO
-          git config --global --add safe.directory "$PWD/source"
-          git config --global --add safe.directory "$PWD/bindings"
-          cd source
-          uname -sm
-          python3 --version
-          rustc -vV
-          cargo -V
+          test "$(uname -m)" = arm64
           xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-          xcrun --sdk iphonesimulator --show-sdk-version
-          for platform in ios-arm64 ios-sim-arm64 ios-sim-x86_64; do
-            echo "Building $platform"
-            start=$(date +%s)
-            python3 scripts/build_core.py build --platform "$platform"
-            compiled=$(date +%s)
-            python3 scripts/build_core.py verify-ios-static --platform "$platform" --shell ../bindings
-            end=$(date +%s)
-            printf '| %s | %s | %s |\n' "$platform" "$((compiled-start))" "$((end-compiled))" | tee -a ../timings.md
-          done
-          GUEST
-          "$RUNNER" --root "$ROOTFS" --ikernel "$IKERNEL" --timeout 3600 \
-            -- /bin/bash /work/workspace/guest.sh
-
-      - name: Compare archive type, platform, architecture and all public definitions
+          python3 .github/experiments/check_ios_app.py prepare
+          git -C app diff --stat
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          flutter-version: '3.50.0'
+          channel: stable
+          cache: false
+      - name: Resolve locked dependencies
+        working-directory: app
         run: |
-          python3 - <<'PY'
-          import hashlib
-          import json
-          import struct
-          from pathlib import Path
-
-          # Read Darwin ar members and Mach-O nlist_64. Exclude undefined,
-          # debugging and private external entries, not Rust or weak symbols.
-          def inspect(path, cpu, platform):
-              blob = path.read_bytes()
-              if blob[:8] != b"!<arch>\n":
-                  raise ValueError(f"{path} is not a static archive")
-              symbols = set()
-              platforms = set()
-              pos = 8
-              while pos < len(blob):
-                  header = blob[pos:pos+60]
-                  if header[58:] != b"`\n":
-                      raise ValueError(f"Bad ar member in {path}")
-                  size = int(header[48:58])
-                  obj = blob[pos+60:pos+60+size]
-                  pos += 60 + size + size % 2
-                  name = header[:16].rstrip()
-                  if name.startswith(b"#1/"):
-                      length = int(name[3:])
-                      name, obj = obj[:length], obj[length:]
-                  if name.startswith(b"__.SYMDEF"):
-                      continue
-                  magic, arch, _, kind, count = struct.unpack_from("<5I", obj)
-                  if (magic, arch, kind) != (0xfeedfacf, cpu, 1):
-                      raise ValueError(f"Expected a matching 64-bit Mach-O object in {path}")
-                  offset = 32
-                  for _ in range(count):
-                      cmd, length = struct.unpack_from("<II", obj, offset)
-                      if cmd == 0x32:  # LC_BUILD_VERSION
-                          platforms.add(struct.unpack_from("<I", obj, offset+8)[0])
-                      if cmd == 2:  # LC_SYMTAB
-                          start, n, strings, size = struct.unpack_from("<4I", obj, offset+8)
-                          table = obj[strings:strings+size]
-                          for i in range(n):
-                              index, flags, _, _, value = struct.unpack_from("<IBBHQ", obj, start+16*i)
-                              if flags & 0xe0 or flags & 0x10 or not flags & 1:
-                                  continue
-                              if flags & 0x0e == 0 and not value:
-                                  continue
-                              symbols.add(table[index:table.index(b"\0", index)].decode())
-                      offset += length
-              if platforms != {platform} or not symbols:
-                  raise ValueError(f"Wrong Mach-O platform {platforms} or missing symbols in {path}")
-              return symbols, hashlib.sha256(blob).hexdigest()
-
-          for target, cpu, platform in (
-              ("ios-arm64", 0x0100000c, 2),
-              ("ios-sim-arm64", 0x0100000c, 7),
-              ("ios-sim-x86_64", 0x01000007, 7),
-          ):
-              name = f"fqapi_core-1.0.208+224-{target}.a"
-              output = Path("source/dist") / target
-              expected, original_sha = inspect(Path("reference") / name, cpu, platform)
-              actual, sha = inspect(output / name, cpu, platform)
-              if len(expected) != 78 or actual != expected:
-                  raise ValueError(f"{target} exports differ: missing {expected-actual}, extra {actual-expected}")
-              metadata = json.loads((output / "metadata.json").read_text())
-              if sha != metadata["ios_static_validation"]["sha256"]:
-                  raise ValueError(f"Static validation digest mismatch for {target}")
-              (output / "exports.txt").write_text("".join(s + "\n" for s in sorted(actual)))
-              print(f"{target}: {len(actual)} public symbols match, sha256={sha}, byte identical={sha == original_sha}")
-          PY
-
-      - name: Upload verified experimental libraries and evidence
+          flutter config --no-enable-swift-package-manager
+          flutter pub get --enforce-lockfile
+          rustup target add ${{ matrix.rust }}
+      - name: Build using the App's iOS script
+        working-directory: app
+        run: bash scripts/build_ios.sh ${{ matrix.target }}
+      - name: Verify all staged slices, the link map and the App's core symbols
+        run: python3 .github/experiments/check_ios_app.py ${{ matrix.target }}
+      - name: Verify and retain the unsigned IPA
+        if: matrix.target == 'device'
+        run: |
+          cd app/dist
+          shasum -a 256 -c ./*.ipa.sha256
+          unzip -tq ./*.ipa
+      - name: Upload the unsigned device build
+        if: matrix.target == 'device'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ios-idroid-1.0.208-224
+          name: novel-sound-idroid-core-unsigned
           path: |
-            source/dist/ios-*/*.a
-            source/dist/ios-*/metadata.json
-            source/dist/ios-*/ios-static-validation.log
-            source/dist/ios-*/exports.txt
-            timings.md
+            app/dist/*.ipa
+            app/dist/*.ipa.sha256
           if-no-files-found: error
           retention-days: 7
-
-      - name: Record completed targets
+      - name: Launch the App in a fresh iOS simulator and verify local Rust health
+        if: matrix.target == 'simulator'
+        run: python3 -u .github/experiments/run_ios_app.py
+      - name: Upload only the verification results and simulator screenshot
         if: always()
-        run: |
-          {
-            echo '## iDroid and core-v1.0.208+224'
-            echo 'Guest timings exclude host setup, artifact comparison and upload.'
-            if test -s timings.md; then
-              echo
-              echo '| Target | Build (s) | Static verification (s) |'
-              echo '| --- | ---: | ---: |'
-              cat timings.md
-            else
-              echo 'No target completed static verification.'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: idroid-core-${{ matrix.target }}-evidence
+          path: |
+            evidence/*.json
+            evidence/*.png
+          if-no-files-found: warn
+          retention-days: 7
