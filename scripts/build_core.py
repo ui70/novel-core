@@ -346,14 +346,21 @@ def parallel_test_plan():
     return integration["name"], sorted(t["name"].replace("-", "_") for t in tests)
 
 
+CARGO_TEST = ("cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked")
+
+
 def test_cache_key():
     if parallel_test_plan() is None:
         print("Using native cargo test without executable caching")
         return
-    tree = subprocess.check_output([
-        "git", "ls-tree", "-r", "HEAD", "--", ".cargo", ".gitattributes", "assets",
-        "rust", "scripts", "release.json", ".github/workflows/build-core.yml",
-    ])
+    # Python and workflow changes run on every check. Cache the compiled
+    # harnesses by their source tree, Cargo command and build environment.
+    paths = (".cargo", ".gitattributes", "assets", "rust", "release.json")
+    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal",
+                                "--", *paths], cwd=ROOT):
+        print("Test inputs differ from HEAD. Building without executable caching.")
+        return
+    tree = subprocess.check_output(["git", "ls-tree", "-r", "HEAD", "--", *paths], cwd=ROOT)
     if not tree or not os.environ.get("ImageOS") or not os.environ.get("ImageVersion"):
         raise ValueError("Missing test cache inputs or runner image version")
     image = f"{os.environ['ImageOS']} {os.environ['ImageVersion']}\n"
@@ -368,7 +375,7 @@ def test_cache_key():
     }
     # Tests using env!("CARGO_MANIFEST_DIR") embed the absolute checkout path.
     inputs = tree + image.encode() + os.fsencode(ROOT) + b"\0"
-    inputs += json.dumps(compiler_env, sort_keys=True).encode()
+    inputs += json.dumps([CARGO_TEST, compiler_env], sort_keys=True).encode()
     key = hashlib.sha256(inputs).hexdigest()
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
         output.write(f"key={key}\n")
@@ -430,7 +437,7 @@ def test_binaries(test, expected):
 
 def parallel_tests():
     """Run the harnesses under Cargo so they inherit its working directory and environment."""
-    test = ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked"]
+    test = CARGO_TEST
     plan = parallel_test_plan()
     if plan is None:
         clippy()
