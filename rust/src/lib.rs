@@ -35,6 +35,7 @@ pub mod static_files;
 pub mod timeutil;
 pub mod upstream;
 
+mod frb_bytes;
 mod frb_generated;
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     ffi::{c_char, CStr, CString},
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{ErrorKind, Read, Seek, SeekFrom, Write},
     net::{Shutdown, TcpListener, TcpStream},
     ptr,
     sync::{
@@ -18,8 +18,9 @@ use std::{
         Arc, Mutex, OnceLock,
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use tokio_util::sync::CancellationToken;
 
 struct Source {
     file: Option<File>,
@@ -152,7 +153,7 @@ impl Reader {
 }
 struct Session {
     reader: Mutex<Reader>,
-    stop: AtomicBool,
+    stop: CancellationToken,
     /// Shared with the network source: closing ends its pending retries.
     cancelled: Option<Arc<AtomicBool>>,
     size: u64,
@@ -163,9 +164,10 @@ struct Session {
 
 #[derive(Default)]
 struct SocketRegistry {
-    stopped: bool,
     next_id: u64,
-    sockets: HashMap<u64, TcpStream>,
+    // A pending header counts toward the limit. Once a blocking worker takes
+    // over, keep a socket handle here to interrupt its writes on close.
+    sockets: HashMap<u64, Option<TcpStream>>,
 }
 
 static ACTIVE_SOCKETS: AtomicUsize = AtomicUsize::new(0);
@@ -176,13 +178,12 @@ struct SocketAdmission {
 }
 
 impl SocketAdmission {
-    fn register(session: Arc<Session>, socket: &TcpStream) -> Option<Self> {
-        let clone = socket.try_clone().ok()?;
+    fn register(session: Arc<Session>) -> Option<Self> {
         let mut registry = session
             .sockets
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if registry.stopped || registry.sockets.len() >= 8 {
+        if session.stop.is_cancelled() || registry.sockets.len() >= 8 {
             return None;
         }
         let id = registry.next_id.checked_add(1)?;
@@ -192,9 +193,24 @@ impl SocketAdmission {
             })
             .ok()?;
         registry.next_id = id;
-        registry.sockets.insert(id, clone);
+        registry.sockets.insert(id, None);
         drop(registry);
         Some(Self { session, id })
+    }
+
+    fn attach_writer(&self, socket: &TcpStream) -> std::io::Result<()> {
+        let mut registry = self
+            .session
+            .sockets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Closing drains the registry, including any pending headers.
+        let slot = registry
+            .sockets
+            .get_mut(&self.id)
+            .ok_or(ErrorKind::NotConnected)?;
+        *slot = Some(socket.try_clone()?);
+        Ok(())
     }
 }
 
@@ -217,14 +233,14 @@ impl Session {
                 .sockets
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            registry.stopped = true;
-            self.stop.store(true, Ordering::Release);
+            // Serialize cancellation with admission so no worker escapes shutdown.
+            self.stop.cancel();
             if let Some(cancelled) = &self.cancelled {
                 cancelled.store(true, Ordering::Release);
             }
             std::mem::take(&mut registry.sockets)
         };
-        for socket in sockets.into_values() {
+        for socket in sockets.into_values().flatten() {
             let _ = socket.shutdown(Shutdown::Both);
         }
     }
@@ -267,27 +283,23 @@ fn parse_range(header: Option<&str>, size: u64) -> Result<(u64, u64, bool), ()> 
     }
     Ok((start, end, true))
 }
-fn serve(mut socket: TcpStream, session: Arc<Session>) -> std::io::Result<()> {
-    // Winsock can inherit FIONBIO from the nonblocking listener. Accepted
-    // connections are handled by dedicated workers and must perform blocking
-    // reads; otherwise a partially arrived HTTP header is mistaken for EOF.
-    socket.set_nonblocking(false)?;
-    socket.set_write_timeout(Some(Duration::from_secs(3)))?;
-    let deadline = Instant::now() + Duration::from_secs(3);
+async fn read_header(socket: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let mut reader = BufReader::new(socket.take(16 * 1024));
     let mut request = Vec::new();
     while !request.ends_with(b"\r\n\r\n") {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() || session.stop.load(Ordering::Acquire) {
-            return Ok(());
+        if reader.read_until(b'\n', &mut request).await? == 0 {
+            return Err(ErrorKind::UnexpectedEof.into());
         }
-        socket.set_read_timeout(Some(remaining))?;
-        let mut byte = [0];
-        if request.len() >= 16384 || socket.read(&mut byte)? == 0 {
-            return Ok(());
-        }
-        request.push(byte[0]);
     }
-    let request = String::from_utf8_lossy(&request);
+    Ok(request)
+}
+
+fn serve(mut socket: TcpStream, session: &Session, request: &[u8]) -> std::io::Result<()> {
+    socket.set_nonblocking(false)?;
+    socket.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let request = String::from_utf8_lossy(request);
     let mut lines = request.split("\r\n");
     let first: Vec<_> = lines.next().unwrap_or("").split_whitespace().collect();
     let mut host = None;
@@ -308,7 +320,7 @@ fn serve(mut socket: TcpStream, session: Arc<Session>) -> std::io::Result<()> {
         || first[1] != session.path
         || host != Some(session.authority.as_str())
         || origin
-        || session.stop.load(Ordering::Acquire)
+        || session.stop.is_cancelled()
     {
         return socket.write_all(
             b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -336,7 +348,7 @@ fn serve(mut socket: TcpStream, session: Arc<Session>) -> std::io::Result<()> {
         return Ok(());
     }
     let mut bytes = vec![0; 64 * 1024];
-    while position <= end && !session.stop.load(Ordering::Acquire) {
+    while position <= end && !session.stop.is_cancelled() {
         let count = (bytes.len() as u64).min(end - position + 1) as usize;
         let n = session
             .reader
@@ -347,7 +359,7 @@ fn serve(mut socket: TcpStream, session: Arc<Session>) -> std::io::Result<()> {
         if n == 0 {
             return Err(std::io::Error::other("unexpected media EOF"));
         }
-        if session.stop.load(Ordering::Acquire) {
+        if session.stop.is_cancelled() {
             return Ok(());
         }
         socket.write_all(&bytes[..n])?;
@@ -357,6 +369,54 @@ fn serve(mut socket: TcpStream, session: Arc<Session>) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+async fn start_worker(mut socket: tokio::net::TcpStream, admission: SocketAdmission) {
+    // A blocking Winsock read can outlive shutdown on a cloned handle. Keep
+    // incomplete requests cancellable on the listener's runtime instead.
+    let header = tokio::select! {
+        _ = admission.session.stop.cancelled() => return,
+        result = tokio::time::timeout(Duration::from_secs(3), read_header(&mut socket)) => result,
+    };
+    let Ok(Ok(request)) = header else { return };
+    let Ok(socket) = socket.into_std() else {
+        return;
+    };
+    if admission.attach_writer(&socket).is_err() {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("media-socket".into())
+        .spawn(move || {
+            let _ = serve(socket, &admission.session, &request);
+        });
+}
+
+async fn accept_connections(listener: tokio::net::TcpListener, session: Arc<Session>) {
+    loop {
+        let accepted = tokio::select! {
+            biased;
+            _ = session.stop.cancelled() => break,
+            result = listener.accept() => result,
+        };
+        let (socket, address) = match accepted {
+            Ok(pair) => pair,
+            // A seek can abandon one connection while others are still active.
+            Err(e) => match e.kind() {
+                ErrorKind::Interrupted
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::ConnectionReset => continue,
+                _ => break,
+            },
+        };
+        if !address.ip().is_loopback() {
+            continue;
+        }
+        if let Some(admission) = SocketAdmission::register(session.clone()) {
+            tokio::spawn(start_worker(socket, admission));
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct OpenRequest {
     url: String,
@@ -393,6 +453,17 @@ fn open(request: OpenRequest) -> Result<serde_json::Value, OpenError> {
     listener
         .set_nonblocking(true)
         .map_err(local("无法初始化媒体端口"))?;
+    // The synchronous player ABI can be called without an ambient Tokio runtime.
+    // Register before returning the URL so setup errors are visible to the caller.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .map_err(local("无法初始化媒体监听器"))?;
+    let listener = {
+        let _guard = runtime.enter();
+        tokio::net::TcpListener::from_std(listener).map_err(local("无法注册媒体端口"))?
+    };
     let authority = listener
         .local_addr()
         .map_err(local("媒体端口不可用"))?
@@ -403,7 +474,7 @@ fn open(request: OpenRequest) -> Result<serde_json::Value, OpenError> {
     let session = Arc::new(Session {
         size: reader.size(),
         reader: Mutex::new(reader),
-        stop: AtomicBool::new(false),
+        stop: CancellationToken::new(),
         cancelled,
         authority,
         path,
@@ -416,29 +487,7 @@ fn open(request: OpenRequest) -> Result<serde_json::Value, OpenError> {
     let listener_session = session.clone();
     if thread::Builder::new()
         .name("media-listener".into())
-        .spawn(move || {
-            let session = listener_session;
-            while !session.stop.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((socket, address)) if address.ip().is_loopback() => {
-                        if let Some(admission) = SocketAdmission::register(session.clone(), &socket)
-                        {
-                            let _ = thread::Builder::new().name("media-socket".into()).spawn(
-                                move || {
-                                    let _ = serve(socket, admission.session.clone());
-                                    drop(admission);
-                                },
-                            );
-                        }
-                    }
-                    Ok(_) => (),
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(20))
-                    }
-                    Err(_) => break,
-                }
-            }
-        })
+        .spawn(move || runtime.block_on(accept_connections(listener, listener_session)))
         .is_err()
     {
         session.close();
@@ -497,6 +546,102 @@ pub unsafe extern "C" fn fq_desktop_media_free(value: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
+
+    fn local_player() -> (CString, Arc<Session>) {
+        let opened = open(OpenRequest {
+            url: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into(),
+            key: String::new(),
+        })
+        .unwrap();
+        let id = opened["id"].as_str().unwrap();
+        let session = sessions().lock().unwrap()[id].clone();
+        (CString::new(id).unwrap(), session)
+    }
+
+    #[track_caller]
+    fn wait_until(condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !condition() {
+            assert!(Instant::now() < deadline, "media worker did not respond");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn close_and_wait(id: &CStr, session: Arc<Session>) {
+        let weak = Arc::downgrade(&session);
+        drop(session);
+        unsafe {
+            fq_desktop_media_close(id.as_ptr());
+            fq_desktop_media_close(id.as_ptr());
+        }
+        wait_until(|| weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn idle_listener_exits_without_another_connection() {
+        for _ in 0..4 {
+            let (id, session) = local_player();
+            close_and_wait(&id, session);
+        }
+    }
+
+    #[tokio::test]
+    async fn header_limit_includes_the_terminator() {
+        let mut request = vec![b'x'; 16 * 1024 - 4];
+        request.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(read_header(request.as_slice()).await.unwrap(), request);
+        request.insert(0, b'x');
+        assert_eq!(
+            read_header(request.as_slice()).await.unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn closing_an_incomplete_request_leaves_other_players_running() {
+        let (first_id, first) = local_player();
+        let (second_id, second) = local_player();
+        let mut incomplete = TcpStream::connect(&first.authority).unwrap();
+        incomplete
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        incomplete.write_all(b"GET ").unwrap();
+        wait_until(|| !first.sockets.lock().unwrap().sockets.is_empty());
+        close_and_wait(&first_id, first);
+        match incomplete.read(&mut [0; 1]) {
+            Ok(n) => assert_eq!(n, 0),
+            Err(e) => assert!(
+                matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                ),
+                "{e}"
+            ),
+        }
+
+        let mut stream = TcpStream::connect(&second.authority).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            stream,
+            "GET {} HTTP/1.1\r\nHost: {}\r\nRange: bytes=1-16\r\n\r",
+            second.path, second.authority
+        )
+        .unwrap();
+        wait_until(|| !second.sockets.lock().unwrap().sockets.is_empty());
+        stream.write_all(b"\n").unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 206 "));
+        let header_end = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert_eq!(
+            &response[header_end..],
+            &include_bytes!("../Cargo.toml")[1..17]
+        );
+        close_and_wait(&second_id, second);
+    }
 
     #[test]
     fn range_contract() {
