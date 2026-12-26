@@ -9,6 +9,22 @@ Download the [release](https://github.com/ch6vip/novel-core/releases) matching
 your app version and build number. Libraries are available for Android, iOS,
 Windows, macOS, and Linux.
 
+## Validate and release
+
+In GitHub Actions, run [Build core](.github/workflows/build-core.yml) with
+`validate_release=true` to build and check all nine libraries without publishing.
+Regular pull request and `main` checks skip the iOS builds.
+
+[Build iOS core](.github/workflows/build-ios.yml) builds the three unsigned iOS
+static libraries in iDroid on one `ubuntu-24.04-arm` runner. You can also run
+that workflow separately. To test both simulator archives with Flutter, enable
+`verify_ios_runtime=true` in either the standalone workflow or the full
+preflight. The macOS jobs reuse the archives from that run.
+
+Only a push of a matching `core-v*` tag lets Build core publish the validated
+libraries and open a sync PR in novel-sound. [Codemagic](docs/codemagic.md)
+remains a manual fallback.
+
 ## Build locally
 
 Use the Rust toolchain specified in [release.json](release.json).

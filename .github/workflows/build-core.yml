@@ -13,6 +13,7 @@ on:
       - 'codemagic.yaml'
       - 'scripts/**'
       - '.github/workflows/build-core.yml'
+      - '.github/workflows/build-ios.yml'
   push:
     branches: [main]
     tags: ['core-v*']
@@ -26,6 +27,7 @@ on:
       - 'codemagic.yaml'
       - 'scripts/**'
       - '.github/workflows/build-core.yml'
+      - '.github/workflows/build-ios.yml'
   workflow_dispatch:
     inputs:
       validate_release:
@@ -44,7 +46,7 @@ permissions:
   actions: read
 
 concurrency:
-  # A full manual validation can wait on five Apple runners. Keep main's
+  # A full manual validation can wait on macOS runners. Keep main's
   # checks-only pushes independent, without changing PR or tag groups.
   group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'core-checks' || 'core' }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -86,6 +88,7 @@ jobs:
       - run: python3 scripts/test_build_core.py
         env:
           PYTHONPATH: ${{ runner.temp }}/workflow-deps
+      - run: python3 scripts/test_verify_idroid.py
       - run: python3 scripts/test_codemagic.py
         env:
           PYTHONPATH: ${{ runner.temp }}/workflow-deps
@@ -114,9 +117,9 @@ jobs:
     # Each target validates the release metadata during setup. Let runners
     # queue alongside Rust checks, then join both gates before assembly.
     if: >-
-      startsWith(github.ref, 'refs/tags/core-v') ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.validate_release)
-    runs-on: ${{ matrix.runtime_runner && github.event_name == 'workflow_dispatch' && inputs.verify_ios_runtime && matrix.runtime_runner || matrix.runner }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -135,13 +138,6 @@ jobs:
             runner: macos-15
           - platform: macos-x86_64
             runner: macos-15
-          - platform: ios-arm64
-            runner: macos-15
-          - platform: ios-sim-arm64
-            runner: macos-15
-          - platform: ios-sim-x86_64
-            runner: macos-15
-            runtime_runner: macos-15-intel
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -153,53 +149,6 @@ jobs:
           workspaces: rust
           key: ${{ matrix.platform }}
       - run: ${{ matrix.python || 'python3' }} scripts/build_core.py build --platform ${{ matrix.platform }}
-      - name: Read iOS host and binding inputs
-        if: startsWith(matrix.platform, 'ios-')
-        id: ios-host
-        run: |
-          python3 - <<'PY'
-          import json, os
-          from pathlib import Path
-          metadata = json.loads(Path('release.json').read_text())
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              for key in ('app_repository', 'app_commit', 'ios_smoke_flutter_version'):
-                  output.write(f'{key}={metadata[key]}\n')
-          PY
-      - name: Read the shell's pinned FRB bindings
-        if: startsWith(matrix.platform, 'ios-')
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          repository: ${{ steps.ios-host.outputs.app_repository }}
-          ref: ${{ steps.ios-host.outputs.app_commit }}
-          path: .ios-shell
-          sparse-checkout: lib/src/rust
-          persist-credentials: false
-      - name: Verify iOS archive statically against the SDK and bindings
-        if: startsWith(matrix.platform, 'ios-')
-        run: python3 scripts/build_core.py verify-ios-static --platform ${{ matrix.platform }} --shell .ios-shell
-      - name: Restore the pinned Flutter host toolchain
-        if: startsWith(matrix.platform, 'ios-sim-') && github.event_name == 'workflow_dispatch' && inputs.verify_ios_runtime
-        id: flutter-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/flutter
-          key: flutter-${{ runner.os }}-${{ runner.arch }}-${{ steps.ios-host.outputs.ios_smoke_flutter_version }}
-      - name: Install the pinned Flutter host toolchain
-        if: startsWith(matrix.platform, 'ios-sim-') && github.event_name == 'workflow_dispatch' && inputs.verify_ios_runtime && steps.flutter-cache.outputs.cache-hit != 'true'
-        env:
-          FLUTTER_VERSION: ${{ steps.ios-host.outputs.ios_smoke_flutter_version }}
-        run: |
-          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
-          "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
-          "$RUNNER_TEMP/flutter/bin/flutter" precache --ios
-      - name: Enable the pinned Flutter host toolchain
-        if: startsWith(matrix.platform, 'ios-sim-') && github.event_name == 'workflow_dispatch' && inputs.verify_ios_runtime
-        run: |
-          "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
-          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
-      - name: Run manual iOS simulator runtime handshake
-        if: startsWith(matrix.platform, 'ios-sim-') && github.event_name == 'workflow_dispatch' && inputs.verify_ios_runtime
-        run: python3 scripts/build_core.py verify-ios --platform ${{ matrix.platform }} --shell .ios-shell --device auto
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() }}
         with:
@@ -208,11 +157,19 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  ios:
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.validate_release)
+    uses: ./.github/workflows/build-ios.yml
+    with:
+      verify_ios_runtime: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_ios_runtime }}
+
   assemble:
     name: Validate iOS static checks and Release assembly
-    needs: [checks, build]
+    needs: [checks, build, ios]
     if: >-
-      startsWith(github.ref, 'refs/tags/core-v') ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.validate_release)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -243,8 +200,8 @@ jobs:
 
   release:
     name: Private Release
-    if: startsWith(github.ref, 'refs/tags/core-v')
-    needs: [checks, build, assemble]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')
+    needs: [checks, build, ios, assemble]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -264,7 +221,7 @@ jobs:
   sync-novel-sound:
     name: Sync novel-sound PR
     needs: [release]
-    if: startsWith(github.ref, 'refs/tags/core-v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     concurrency:
