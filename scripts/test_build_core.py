@@ -9,14 +9,18 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest import mock
+
+import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import build_core
+import run_core_tests
 import verify_ios_static
 
 
@@ -469,86 +473,128 @@ class BuildCoreStaticValidationTests(unittest.TestCase):
 
 
 class ParallelTests(unittest.TestCase):
+    TEST = ("cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked")
+    CLIPPY = ("cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--locked",
+              "--all-targets", "--", "-D", "warnings")
+
     def artifact(self, executable, test=True):
         return json.dumps({
             "reason": "compiler-artifact", "profile": {"test": test},
             "executable": executable,
         })
 
+    def cargo(self, *args, **kwargs):
+        if "--no-run" in args:
+            return "\n".join([
+                self.artifact(None, False), self.artifact("build-script", False),
+                self.artifact("fqapi_core-abc"), self.artifact("new_suite-def"),
+                json.dumps({"reason": "build-finished", "success": True}),
+            ])
+        if "--config" in args:
+            config = tomllib.loads(args[-1])
+            python, runner, manifest = config["target"]["cfg(all())"]["runner"]
+            self.assertEqual(python, sys.executable)
+            self.assertEqual(Path(runner), ROOT / "scripts/run_core_tests.py")
+            run_core_tests.main(Path(manifest), "fresh/new_suite-def")
+
     def test_runs_all_harnesses_and_doctests(self):
-        messages = "\n".join([
-            self.artifact(None, False), self.artifact("build-script", False),
-            self.artifact("fqapi_core-abc"), self.artifact("new_suite-def"),
-            json.dumps({"reason": "build-finished", "success": True}),
-        ])
-        with mock.patch.object(build_core, "run", return_value=messages) as cargo, \
+        plan = ("new-suite", ["fqapi_core", "new_suite"])
+        with mock.patch.object(build_core, "parallel_test_plan", return_value=plan), \
+                mock.patch.object(build_core, "run", side_effect=self.cargo) as cargo, \
                 mock.patch.object(subprocess, "run") as execute:
             build_core.parallel_tests()
-        test = ("cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked")
         self.assertCountEqual(cargo.call_args_list, [
-            mock.call(*test, "--no-run", "--message-format=json-render-diagnostics", capture=True),
-            mock.call("cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--locked",
-                      "--all-targets", "--", "-D", "warnings"),
-            mock.call(*test, "--doc"),
+            mock.call(*self.TEST, "--no-run", "--message-format=json-render-diagnostics", capture=True),
+            mock.call(*self.CLIPPY),
+            mock.call(*self.TEST, "--doc"),
+            mock.call(*self.TEST, "--test", "new-suite", "--config", mock.ANY),
         ])
         self.assertCountEqual(execute.call_args_list, [
-            mock.call([binary], cwd=ROOT / "rust", check=True)
-            for binary in ("fqapi_core-abc", "new_suite-def")
+            mock.call([binary], check=True)
+            for binary in ("fqapi_core-abc", "fresh/new_suite-def")
         ])
 
-    def test_fails_on_missing_harness_or_nonzero_exit(self):
-        with mock.patch.object(build_core, "run", return_value=self.artifact(None)):
-            with self.assertRaises(ValueError):
-                build_core.parallel_tests()
-        with mock.patch.object(build_core, "run", return_value=self.artifact("failed-suite")), \
-                mock.patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "test")):
-            with self.assertRaises(subprocess.CalledProcessError):
-                build_core.parallel_tests()
+    def test_fails_on_missing_harness_or_runner(self):
+        with mock.patch.object(build_core, "parallel_test_plan", return_value=("suite", ["suite"])):
+            for artifact, error in ((None, "mismatch"), ("suite-abc", "did not complete")):
+                with self.subTest(artifact=artifact), \
+                        mock.patch.object(build_core, "run", return_value=self.artifact(artifact)), \
+                        self.assertRaisesRegex(ValueError, error):
+                    build_core.parallel_tests()
 
-    def test_lint_and_doctest_failures_reach_ci(self):
-        for command in ("clippy", "--doc"):
+    def test_harness_lint_and_doctest_failures_reach_ci(self):
+        for command in ("harness", "clippy", "--doc"):
             def fail(*args, **kwargs):
                 if command in args:
                     raise subprocess.CalledProcessError(1, args)
-                return self.artifact("suite-abc")
+                return self.cargo(*args, **kwargs)
 
-            with self.subTest(command=command), mock.patch.object(build_core, "run", side_effect=fail), \
-                    mock.patch.object(subprocess, "run"):
+            plan = ("new-suite", ["fqapi_core", "new_suite"])
+            with self.subTest(command=command), \
+                    mock.patch.object(build_core, "parallel_test_plan", return_value=plan), \
+                    mock.patch.object(build_core, "run", side_effect=fail), \
+                    mock.patch.object(subprocess, "run") as execute:
+                if command == "harness":
+                    execute.side_effect = subprocess.CalledProcessError(1, "test")
                 with self.assertRaises(subprocess.CalledProcessError):
                     build_core.parallel_tests()
 
-    def test_feature_gated_targets_use_cargo_in_both_cache_modes(self):
-        metadata = json.dumps({"packages": [{"targets": [
-            {"name": "suite", "test": True},
-            {"name": "optional", "test": True, "required-features": ["live"]},
-        ]}]})
-        test = ["cargo", "test"]
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_core, "ROOT", Path(tmp)):
+    def test_configured_runners_and_cross_targets_use_native_cargo(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_core, "ROOT", Path(tmp)), \
+                mock.patch.dict(os.environ, CARGO_HOME=str(Path(tmp) / "home")):
+            config = Path(tmp) / ".cargo/config.toml"
+            config.parent.mkdir()
+            for content in ('[target."cfg(unix)"]\nrunner="wrapper"', '[build]\ntarget="host-tuple"',
+                            'include = ["runner.toml"]'):
+                with self.subTest(content=content):
+                    config.write_text(content, encoding="utf-8")
+                    self.assertTrue(build_core.custom_test_runner())
+            config.unlink()
+            with mock.patch.dict(os.environ, CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="wrapper"):
+                self.assertTrue(build_core.custom_test_runner())
+
+    def test_special_targets_use_native_cargo_in_both_cache_modes(self):
+        suite = {"name": "suite", "kind": ["test"], "test": True}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_core, "ROOT", Path(tmp)), \
+                mock.patch.object(build_core, "custom_test_runner", return_value=False):
             cache = Path(tmp) / ".ci-state/core-tests"
             cache.mkdir(parents=True)
             manifest = cache / "binaries.json"
             manifest.write_bytes(b"stale")
             for mode in ("save", "restore"):
-                for selected in (["suite-abc"], ["suite-abc", "optional-def"]):
-                    messages = "\n".join(self.artifact(path) for path in selected)
-                    with self.subTest(mode=mode, selected=selected), \
+                for target in (
+                    {"name": "optional", "kind": ["test"], "test": True, "required-features": ["live"]},
+                    {"name": "build", "kind": ["custom-build"], "test": False},
+                    {"name": "cli", "kind": ["bin"], "test": False},
+                ):
+                    metadata = json.dumps({"packages": [{"targets": [suite, target]}]})
+                    with self.subTest(mode=mode, target=target), \
                             mock.patch.dict(os.environ, CORE_TEST_CACHE=mode), \
-                            mock.patch.object(build_core, "run", side_effect=[metadata, messages]) as cargo:
-                        binaries, restored = build_core.test_binaries(test)
-                        self.assertFalse(restored)
-                        self.assertEqual(binaries, selected)
-                        cargo.assert_called_with(*test, "--no-run", "--message-format=json-render-diagnostics",
-                                                 capture=True)
+                            mock.patch.object(build_core, "run", return_value=metadata) as cargo:
+                        build_core.parallel_tests()
+                        self.assertEqual(cargo.call_args_list[1:], [mock.call(*self.CLIPPY), mock.call(*self.TEST)])
                         self.assertEqual(manifest.read_bytes(), b"stale")
 
+    def test_workspaces_and_custom_runners_do_not_share_a_test_environment(self):
+        package = {"targets": [{"name": "suite", "kind": ["test"], "test": True}]}
+        for packages, custom in (([package, package], False), ([package], True)):
+            metadata = json.dumps({"packages": packages})
+            with self.subTest(custom=custom), \
+                    mock.patch.object(build_core, "custom_test_runner", return_value=custom), \
+                    mock.patch.object(build_core, "run", return_value=metadata) as cargo:
+                build_core.parallel_tests()
+                self.assertEqual(cargo.call_args_list[1:], [mock.call(*self.CLIPPY), mock.call(*self.TEST)])
+
     def test_cache_key_skips_feature_gated_tests_only(self):
-        target = {"name": "optional", "test": True, "required-features": ["live"]}
-        with tempfile.TemporaryDirectory() as tmp:
+        suite = {"name": "suite", "kind": ["test"], "test": True}
+        target = {"name": "optional", "kind": ["test"], "test": True, "required-features": ["live"]}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(build_core, "custom_test_runner", return_value=False):
             output = Path(tmp) / "output"
             for is_test in (True, False):
                 output.write_bytes(b"")
                 target["test"] = is_test
-                metadata = json.dumps({"packages": [{"targets": [{"name": "suite", "test": True}, target]}]})
+                metadata = json.dumps({"packages": [{"targets": [suite, target]}]})
                 with self.subTest(test=is_test), \
                         mock.patch.dict(os.environ, GITHUB_OUTPUT=str(output), ImageOS="ubuntu24", ImageVersion="1"), \
                         mock.patch.object(build_core, "run", return_value=metadata), \
@@ -558,7 +604,6 @@ class ParallelTests(unittest.TestCase):
                     self.assertEqual(output.read_text(encoding="utf-8"), expected)
 
     def test_cache_save_replaces_partial_extraction(self):
-        metadata = json.dumps({"packages": [{"targets": [{"name": "suite", "test": True}]}]})
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_core, "ROOT", Path(tmp)), \
                 mock.patch.dict(os.environ, CORE_TEST_CACHE="save"):
             binary = Path(tmp) / "suite-abc"
@@ -571,44 +616,61 @@ class ParallelTests(unittest.TestCase):
             (cache / "stale").touch()
             (cache / "binaries.json").write_bytes(b"{")
 
-            with mock.patch.object(build_core, "run", side_effect=[metadata, self.artifact(str(binary))]):
-                build_core.test_binaries(["cargo", "test"])
+            with mock.patch.object(build_core, "run", return_value=self.artifact(str(binary))):
+                build_core.test_binaries(["cargo", "test"], ["suite"])
             self.assertEqual(sibling.read_bytes(), b"keep")
             self.assertEqual(set(cache.iterdir()), {cache / binary.name, cache / "binaries.json"})
             os.environ["CORE_TEST_CACHE"] = "restore"
-            with mock.patch.object(build_core, "run", return_value=metadata):
-                (cached,), restored = build_core.test_binaries([])
+            (cached,), restored = build_core.test_binaries([], ["suite"])
             self.assertTrue(restored)
             self.assertTrue(Path(cached).samefile(binary))
             self.assertEqual(Path(cached).read_bytes(), b"rebuilt")
 
     def test_cache_requires_complete_intact_test_binaries(self):
         metadata = json.dumps({"packages": [{"targets": [
-            {"name": "suite", "test": True}, {"name": "example", "test": False},
+            {"name": "fast-check", "kind": ["test"], "test": True},
+            {"name": "fast_check", "kind": ["lib"], "test": True},
+            {"name": "disabled", "kind": ["test"], "test": False},
         ]}]})
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_core, "ROOT", Path(tmp)), \
                 mock.patch.dict(os.environ, CORE_TEST_CACHE="save"):
-            binary = Path(tmp) / "suite-abc"
-            binary.write_bytes(b"test")
-            with mock.patch.object(build_core, "run", side_effect=[metadata, self.artifact(str(binary))]):
-                build_core.test_binaries(["cargo", "test"])
+            with mock.patch.object(build_core, "custom_test_runner", return_value=False), \
+                    mock.patch.object(build_core, "run", return_value=metadata):
+                integration, expected = build_core.parallel_test_plan()
+            self.assertEqual(integration, "fast-check")
+            self.assertEqual(expected, ["fast_check", "fast_check"])
+            binaries = [Path(tmp) / f"fast_check-{suffix}" for suffix in ("abc", "def")]
+            for binary in binaries:
+                binary.write_bytes(b"test")
+            messages = "\n".join(self.artifact(str(binary)) for binary in binaries)
+            with mock.patch.object(build_core, "run", return_value=messages):
+                build_core.test_binaries(["cargo", "test"], expected)
             os.environ["CORE_TEST_CACHE"] = "restore"
-            with mock.patch.object(build_core, "run", return_value=metadata):
-                (cached,), restored = build_core.test_binaries([])
-                self.assertTrue(restored)
-                self.assertEqual(Path(cached).read_bytes(), b"test")
-                Path(cached).write_bytes(b"corrupt")
-                with self.assertRaisesRegex(ValueError, "Invalid cached"):
-                    build_core.test_binaries([])
-                Path(cached).with_name("binaries.json").write_text("{}", encoding="utf-8")
+            cached, restored = build_core.test_binaries([], expected)
+            self.assertTrue(restored)
+            self.assertEqual([Path(path).read_bytes() for path in cached], [b"test", b"test"])
+            Path(cached[0]).write_bytes(b"corrupt")
+            with self.assertRaisesRegex(ValueError, "Invalid cached"):
+                build_core.test_binaries([], expected)
+            manifest = Path(cached[0]).with_name("binaries.json")
+            records = json.loads(manifest.read_text(encoding="utf-8"))
+            for binary in binaries:
+                del records[binary.name]
+                manifest.write_text(json.dumps(records), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "mismatch"):
-                    build_core.test_binaries([])
+                    build_core.test_binaries([], expected)
 
 
 class WorkflowContractTests(unittest.TestCase):
+    PUBLIC_PR = "github.event_name == 'pull_request' && !github.event.repository.private"
+    FULL_BUILD = "github.event_name != 'pull_request' || github.event.repository.private"
+
     @classmethod
     def setUpClass(cls):
         cls.workflow = (ROOT / ".github/workflows/build-core.yml").read_text(
+            encoding="utf-8"
+        )
+        cls.vps_workflow = (ROOT / ".github/workflows/vps-server.yml").read_text(
             encoding="utf-8"
         )
 
@@ -622,44 +684,118 @@ class WorkflowContractTests(unittest.TestCase):
         end = self.workflow.find("\n      - ", start + 1)
         return self.workflow[start:end]
 
+    def required_step(self, steps, field, value):
+        matches = [step for step in steps if step.get(field) == value]
+        self.assertEqual(len(matches), 1, f"Expected one step with {field}={value}")
+        self.assertNotIn("continue-on-error", matches[0])
+        return matches[0]
+
+    def check_steps(self, jobs):
+        checks = jobs["checks"]
+        self.assertNotIn("if", checks)
+        self.assertNotIn("continue-on-error", checks)
+        return checks["steps"]
+
+    def assert_test_cache(self, source):
+        steps = self.check_steps(yaml.load(source, Loader=yaml.BaseLoader)["jobs"])
+        gate = self.required_step(steps, "run", "python3 scripts/test_build_core.py")
+        self.assertNotIn("if", gate)
+        inputs = self.required_step(steps, "id", "inputs")
+        self.assertEqual(inputs.get("if"), "github.event_name == 'pull_request'")
+        self.assertEqual(inputs.get("run"), "python3 scripts/build_core.py test-cache-key")
+        restore = self.required_step(steps, "id", "tests")
+        self.assertEqual(restore.get("if"), "steps.inputs.outputs.key != ''")
+        self.assertTrue(restore["uses"].startswith("actions/cache@"))
+        self.assertEqual(restore["with"]["path"], ".ci-state/core-tests")
+        self.assertEqual(restore["with"]["key"], "core-tests-pr-${{ steps.inputs.outputs.key }}")
+        checks = self.required_step(steps, "run", "python3 scripts/build_core.py checks --parallel-tests")
+        self.assertNotIn("if", checks)
+        self.assertEqual(
+            checks["env"]["CORE_TEST_CACHE"],
+            "${{ steps.tests.outputs.cache-hit == 'true' && 'restore' || "
+            "steps.inputs.outputs.key != '' && 'save' || '' }}",
+        )
+
     def test_pr_test_cache_requires_a_key(self):
-        inputs = self.step("Identify PR test inputs")
-        self.assertIn("if: github.event_name == 'pull_request'\n", inputs)
-        self.assertIn("run: python3 scripts/build_core.py test-cache-key", inputs)
-        restore = self.step("Restore matching PR test executables")
-        self.assertIn("if: steps.inputs.outputs.key != ''\n", restore)
-        checks = self.step("Check formatting, run Clippy and test the core")
-        self.assertIn("steps.inputs.outputs.key != '' && 'save' || ''", checks)
+        self.assert_test_cache(self.workflow)
+
+    def assert_vps_gates(self, source):
+        # BaseLoader resolves the shared steps and keeps "on" as a string.
+        workflow = yaml.load(source, Loader=yaml.BaseLoader)
+        for event in ("pull_request", "push"):
+            self.assertIn(".github/workflows/vps-server.yml", workflow["on"][event]["paths"])
+        jobs = workflow["jobs"]
+        command = "python3 scripts/test_build_core.py WorkflowContractTests.test_vps_artifact_gates"
+        gate = self.required_step(self.check_steps(jobs), "run", command)
+        self.assertNotIn("if", gate)
+
+        build = jobs["build-linux"]
+        checked = jobs["build-linux-checked"]
+        self.assertEqual(build.get("if"), self.PUBLIC_PR)
+        self.assertNotIn("needs", build)
+        self.assertEqual(checked.get("if"), self.FULL_BUILD)
+        self.assertEqual(checked.get("needs"), "checks")
+        self.assertIs(checked["steps"], build["steps"])
+
+        for name, job in jobs.items():
+            self.assertNotIn("continue-on-error", job)
+            uploads = [
+                step for step in job.get("steps", [])
+                if step.get("uses", "").lower().startswith("actions/upload-artifact@")
+            ]
+            if name not in ("build-linux", "build-linux-checked"):
+                self.assertEqual(uploads, [], name)
+                continue
+            self.assertEqual(len(uploads), 2, name)
+            artifact, checksum = uploads
+            for upload in uploads:
+                self.assertNotIn("continue-on-error", upload)
+                self.assertEqual(upload["with"]["if-no-files-found"], "error")
+            self.assertEqual(artifact.get("if"), self.FULL_BUILD)
+            self.assertEqual(artifact["with"]["name"], "novel-core-server-linux-x86_64")
+            self.assertEqual(
+                artifact["with"]["path"].splitlines(),
+                ["dist/novel-core-server-linux-x86_64", "dist/SHA256SUMS"],
+            )
+            self.assertEqual(checksum.get("if"), self.PUBLIC_PR)
+            self.assertEqual(checksum["with"]["name"], "novel-core-server-linux-x86_64-checksum")
+            self.assertEqual(checksum["with"]["path"], "dist/SHA256SUMS")
+
+        release = jobs["release"]
+        self.assertEqual(release.get("needs"), ["checks", "build-linux-checked"])
+        self.assertEqual(release.get("if"), "startsWith(github.ref, 'refs/tags/vps-v')")
 
     def test_vps_artifact_gates(self):
-        self.workflow = (ROOT / ".github/workflows/vps-server.yml").read_text(encoding="utf-8")
-        checks = self.job("checks", "build-linux")
-        self.assertIn(
-            "\n      - run: python3 scripts/test_build_core.py WorkflowContractTests.test_vps_artifact_gates\n",
-            checks,
-        )
-        for event, following in (("pull_request", "push"), ("push", "workflow_dispatch")):
-            trigger = self.workflow.split(f"  {event}:\n", 1)[1].split(f"  {following}:\n", 1)[0]
-            self.assertIn("\n      - '.github/workflows/vps-server.yml'\n", trigger)
-        build = self.job("build-linux", "build-linux-checked")
-        checked = self.job("build-linux-checked", "release")
-        release = self.job("release", "__end__")
-        public = "github.event_name == 'pull_request' && !github.event.repository.private"
-        full = "github.event_name != 'pull_request' || github.event.repository.private"
-        self.assertIn(f"\n    if: {public}\n", build)
-        self.assertNotIn("needs:", build)
-        self.assertIn("steps: &linux-build-steps", build)
-        self.assertIn(f"\n    if: {full}\n", checked)
-        self.assertIn("\n    needs: checks\n", checked)
-        self.assertIn("steps: *linux-build-steps", checked)
-        artifact = self.step("Upload private build artifact")
-        checksum = self.step("Upload checksum only for public pull requests")
-        self.assertIn(f"if: {full}\n", artifact)
-        self.assertIn("dist/novel-core-server-linux-x86_64\n            dist/SHA256SUMS", artifact)
-        self.assertIn(f"if: {public}\n", checksum)
-        self.assertIn("path: dist/SHA256SUMS\n", checksum)
-        self.assertIn("needs: [checks, build-linux-checked]", release)
-        self.assertIn("if: startsWith(github.ref, 'refs/tags/vps-v')", release)
+        self.assert_vps_gates(self.vps_workflow)
+
+    def test_checks_must_run_and_propagate_failures(self):
+        for source, check in ((self.workflow, self.assert_test_cache),
+                              (self.vps_workflow, self.assert_vps_gates)):
+            for condition in ("if: false", "continue-on-error: true"):
+                with self.subTest(workflow=source.splitlines()[0], condition=condition):
+                    modified = source.replace("  checks:\n", f"  checks:\n    {condition}\n", 1)
+                    with self.assertRaises(AssertionError):
+                        check(modified)
+
+    def test_commented_workflow_gates_are_rejected(self):
+        for source, check, lines in (
+            (self.workflow, self.assert_test_cache, (
+                "        if: github.event_name == 'pull_request'",
+                "        if: steps.inputs.outputs.key != ''",
+            )),
+            (self.vps_workflow, self.assert_vps_gates, (
+                f"        if: {self.FULL_BUILD}",
+                f"        if: {self.PUBLIC_PR}",
+                "    needs: [checks, build-linux-checked]",
+                "    if: startsWith(github.ref, 'refs/tags/vps-v')",
+            )),
+        ):
+            for line in lines:
+                with self.subTest(gate=line.strip()):
+                    original = f"\n{line}\n"
+                    self.assertEqual(source.count(original), 1)
+                    with self.assertRaises(AssertionError):
+                        check(source.replace(original, f"\n#{line}\n"))
 
     def test_pr_main_checks_and_release_matrix_contracts_are_preserved(self):
         checks = self.job("checks", "build")

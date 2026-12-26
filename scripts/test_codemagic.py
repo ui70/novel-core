@@ -390,6 +390,15 @@ class CodemagicRunnerTests(unittest.TestCase):
             self.assertIn("lld@20 did not provide", detail)
             self.assertIn("lld-link", detail)
 
+    def test_workflow_contracts_use_bootstrapped_yaml(self):
+        self.assertIn("PyYAML", run_codemagic.PYTHON_TOOLS)
+        with mock.patch.object(run_codemagic, "run") as run:
+            run_codemagic.checks()
+        run.assert_any_call(
+            [run_codemagic.VENV / "bin" / "python", ROOT / "scripts/test_build_core.py"],
+            env=run_codemagic.tool_env(), cwd=ROOT,
+        )
+
     def test_python_bootstrap_exposes_zig_and_cargo_tool_paths(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

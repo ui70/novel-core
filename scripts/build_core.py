@@ -292,22 +292,49 @@ def check_format():
     run("rustfmt", "--config-path", "rustfmt.toml", "--config", "skip_children=true", "--check", *files)
 
 
-def cacheable_test_targets():
+def custom_test_runner():
+    if "CARGO_BUILD_TARGET" in os.environ or any(
+        re.fullmatch(r"CARGO_TARGET_.*_RUNNER", key) for key in os.environ
+    ):
+        return True
+    # Cargo searches from the invocation directory, not the manifest directory.
+    home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+    for directory in [*(path / ".cargo" for path in (ROOT, *ROOT.parents)), home]:
+        for name in ("config", "config.toml"):
+            path = directory / name
+            if not path.is_file():
+                continue
+            config = tomllib.loads(path.read_text(encoding="utf-8"))
+            if "include" in config or "target" in config.get("build", {}) or any(
+                "runner" in target for target in config.get("target", {}).values()
+            ):
+                return True
+    return False
+
+
+def parallel_test_plan():
+    """Only share a Cargo runner across ordinary tests of one library package."""
     metadata = json.loads(run(
         "cargo", "metadata", "--manifest-path", "rust/Cargo.toml", "--locked",
         "--no-deps", "--format-version", "1", capture=True,
     ))
-    targets = [target for package in metadata["packages"] for target in package["targets"]
-               if target["test"]]
-    # Metadata lists feature-gated targets even when Cargo will skip them.
-    if any(target.get("required-features") for target in targets):
-        print("Skipping executable cache so Cargo can select feature-gated tests")
+    if len(metadata["packages"]) != 1 or custom_test_runner():
         return None
-    return sorted(target["name"] for target in targets)
+    targets = metadata["packages"][0]["targets"]
+    # Binaries, build scripts and feature selection can require additional outputs
+    # or cause Cargo to skip targets listed by metadata.
+    if any(set(t["kind"]) - {"lib", "rlib", "staticlib", "cdylib", "test"} for t in targets):
+        return None
+    tests = [t for t in targets if t["test"]]
+    integration = next((t for t in tests if t["kind"] == ["test"]), None)
+    if not integration or any(t.get("required-features") for t in tests):
+        return None
+    return integration["name"], sorted(t["name"].replace("-", "_") for t in tests)
 
 
 def test_cache_key():
-    if cacheable_test_targets() is None:
+    if parallel_test_plan() is None:
+        print("Using native cargo test without executable caching")
         return
     tree = subprocess.check_output([
         "git", "ls-tree", "-r", "HEAD", "--", ".cargo", ".gitattributes", "assets",
@@ -327,13 +354,12 @@ def verify_test_targets(binaries, expected):
         raise ValueError(f"Test executable mismatch: expected {expected}, found {actual}")
 
 
-def test_binaries(test):
+def test_binaries(test, expected):
     """Return the runnable harnesses and whether they came from the cache."""
     cache = ROOT / ".ci-state/core-tests"
     manifest = cache / "binaries.json"
     mode = os.environ.get("CORE_TEST_CACHE")
-    expected = cacheable_test_targets() if mode in ("save", "restore") else None
-    if mode == "restore" and expected is not None:
+    if mode == "restore":
         records = json.loads(manifest.read_text(encoding="utf-8"))
         binaries = []
         for name, checksum in records.items():
@@ -350,8 +376,8 @@ def test_binaries(test):
         item = json.loads(line)
         if item["reason"] == "compiler-artifact" and item["profile"]["test"] and item["executable"]:
             binaries.append(item["executable"])
-    if mode == "save" and expected is not None:
-        verify_test_targets(binaries, expected)
+    verify_test_targets(binaries, expected)
+    if mode == "save":
         # A failed cache extraction can leave partial binaries and an old manifest.
         if cache.parent.is_symlink():
             raise ValueError(f"Refusing to clear test cache through a symlink: {cache.parent}")
@@ -372,19 +398,15 @@ def test_binaries(test):
 
 
 def parallel_tests():
-    """Let Cargo build its default targets, then overlap independent test processes."""
+    """Run the harnesses under Cargo so they inherit its working directory and environment."""
     test = ["cargo", "test", "--manifest-path", "rust/Cargo.toml", "--locked"]
-    binaries, restored = test_binaries(test)
-    if not binaries:
-        raise ValueError("Cargo reported no test executables")
-
-    # Start the suites with network timeouts first. New targets run automatically.
-    slow = {"playback_recovery", "device_pool", "decoder_retry_mixed", "device_pool_no_key"}
-    binaries.sort(key=lambda path: Path(path).name.rsplit("-", 1)[0] not in slow)
-
-    def execute(binary):
-        print(f"Running {binary}", flush=True)
-        subprocess.run([binary], cwd=ROOT / "rust", check=True)
+    plan = parallel_test_plan()
+    if plan is None:
+        clippy()
+        run(*test)
+        return
+    integration, expected = plan
+    binaries, restored = test_binaries(test, expected)
 
     # A cache hit still needs a library build for doctests. Use separate target
     # directories in that case so Cargo can lint while building the library.
@@ -392,10 +414,16 @@ def parallel_tests():
     if restored and (ROOT / "rust/target").is_dir():
         lint_dir = Path(os.environ["RUNNER_TEMP"]) / "lint"
         shutil.copytree(ROOT / "rust/target", lint_dir)
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=2) as pool:
+        manifest = Path(tmp) / "tests.json"
+        write_json(manifest, binaries)
+        runner = [sys.executable, str(Path(__file__).with_name("run_core_tests.py")), str(manifest)]
         lint = pool.submit(clippy, lint_dir)
         docs = pool.submit(run, *test, "--doc")
-        list(pool.map(execute, binaries))
+        run(*test, "--test", integration, "--config",
+            "target.'cfg(all())'.runner=" + json.dumps(runner, ensure_ascii=False))
+        if not manifest.with_suffix(".done").is_file():
+            raise ValueError("Cargo did not complete the parallel test runner")
         lint.result()
         docs.result()
 

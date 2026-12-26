@@ -39,6 +39,7 @@ RUSTUP_INIT_URL = (
 )
 RUSTUP_INIT_SHA256 = "63752a1919a3a4793173ec70f8f212621a7ce38ba6a246095984482f4de20f9f"
 PYTHON_TOOLS = {
+    "PyYAML": "6.0.3",
     "cargo-xwin": "0.25.0",
     "cargo-zigbuild": "0.25.0",
     "ziglang": "0.17.1",
@@ -456,7 +457,7 @@ def ensure_llvm():
 def python_tool_versions():
     script = (
         "import importlib.metadata as m, json; "
-        "names=('cargo-xwin','cargo-zigbuild','ziglang'); "
+        f"names={tuple(PYTHON_TOOLS)!r}; "
         "print(json.dumps({n: m.version(n) for n in names}))"
     )
     check = subprocess.run(
@@ -820,7 +821,7 @@ def fetch_ios_shell():
 
 def checks():
     env = tool_env()
-    run_python("scripts/test_build_core.py", env=env)
+    run([VENV / "bin" / "python", ROOT / "scripts/test_build_core.py"], env=env, cwd=ROOT)
     run_python("scripts/test_codemagic.py", env=env)
     run_python("scripts/test_sync_core_release.py", env=env)
     run_python("scripts/build_core.py", "checks", env=env)

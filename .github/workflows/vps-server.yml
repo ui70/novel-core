@@ -37,7 +37,12 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Ensure PyYAML is available for workflow tests
+        run: |
+          python3 -c 'import yaml' || python3 -m pip install --target "$RUNNER_TEMP/workflow-deps" PyYAML==6.0.3
       - run: python3 scripts/test_build_core.py WorkflowContractTests.test_vps_artifact_gates
+        env:
+          PYTHONPATH: ${{ runner.temp }}/workflow-deps
       - name: Ensure rustfmt and clippy components
         run: |
           installed=$(rustup component list --installed)
