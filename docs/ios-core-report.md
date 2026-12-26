@@ -16,7 +16,9 @@
 | `core-ios-sim-arm64` | `aarch64-apple-ios-sim` | `fqapi_core-1.0.207+212-ios-sim-arm64.a` |
 | `core-ios-sim-x86_64` | `x86_64-apple-ios` | `fqapi_core-1.0.207+212-ios-sim-x86_64.a` |
 
-三个 target 复用现有 iOS 条件编译和 C 实现。默认成本是三次编译加三次静态 SDK／链接校验；仅手动选择真加载时才增加两个 Flutter 模拟器宿主。默认五个 macOS job 均使用 `macos-15`（Apple Silicon）：`macos-x86_64` 与 `ios-sim-x86_64` 通过显式 Cargo target 和 Xcode `--target` 交叉编译、链接；只有手动 x86 模拟器真加载仍使用 `macos-15-intel`。真机和模拟器 ARM64 的 Mach-O 平台不同，不能互换或合并。两种模拟器分别发布，组装方可只合并两份模拟器 `.a`。
+三个 target 复用现有 iOS 条件编译和 C 实现。默认成本是三次编译加三次静态 SDK／链接校验；仅手动选择真加载时才增加两个 Flutter 模拟器宿主。默认五个 macOS job 均使用 `macos-15`（Apple Silicon）：`macos-x86_64` 与 `ios-sim-x86_64` 通过显式 Cargo target 和 Xcode `--target` 交叉编译、链接；手动 x86 模拟器真加载使用 `macos-15-intel`。真机和模拟器 ARM64 的 Mach-O 平台不同，不能互换或合并。两种模拟器分别发布，组装方可只合并两份模拟器 `.a`。
+
+当 Apple Silicon 运行器持续排队时，可在分支上手动启动 Build core，勾选 `validate_release` 和 `intel_preflight`，关闭 `verify_ios_runtime`。这会用 `macos-15-intel` 交叉编译五个 Apple 目标，保留三份 iOS 静态链接验证和九产物组装。标签构建与模拟器真加载忽略该备用选项。Intel 机型也可能排队，切换后仍需确认九项产物和组装全部通过。
 
 候选位于 `dist/<平台键>/`，内部 `metadata.json` 绑定源码提交、Rust 树、App 版本、target、库 SHA256、大小、工具链与静态校验证据，并附 `ios-static-validation.log`。手动真加载时再写入成功握手记录及 `ios-validation.log`。Release 仍只上传九个原始成品库，内部元数据和日志不进入 Release。
 

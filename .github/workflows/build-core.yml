@@ -33,6 +33,11 @@ on:
         required: false
         type: boolean
         default: false
+      intel_preflight:
+        description: Use Intel Macs for static branch validation when Apple Silicon capacity is limited
+        required: false
+        type: boolean
+        default: false
       verify_ios_runtime:
         description: With validate_release, also run Flutter iOS simulator runtime handshakes for bridge or binding changes
         required: false
@@ -116,7 +121,14 @@ jobs:
     if: >-
       startsWith(github.ref, 'refs/tags/core-v') ||
       (github.event_name == 'workflow_dispatch' && inputs.validate_release)
-    runs-on: ${{ matrix.runtime_runner && github.event_name == 'workflow_dispatch' && inputs.verify_ios_runtime && matrix.runtime_runner || matrix.runner }}
+    # Static Apple builds cross-compile for the matrix target. A runtime
+    # handshake requires its matching host. Never change tag runner selection.
+    runs-on: >-
+      ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
+          inputs.validate_release && inputs.intel_preflight && !inputs.verify_ios_runtime &&
+          matrix.runner == 'macos-15' && 'macos-15-intel' ||
+          matrix.runtime_runner && github.event_name == 'workflow_dispatch' &&
+          inputs.verify_ios_runtime && matrix.runtime_runner || matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false

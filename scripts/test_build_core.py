@@ -1159,12 +1159,6 @@ class WorkflowContractTests(unittest.TestCase):
             "ios-sim-x86_64": "macos-15",
         })
         self.assertIn("runtime_runner: macos-15-intel", build)
-        self.assertIn(
-            "runs-on: ${{ matrix.runtime_runner && github.event_name == "
-            "'workflow_dispatch' && inputs.verify_ios_runtime && "
-            "matrix.runtime_runner || matrix.runner }}",
-            build,
-        )
         for job in (build, assemble):
             self.assertIn("startsWith(github.ref, 'refs/tags/core-v')", job)
             self.assertIn(
@@ -1175,6 +1169,26 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("if: startsWith(github.ref, 'refs/tags/core-v')", sync)
         self.assertNotIn("types: [published]", self.workflow)
         self.assertNotRegex(self.workflow, r"gh\s+pr\s+merge|--auto-merge")
+
+    def test_intel_fallback_only_for_opt_in_static_branch_preflights(self):
+        workflow = yaml.load(self.workflow, Loader=yaml.BaseLoader)
+        inputs = workflow["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(inputs["intel_preflight"]["default"], "false")
+        self.assertEqual(inputs["intel_preflight"]["type"], "boolean")
+        build = workflow["jobs"]["build"]
+        self.assertEqual(
+            " ".join(build["runs-on"].split()),
+            "${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && "
+            "inputs.validate_release && inputs.intel_preflight && !inputs.verify_ios_runtime && "
+            "matrix.runner == 'macos-15' && 'macos-15-intel' || "
+            "matrix.runtime_runner && github.event_name == 'workflow_dispatch' && "
+            "inputs.verify_ios_runtime && matrix.runtime_runner || matrix.runner }}",
+        )
+        self.assertEqual(
+            [(item["platform"], item["runtime_runner"])
+             for item in build["strategy"]["matrix"]["include"] if "runtime_runner" in item],
+            [("ios-sim-x86_64", "macos-15-intel")],
+        )
 
     def test_release_defaults_to_static_ios_checks(self):
         static_step = self.step("Verify iOS archive statically against the SDK and bindings")
@@ -1197,7 +1211,6 @@ class WorkflowContractTests(unittest.TestCase):
         runtime_run = self.step("Run manual iOS simulator runtime handshake")
         self.assertIn("scripts/build_core.py verify-ios", runtime_run)
         self.assertIn("--device auto", runtime_run)
-        self.assertEqual(self.workflow.count("macos-15-intel"), 1)
 
     def test_manual_runtime_mode_reaches_assembly_requirement(self):
         self.assertIn(
