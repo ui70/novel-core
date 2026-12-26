@@ -59,14 +59,48 @@ jobs:
           test -x guest-rust/toolchains/1.99.1-aarch64-apple-darwin/bin/rustc
           CARGO_HOME="$PWD/guest-cargo" cargo fetch --manifest-path source/rust/Cargo.toml --locked
 
+      - name: Pin Go for the iDroid firmware helper
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.26.12'
+          cache: false
+
+      # This action revision reuses work-dir/iDroid when it contains a Git checkout.
+      # Its URL mode uses curl, so it can consume the verified local Xcode archive.
+      - name: Stage pinned iDroid and verify Xcode before extraction
+        env:
+          IDROID_REV: 1a7bdada05131e92e64c99215f5cbeb6381c6528
+          XCODE_SHA256: c04a30720cd197c880d288b67346fccc023b634e8106d0053c4f115c22db745d
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(go env GOVERSION)" = go1.26.12
+          src="$RUNNER_TEMP/idroid-work/iDroid"
+          git init --quiet "$src"
+          git -C "$src" fetch --no-tags --depth=1 https://github.com/tiann/iDroid.git "$IDROID_REV"
+          git -C "$src" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$src" rev-parse HEAD)" = "$IDROID_REV"
+          # toolchain-xcode-27.3 / xcode-27.3-trimmed.tar.zst
+          asset="$RUNNER_TEMP/xcode-27.3-trimmed.tar.zst"
+          gh api repos/owngoal-dev/xcodebuild-linux-action-arm64/releases/assets/946961572 \
+            -H 'Accept: application/octet-stream' > "$asset"
+          printf '%s  %s\n' "$XCODE_SHA256" "$asset" | sha256sum -c -
+          jq -n --arg go "$(go env GOVERSION)" \
+            '{run_id: env.GITHUB_RUN_ID, workflow_commit: env.GITHUB_SHA, go: $go,
+              idroid_commit: env.IDROID_REV, xcode_sha256: env.XCODE_SHA256}' > toolchain.json
+
       - name: Provision iDroid and Apple Xcode 27.3
         id: xcode
         uses: owngoal-dev/xcodebuild-linux-action-arm64@c0ca50d52c8bb23a05502d997573c8e765a6c0a5
+        env:
+          GOTOOLCHAIN: local
         with:
+          work-dir: ${{ runner.temp }}/idroid-work
           enable-network: 'false'
-          toolchain-tag: toolchain-xcode-27.3
-          toolchain-asset: xcode-27.3-trimmed.tar.zst
+          toolchain-mode: url
+          toolchain-url: file://${{ runner.temp }}/xcode-27.3-trimmed.tar.zst
           toolchain-extras-asset: ''
+          github-token: ''
 
       - name: Build and verify the released static libraries inside iDroid
         env:
@@ -104,11 +138,12 @@ jobs:
             -- /bin/bash /work/workspace/guest.sh
 
       - name: Compare archive type, platform, architecture and all public definitions
+        shell: python3 {0}
         run: |
-          python3 - <<'PY'
           import hashlib
           import json
           import struct
+          from collections import Counter
           from pathlib import Path
 
           # Read Darwin ar members and Mach-O nlist_64. Exclude undefined,
@@ -118,7 +153,8 @@ jobs:
               if blob[:8] != b"!<arch>\n":
                   raise ValueError(f"{path} is not a static archive")
               symbols = set()
-              platforms = set()
+              unversioned = Counter()
+              saw_platform = False
               pos = 8
               while pos < len(blob):
                   header = blob[pos:pos+60]
@@ -133,14 +169,26 @@ jobs:
                       name, obj = obj[:length], obj[length:]
                   if name.startswith(b"__.SYMDEF"):
                       continue
-                  magic, arch, _, kind, count = struct.unpack_from("<5I", obj)
+                  magic, arch, _, kind, count, cmdsize = struct.unpack_from("<6I", obj)
                   if (magic, arch, kind) != (0xfeedfacf, cpu, 1):
                       raise ValueError(f"Expected a matching 64-bit Mach-O object in {path}")
+                  name = name.rstrip(b"\0")
+                  platforms = []
                   offset = 32
                   for _ in range(count):
                       cmd, length = struct.unpack_from("<II", obj, offset)
+                      if length < 8 or offset + length > min(32 + cmdsize, len(obj)):
+                          raise ValueError(f"Bad load command in {path}({name!r})")
                       if cmd == 0x32:  # LC_BUILD_VERSION
-                          platforms.add(struct.unpack_from("<I", obj, offset+8)[0])
+                          if length < 24:
+                              raise ValueError(f"Truncated LC_BUILD_VERSION in {path}({name!r})")
+                          platforms.append(struct.unpack_from("<I", obj, offset+8)[0])
+                      elif cmd == 0x25:  # LC_VERSION_MIN_IPHONEOS predates arm64 simulators.
+                          if length != 16:
+                              raise ValueError(f"Invalid LC_VERSION_MIN_IPHONEOS in {path}({name!r})")
+                          platforms.append(7 if arch == 0x01000007 else 2)
+                      elif cmd in (0x24, 0x2f, 0x30):  # macOS, tvOS, watchOS
+                          raise ValueError(f"Non-iOS object in {path}({name!r})")
                       if cmd == 2:  # LC_SYMTAB
                           start, n, strings, size = struct.unpack_from("<4I", obj, offset+8)
                           table = obj[strings:strings+size]
@@ -152,9 +200,18 @@ jobs:
                                   continue
                               symbols.add(table[index:table.index(b"\0", index)].decode())
                       offset += length
-              if platforms != {platform} or not symbols:
-                  raise ValueError(f"Wrong Mach-O platform {platforms} or missing symbols in {path}")
-              return symbols, hashlib.sha256(blob).hexdigest()
+                  if offset != 32 + cmdsize:
+                      raise ValueError(f"Inconsistent load commands in {path}({name!r})")
+                  if not platforms:
+                      # Allow only exact copies of untagged assembly members in the pinned release.
+                      unversioned[name, hashlib.sha256(obj).hexdigest()] += 1
+                  elif platforms != [platform]:
+                      raise ValueError(f"Unexpected platforms {platforms} in {path}({name!r})")
+                  else:
+                      saw_platform = True
+              if not saw_platform or not symbols:
+                  raise ValueError(f"Missing platform or symbols in {path}")
+              return symbols, hashlib.sha256(blob).hexdigest(), unversioned
 
           for target, cpu, platform in (
               ("ios-arm64", 0x0100000c, 2),
@@ -163,8 +220,10 @@ jobs:
           ):
               name = f"fqapi_core-1.0.208+224-{target}.a"
               output = Path("source/dist") / target
-              expected, original_sha = inspect(Path("reference") / name, cpu, platform)
-              actual, sha = inspect(output / name, cpu, platform)
+              expected, original_sha, allowed = inspect(Path("reference") / name, cpu, platform)
+              actual, sha, unversioned = inspect(output / name, cpu, platform)
+              if extra := unversioned - allowed:
+                  raise ValueError(f"{target} has objects without platform metadata: {extra}")
               if len(expected) != 78 or actual != expected:
                   raise ValueError(f"{target} exports differ: missing {expected-actual}, extra {actual-expected}")
               metadata = json.loads((output / "metadata.json").read_text())
@@ -172,7 +231,6 @@ jobs:
                   raise ValueError(f"Static validation digest mismatch for {target}")
               (output / "exports.txt").write_text("".join(s + "\n" for s in sorted(actual)))
               print(f"{target}: {len(actual)} public symbols match, sha256={sha}, byte identical={sha == original_sha}")
-          PY
 
       - name: Upload verified experimental libraries and evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -184,6 +242,7 @@ jobs:
             source/dist/ios-*/ios-static-validation.log
             source/dist/ios-*/exports.txt
             timings.md
+            toolchain.json
           if-no-files-found: error
           retention-days: 7
 
