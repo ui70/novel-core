@@ -46,7 +46,9 @@ permissions:
   actions: read
 
 concurrency:
-  group: core-${{ github.ref }}
+  # A full manual validation can wait on macOS runners. Keep main's
+  # checks-only pushes independent, without changing PR or tag groups.
+  group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'core-checks' || 'core' }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
