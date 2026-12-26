@@ -2,6 +2,7 @@
 """Build, validate, publish, and sync novel-core from Codemagic."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -757,13 +758,9 @@ def verify_bootstrap_toolchain(env, targets):
     return tools
 
 
-def bootstrap():
-    machine = assert_free_machine()
+def install_rust(targets):
     download_rustup()
-    ensure_llvm()
-    ensure_python_tools()
     env = tool_env()
-    targets = [target for target, _, _ in build_core.TARGETS.values()]
     run(
         [
             "rustup",
@@ -782,7 +779,22 @@ def bootstrap():
         ],
         env=env,
     )
-    tools = verify_bootstrap_toolchain(env, targets)
+
+
+def bootstrap():
+    machine = assert_free_machine()
+    targets = [target for target, _, _ in build_core.TARGETS.values()]
+    # Each installer owns a separate location (rustup, Homebrew and venv).
+    # Keep both Homebrew formulae in one worker and verify only after all pass.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        installs = [
+            pool.submit(install_rust, targets),
+            pool.submit(ensure_llvm),
+            pool.submit(ensure_python_tools),
+        ]
+        for install in installs:
+            install.result()
+    tools = verify_bootstrap_toolchain(tool_env(), targets)
     return {"machine": machine, "tools": tools}
 
 
@@ -834,9 +846,8 @@ def build_all():
     built = []
     for platform_key in PLATFORMS:
         started = time.monotonic()
-        run_python(
-            "scripts/build_core.py", "setup", "--platform", platform_key, env=env
-        )
+        # Bootstrap installed and verified every target on this same M2.
+        # The build command still validates the source and platform itself.
         run_python(
             "scripts/build_core.py", "build", "--platform", platform_key, env=env
         )

@@ -13,6 +13,8 @@ Linux 与 Windows 在 M2 上分别由 `cargo-zigbuild` 和 `cargo-xwin` 交叉�
 - 免费额度只覆盖 macOS M2。Codemagic 的 Linux 与 Windows 机器没有免费分钟，本配置因此用
   一台 M2 顺序构建九个平台：Linux 使用 `cargo-zigbuild`，Windows 使用 `cargo-xwin`，
   Android 使用 macOS NDK，三个 Apple target 原生或交叉编译。
+- Bootstrap 在同一台 M2 上并行准备 Rust 工具链、Homebrew 和 Python 虚拟环境。三个安装任务
+  都成功后再验证工具和全部目标。后续九次构建共用这套工具链，各自继续检查源码和产物。
 - Bootstrap 会分别安装 Homebrew 的 `llvm@20` 与 `lld@20`；后者提供独立的 `lld-link`。
   `ziglang==0.17.1` 的 macOS wheel 只安装 `ziglang/zig` 而不创建 `zig` 命令，因此 Bootstrap
   会在私有 venv 中生成委托给 `python -m ziglang` 的 `zig` 包装脚本，并显式设置
