@@ -193,9 +193,10 @@ class CodemagicWorkflowContractTests(unittest.TestCase):
 
 class GitHubFallbackContractTests(unittest.TestCase):
     def test_github_workflow_keeps_matrix_and_runs_codemagic_tests(self):
-        workflow = (ROOT / ".github/workflows/build-core.yml").read_text(
-            encoding="utf-8"
-        )
+        workflows = ROOT / ".github/workflows"
+        workflow = (workflows / "build-core.yml").read_text(encoding="utf-8")
+        ios = (workflows / "build-ios.yml").read_text(encoding="utf-8")
+        self.assertIn("uses: ./.github/workflows/build-ios.yml", workflow)
         for platform in (
             "android-arm64",
             "android-armv7",
@@ -203,12 +204,12 @@ class GitHubFallbackContractTests(unittest.TestCase):
             "linux-x86_64",
             "macos-arm64",
             "macos-x86_64",
-            "ios-arm64",
-            "ios-sim-arm64",
-            "ios-sim-x86_64",
         ):
             with self.subTest(platform=platform):
                 self.assertIn(f"platform: {platform}", workflow)
+        for platform in ("ios-arm64", "ios-sim-arm64", "ios-sim-x86_64"):
+            with self.subTest(platform=platform):
+                self.assertIn(f"core-{platform}", ios)
         self.assertIn("python3 scripts/test_codemagic.py", workflow)
         self.assertGreaterEqual(workflow.count("- 'codemagic.yaml'"), 2)
         self.assertIn("validate_release:", workflow)

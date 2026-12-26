@@ -610,7 +610,10 @@ class WorkflowContractTests(unittest.TestCase):
         )
         sync_job = workflow.split("  sync-novel-sound:", 1)[1]
         self.assertIn("needs: [release]", sync_job)
-        self.assertIn("if: startsWith(github.ref, 'refs/tags/core-v')", sync_job)
+        self.assertIn(
+            "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')",
+            sync_job,
+        )
         self.assertIn("fetch-depth: 0", sync_job)
         self.assertIn("permissions:\n      contents: read", sync_job)
         self.assertEqual(
