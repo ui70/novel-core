@@ -85,6 +85,8 @@ jobs:
         env:
           PYTHONPATH: ${{ runner.temp }}/workflow-deps
       - run: python3 scripts/test_codemagic.py
+        env:
+          PYTHONPATH: ${{ runner.temp }}/workflow-deps
       - name: Identify PR test inputs
         id: inputs
         if: github.event_name == 'pull_request'

@@ -833,8 +833,8 @@ def fetch_ios_shell():
 
 def checks():
     env = tool_env()
-    run([VENV / "bin" / "python", ROOT / "scripts/test_build_core.py"], env=env, cwd=ROOT)
-    run_python("scripts/test_codemagic.py", env=env)
+    for test in ("test_build_core.py", "test_codemagic.py"):
+        run([VENV / "bin" / "python", ROOT / "scripts" / test], env=env, cwd=ROOT)
     run_python("scripts/test_sync_core_release.py", env=env)
     run_python("scripts/build_core.py", "checks", env=env)
     return {}
