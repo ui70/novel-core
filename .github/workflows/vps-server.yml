@@ -37,55 +37,134 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Ensure PyYAML is available for workflow tests
+        run: |
+          python3 -c 'import yaml' || python3 -m pip install --target "$RUNNER_TEMP/workflow-deps" PyYAML==6.0.3
+      - run: python3 scripts/test_build_core.py WorkflowContractTests.test_vps_artifact_gates
+        env:
+          PYTHONPATH: ${{ runner.temp }}/workflow-deps
       - name: Ensure rustfmt and clippy components
         run: |
-          rustup component add rustfmt clippy
+          installed=$(rustup component list --installed)
+          if ! grep -q '^rustfmt-' <<< "$installed" || ! grep -q '^clippy-' <<< "$installed"; then
+            rustup component add rustfmt clippy
+          fi
           rustc --version
           cargo --version
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: vps-server
           key: vps-checks
-      - name: Check formatting
-        run: rustfmt --config-path rustfmt.toml --check vps-server/src/*.rs vps-server/tests/*.rs
-      - name: Run clippy
-        run: cargo clippy --manifest-path vps-server/Cargo.toml --locked --all-targets -- -D warnings
-      - name: Run tests
-        run: cargo test --manifest-path vps-server/Cargo.toml --locked
+      - name: Check formatting, run Clippy and tests
+        run: |
+          rustfmt --config-path rustfmt.toml --check vps-server/src/*.rs vps-server/tests/*.rs &
+          fmt=$!
+          # Different target directories avoid Cargo's exclusive build lock.
+          if [[ -d vps-server/target ]]; then
+            cp -a vps-server/target "$RUNNER_TEMP/lint"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/lint"
+          fi
+          cargo clippy --manifest-path vps-server/Cargo.toml --locked --all-targets -- -D warnings &
+          lint=$!
+          unset CARGO_TARGET_DIR
+          cargo test --manifest-path vps-server/Cargo.toml --locked
+          wait "$lint"
+          wait "$fmt"
       - name: Validate deploy script syntax
         run: bash -n deploy/vps/deploy.sh
 
+  # Public PRs upload only a checksum, so the build can run alongside checks.
   build-linux:
     name: Build Linux x86_64 release
-    needs: checks
+    if: github.event_name == 'pull_request' && !github.event.repository.private
     runs-on: ubuntu-22.04
     timeout-minutes: 45
-    steps:
+    steps: &linux-build-steps
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Ensure x86_64-unknown-linux-gnu target
         run: rustup target add x86_64-unknown-linux-gnu
+      - name: Identify PR build inputs
+        if: github.event_name == 'pull_request'
+        id: inputs
+        run: |
+          inputs="$RUNNER_TEMP/vps-build-inputs"
+          git ls-tree -r HEAD -- .cargo .gitattributes assets rust vps-server .github/workflows/vps-server.yml > "$inputs"
+          test -s "$inputs"
+          {
+            rustc -vV
+            cargo -V
+            echo "${ImageOS:?} ${ImageVersion:?}"
+          } >> "$inputs"
+          digest=$(sha256sum "$inputs")
+          echo "key=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - name: Restore matching PR binary
+        if: github.event_name == 'pull_request'
+        id: binary
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist
+          key: vps-linux-pr-${{ steps.inputs.outputs.key }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        if: steps.binary.outputs.cache-hit != 'true'
         with:
           workspaces: vps-server
-          key: vps-build-linux-x86_64
+          # Keep the original build-linux cache available to both job IDs.
+          shared-key: vps-build-linux-x86_64-build-linux
       - name: Build release binary
-        run: >-
-          cargo build
-          --manifest-path vps-server/Cargo.toml
-          --release
-          --locked
-          --target x86_64-unknown-linux-gnu
+        if: steps.binary.outputs.cache-hit != 'true'
+        run: |
+          build=(cargo build --manifest-path vps-server/Cargo.toml --release --locked --target x86_64-unknown-linux-gnu)
+          if [[ "$GITHUB_EVENT_NAME" != pull_request || ! -d vps-server/target ]]; then
+            "${build[@]}"
+            exit 0
+          fi
+
+          # Build all core library formats concurrently with the server's rlib-only dependency.
+          cp -a vps-server/target "$RUNNER_TEMP/core-target"
+          "${build[@]}" -p fqapi_core --target-dir "$RUNNER_TEMP/core-target" &
+          core_pid=$!
+          cat > "$RUNNER_TEMP/server-rustc" <<'SH'
+          #!/usr/bin/env bash
+          set -eu
+          if [[ "${CARGO_CRATE_NAME:-}" == fqapi_core ]]; then
+            echo "Compiling the server dependency from $CARGO_CRATE_NAME" >&2
+            args=()
+            while (( $# )); do
+              if [[ "$1" == --crate-type && ( "$2" == cdylib || "$2" == staticlib ) ]]; then
+                shift 2
+              else
+                args+=("$1")
+                shift
+              fi
+            done
+            exec "${args[@]}" -C linker-plugin-lto
+          fi
+          exec "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/server-rustc"
+          RUSTC_WRAPPER="$RUNNER_TEMP/server-rustc" "${build[@]}"
+          wait "$core_pid"
       - name: Package binary and SHA256SUMS
+        if: steps.binary.outputs.cache-hit != 'true'
         run: |
           mkdir -p dist
           cp vps-server/target/x86_64-unknown-linux-gnu/release/novel-core-server dist/novel-core-server-linux-x86_64
           chmod 0755 dist/novel-core-server-linux-x86_64
           (cd dist && sha256sum novel-core-server-linux-x86_64 > SHA256SUMS)
-          cat dist/SHA256SUMS
+      - name: Verify packaged binary
+        run: |
+          cd dist
+          binary=novel-core-server-linux-x86_64
+          [[ -f "$binary" && -x "$binary" && ! -L "$binary" ]]
+          [[ -f SHA256SUMS && ! -L SHA256SUMS ]]
+          sha256sum "$binary" | cmp - SHA256SUMS
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
       - name: Upload private build artifact
+        if: github.event_name != 'pull_request' || github.event.repository.private
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: novel-core-server-linux-x86_64
@@ -94,10 +173,26 @@ jobs:
             dist/SHA256SUMS
           retention-days: 14
           if-no-files-found: error
+      - name: Upload checksum only for public pull requests
+        if: github.event_name == 'pull_request' && !github.event.repository.private
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: novel-core-server-linux-x86_64-checksum
+          path: dist/SHA256SUMS
+          retention-days: 14
+          if-no-files-found: error
+
+  build-linux-checked:
+    name: Build Linux x86_64 release after checks
+    needs: checks
+    if: github.event_name != 'pull_request' || github.event.repository.private
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps: *linux-build-steps
 
   release:
     name: Publish private GitHub Release
-    needs: build-linux
+    needs: [checks, build-linux-checked]
     if: startsWith(github.ref, 'refs/tags/vps-v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15

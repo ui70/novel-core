@@ -57,15 +57,49 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - name: Read pinned Rust version
+        id: rust
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        run: |
+          version=$(jq -er '.rust_toolchain | select(test("^[0-9]+[.][0-9]+[.][0-9]+$"))' release.json)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Restore the pinned Linux toolchain
+        id: toolchain
+        if: steps.rust.outputs.version != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup/toolchains/${{ steps.rust.outputs.version }}-x86_64-unknown-linux-gnu
+          key: rust-linux-x64-rustfmt-clippy-${{ steps.rust.outputs.version }}
       - run: python3 scripts/build_core.py setup
+        env:
+          CORE_TOOLCHAIN_CACHE_HIT: ${{ steps.toolchain.outputs.cache-hit }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           workspaces: rust
           key: checks
       - run: python3 scripts/test_sync_core_release.py
+      - name: Ensure PyYAML is available for workflow tests
+        run: |
+          python3 -c 'import yaml' || python3 -m pip install --target "$RUNNER_TEMP/workflow-deps" PyYAML==6.0.3
       - run: python3 scripts/test_build_core.py
+        env:
+          PYTHONPATH: ${{ runner.temp }}/workflow-deps
       - run: python3 scripts/test_codemagic.py
-      - run: python3 scripts/build_core.py checks
+      - name: Identify PR test inputs
+        id: inputs
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/build_core.py test-cache-key
+      - name: Restore matching PR test executables
+        if: steps.inputs.outputs.key != ''
+        id: tests
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci-state/core-tests
+          key: core-tests-pr-${{ steps.inputs.outputs.key }}
+      - name: Check formatting, run Clippy and test the core
+        env:
+          CORE_TEST_CACHE: ${{ steps.tests.outputs.cache-hit == 'true' && 'restore' || steps.inputs.outputs.key != '' && 'save' || '' }}
+        run: python3 scripts/build_core.py checks --parallel-tests
 
   build:
     name: Build ${{ matrix.platform }}

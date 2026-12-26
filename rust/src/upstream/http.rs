@@ -10,14 +10,17 @@
 //! is recorded, and the redirect decision itself keeps the default
 //! `Policy::limited(10)` semantics.
 
+use std::io::{Cursor, Read};
+use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use crate::network::{ClientCache, Policy};
+use flate2::bufread::MultiGzDecoder;
 use futures::StreamExt;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use crate::crypto::{gunzip_capped, GunzipError, MAX_GUNZIP_BYTES};
+use crate::crypto::MAX_GUNZIP_BYTES;
 
 /// Response-body cap for JSON/API calls (P2-12). The video download path
 /// passes its own per-file bound instead, so API callers all share one cap.
@@ -48,14 +51,35 @@ impl GzipOutcome {
     }
 }
 
-fn inflate_body(body: Vec<u8>, limit: usize) -> Result<(Vec<u8>, GzipOutcome), TransportError> {
-    match gunzip_capped(&body, limit) {
-        Ok(inflated) => Ok((inflated, GzipOutcome::Ok)),
-        Err(GunzipError::OverLimit) => Err(TransportError::TooLarge(format!(
-            "gunzip output exceeds {limit} bytes"
-        ))),
-        // Preserve corrupt gzip for the downstream parser to reject.
-        Err(GunzipError::Corrupt(_)) => Ok((body, GzipOutcome::Corrupt)),
+/// Keep large inputs unopened until a worker is available. Only an inline
+/// decode that outgrows its budget needs to carry decoder state across await.
+enum GzipWork {
+    Start(Vec<u8>),
+    Resume(Box<MultiGzDecoder<Cursor<Vec<u8>>>>, Vec<u8>),
+}
+
+impl GzipWork {
+    /// Read one byte past the cumulative budget to distinguish EOF from a
+    /// larger response. The gzip trailer is not a reliable size estimate.
+    fn read_to(self, limit: usize) -> ControlFlow<(Vec<u8>, GzipOutcome), Self> {
+        let (mut decoder, mut output) = match self {
+            Self::Start(body) => (MultiGzDecoder::new(Cursor::new(body)), Vec::new()),
+            Self::Resume(decoder, output) => (*decoder, output),
+        };
+        let remaining = limit - output.len();
+        let result = decoder
+            .by_ref()
+            .take(remaining as u64 + 1)
+            .read_to_end(&mut output);
+        if result.is_err() {
+            // Even after a late checksum error, pass the entire original body
+            // to the downstream parser, never a partial decompressed prefix.
+            return ControlFlow::Break((decoder.into_inner().into_inner(), GzipOutcome::Corrupt));
+        }
+        if output.len() > limit {
+            return ControlFlow::Continue(Self::Resume(Box::new(decoder), output));
+        }
+        ControlFlow::Break((output, GzipOutcome::Ok))
     }
 }
 
@@ -63,22 +87,18 @@ async fn inflate_response(
     body: Vec<u8>,
     limit: usize,
 ) -> Result<(Vec<u8>, GzipOutcome), TransportError> {
-    if body.len() <= INLINE_GUNZIP_LIMIT {
-        // Bound actual output, not the untrusted gzip size trailer. Even a
-        // tiny compressed body can expand into megabytes.
-        match gunzip_capped(&body, limit.min(INLINE_GUNZIP_LIMIT)) {
-            Ok(inflated) => return Ok((inflated, GzipOutcome::Ok)),
-            Err(GunzipError::Corrupt(_)) => return Ok((body, GzipOutcome::Corrupt)),
-            Err(GunzipError::OverLimit) if limit <= INLINE_GUNZIP_LIMIT => {
-                return Err(TransportError::TooLarge(format!(
-                    "gunzip output exceeds {limit} bytes"
-                )));
-            }
-            Err(GunzipError::OverLimit) => {}
-        }
+    let input_bytes = body.len();
+    let too_large =
+        move || TransportError::TooLarge(format!("gunzip output exceeds {limit} bytes"));
+    let mut work = GzipWork::Start(body);
+    if input_bytes <= INLINE_GUNZIP_LIMIT {
+        work = match work.read_to(limit.min(INLINE_GUNZIP_LIMIT)) {
+            ControlFlow::Break(done) => return Ok(done),
+            ControlFlow::Continue(_) if limit <= INLINE_GUNZIP_LIMIT => return Err(too_large()),
+            ControlFlow::Continue(partial) => partial,
+        };
     }
     let queued = Instant::now();
-    let input_bytes = body.len();
     let permit = GUNZIP_WORK
         .acquire()
         .await
@@ -87,7 +107,10 @@ async fn inflate_response(
         let _permit = permit;
         let wait_ms = queued.elapsed().as_millis();
         let started = Instant::now();
-        let result = inflate_body(body, limit);
+        let result = match work.read_to(limit) {
+            ControlFlow::Break(done) => Ok(done),
+            ControlFlow::Continue(_) => Err(too_large()),
+        };
         let work_ms = started.elapsed().as_millis();
         if wait_ms + work_ms >= 100 {
             log::info!(
@@ -681,6 +704,81 @@ mod body_cap_tests {
             .build()
             .expect("runtime")
             .block_on(f)
+    }
+
+    #[test]
+    fn gzip_resumes_mid_member_and_reads_remaining_members() {
+        let mut plain = vec![b'a'; INLINE_GUNZIP_LIMIT + 4096];
+        let mut body = crate::crypto::gzip(&plain);
+        body.extend(crate::crypto::gzip(b""));
+        body.extend(crate::crypto::gzip(b"last member"));
+        plain.extend_from_slice(b"last member");
+        assert!(body.len() < INLINE_GUNZIP_LIMIT);
+
+        let ControlFlow::Continue(partial) =
+            GzipWork::Start(body.clone()).read_to(INLINE_GUNZIP_LIMIT)
+        else {
+            panic!("expected the inline read to yield");
+        };
+        let GzipWork::Resume(decoder, prefix) = &partial else {
+            panic!("lost the partially decoded response");
+        };
+        assert_eq!(prefix.as_slice(), &plain[..=INLINE_GUNZIP_LIMIT]);
+        assert!(decoder.get_ref().position() > 0);
+        let ControlFlow::Break((output, GzipOutcome::Ok)) = partial.read_to(plain.len()) else {
+            panic!("expected the decoder to finish");
+        };
+        assert_eq!(output, plain);
+
+        let (output, outcome) = run(inflate_response(body, plain.len())).unwrap();
+        assert!(matches!(outcome, GzipOutcome::Ok));
+        assert_eq!(output, plain);
+    }
+
+    #[test]
+    fn gzip_caps_include_the_inline_prefix_and_allow_exact_eof() {
+        run(async {
+            for length in [0, 1, INLINE_GUNZIP_LIMIT, INLINE_GUNZIP_LIMIT + 1, 100_000] {
+                let plain = vec![b'x'; length];
+                let body = crate::crypto::gzip(&plain);
+                let (output, outcome) = inflate_response(body.clone(), length).await.unwrap();
+                assert!(matches!(outcome, GzipOutcome::Ok));
+                assert_eq!(output, plain);
+                if length > 0 {
+                    assert!(matches!(
+                        inflate_response(body, length - 1).await,
+                        Err(TransportError::TooLarge(_))
+                    ));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn gzip_late_checksum_error_returns_original_members() {
+        let mut body = crate::crypto::gzip(&vec![b'x'; INLINE_GUNZIP_LIMIT + 1]);
+        body.extend(crate::crypto::gzip(b"corrupt tail"));
+        let checksum = body.len() - 8;
+        body[checksum] ^= 1;
+        let (output, outcome) = run(inflate_response(body.clone(), MAX_GUNZIP_BYTES)).unwrap();
+        assert!(matches!(outcome, GzipOutcome::Corrupt));
+        assert_eq!(output, body);
+    }
+
+    #[test]
+    fn gzip_large_compressed_body_obeys_the_same_cap() {
+        let plain = vec![b'x'; INLINE_GUNZIP_LIMIT + 4096];
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+        encoder.write_all(&plain).unwrap();
+        let body = encoder.finish().unwrap();
+        assert!(body.len() > INLINE_GUNZIP_LIMIT);
+        let (output, outcome) = run(inflate_response(body.clone(), plain.len())).unwrap();
+        assert!(matches!(outcome, GzipOutcome::Ok));
+        assert_eq!(output, plain);
+        assert!(matches!(
+            run(inflate_response(body, plain.len() - 1)),
+            Err(TransportError::TooLarge(_))
+        ));
     }
 
     #[test]

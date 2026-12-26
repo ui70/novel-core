@@ -1,6 +1,8 @@
 //! Book-family endpoints: `book_detail_legacy`, `book`, `directory`, `novel_detail`,
 //! `related`, `forum_id`, `item_info`, `book_share`, `playlet_share`, `share_short_url`.
 
+mod directory;
+
 use futures::future::BoxFuture;
 use once_cell::sync::Lazy;
 use rand::Rng;
@@ -13,7 +15,7 @@ use crate::endpoints::base::{
     UA_ANDROID_BROWSER,
 };
 use crate::endpoints::util::{clean_item_ids, default_val, go_query_escape, user_agent_headers};
-use crate::endpoints::{Ctx, Params, Server};
+use crate::endpoints::{Ctx, Params, RawOut, Server};
 use crate::error::{ApiError, ApiResult};
 use crate::sign::abogus::generate_a_bogus;
 
@@ -109,31 +111,44 @@ fn book<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>>
 }
 
 fn directory<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
+    Box::pin(async move { crate::endpoints::util::raw_json(&directory_bytes(ctx, params).await?) })
+}
+
+fn directory_response<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<RawOut>> {
     Box::pin(async move {
-        let book_id = params.get_str("book_id");
-        if book_id.is_empty() {
-            return Err(ApiError::BadRequest(
-                "missing book_id parameter".to_string(),
-            ));
-        }
-        let up = Upstream::new(ctx.up.clone());
-        if params.get_str("api_type") == "novel" {
-            let device_id = random_chars(b"0123456789", 16);
-            let u = format!(
-                "{HOST_NOVEL_SNSSDK}{DIRECTORY_NOVEL_PATH}?app_name=news_article&version_name=7.0.8&app_version=7.0.8&device_id={device_id}{DIRECTORY_NOVEL_BOOK_ID_PREFIX}{}{DIRECTORY_NOVEL_QUERY_SUFFIX}",
-                go_query_escape(&book_id)
-            );
-            return up
-                .device_raw_url(u, user_agent_headers("com.ss.android.article.news"))
-                .await;
-        }
+        let bytes = directory_bytes(ctx, params).await?;
+        Ok(RawOut {
+            status: 200,
+            content_type: crate::endpoints::base::CONTENT_TYPE_JSON.to_string(),
+            body: directory::encode(bytes)?,
+        })
+    })
+}
+
+async fn directory_bytes(ctx: &Ctx, params: &Params) -> ApiResult<Vec<u8>> {
+    let book_id = params.get_str("book_id");
+    if book_id.is_empty() {
+        return Err(ApiError::BadRequest(
+            "missing book_id parameter".to_string(),
+        ));
+    }
+    let up = Upstream::new(ctx.up.clone());
+    if params.get_str("api_type") == "novel" {
+        let device_id = random_chars(b"0123456789", 16);
         let u = format!(
-            "{HOST_FQNOVEL}{DIRECTORY_READING_PATH}?book_type=0&item_data_list_md5=&catalog_data_md5=&book_id={}{DIRECTORY_READING_QUERY_SUFFIX}",
+            "{HOST_NOVEL_SNSSDK}{DIRECTORY_NOVEL_PATH}?app_name=news_article&version_name=7.0.8&app_version=7.0.8&device_id={device_id}{DIRECTORY_NOVEL_BOOK_ID_PREFIX}{}{DIRECTORY_NOVEL_QUERY_SUFFIX}",
             go_query_escape(&book_id)
         );
-        up.device_raw_url(u, user_agent_headers(UA_ANDROID_BROWSER))
-            .await
-    })
+        return up
+            .device_raw_url_bytes(u, user_agent_headers("com.ss.android.article.news"))
+            .await;
+    }
+    let u = format!(
+        "{HOST_FQNOVEL}{DIRECTORY_READING_PATH}?book_type=0&item_data_list_md5=&catalog_data_md5=&book_id={}{DIRECTORY_READING_QUERY_SUFFIX}",
+        go_query_escape(&book_id)
+    );
+    up.device_raw_url_bytes(u, user_agent_headers(UA_ANDROID_BROWSER))
+        .await
 }
 
 fn novel_detail<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
@@ -720,6 +735,9 @@ pub fn register(s: &mut Server) {
     s.add_route("book_detail_legacy", book_detail_legacy);
     s.add_route("book", book);
     s.add_route("directory", directory);
+    if s.ctx.filters.is_passthrough() {
+        s.add_raw("directory", directory_response);
+    }
     s.add_route("novel_detail", novel_detail);
     s.add_route("related", related);
     s.add_route("book_multi_detail", book_multi_detail);

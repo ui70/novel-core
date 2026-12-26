@@ -58,6 +58,7 @@ Linux 与 Windows 在 M2 上分别由 `cargo-zigbuild` 和 `cargo-xwin` 交叉�
 本地回归：
 
 ```sh
+python -m pip install PyYAML==6.0.3
 python scripts/test_codemagic.py
 python scripts/test_build_core.py
 python scripts/test_sync_core_release.py

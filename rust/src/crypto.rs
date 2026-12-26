@@ -135,7 +135,7 @@ pub fn aes_cbc_decrypt(data: &[u8], key: &[u8], iv: &[u8]) -> Vec<u8> {
 
 /// Maximum inflated size for any gzip payload we accept (API responses).
 /// A gzip bomb (tiny input, huge output) must fail instead of eating all
-/// memory: every inflate path goes through [gunzip_capped].
+/// memory. Both [gunzip_capped] and the resumable HTTP decoder enforce it.
 pub const MAX_GUNZIP_BYTES: usize = 64 * 1024 * 1024;
 
 /// Why a gzip inflate failed. Callers that must not mistake a bomb for

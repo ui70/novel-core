@@ -60,6 +60,11 @@ impl FilterManager {
         })
     }
 
+    /// Whether endpoints can encode JSON without constructing a filter input.
+    pub(crate) fn is_passthrough(&self) -> bool {
+        self.enabled_unsupported.is_empty()
+    }
+
     /// Longest-prefix route match. With no enabled routes this is always a
     /// pass-through, matching `Manager.Apply` on a nil manager.
     pub fn apply(&self, _path: &str, data: serde_json::Value) -> serde_json::Value {

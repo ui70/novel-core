@@ -38,6 +38,37 @@ fn series_ids(n: usize) -> Vec<String> {
 // -------------------------------------------------------------------------
 
 #[tokio::test]
+async fn series_batch_keeps_single_batch_metadata_and_normalizes_non_object_data() {
+    let upstream = MockUpstream::start(|r: &Recorded| {
+        if r.path != "/novel/player/multi_video_detail/v1/" {
+            return MockReply::json(json!({"code": 0, "data": {}}));
+        }
+        let body: Value = serde_json::from_slice(&r.body).expect("json body");
+        MockReply::json(match body["series_id"].as_str().unwrap() {
+            "1,2,3,4,5" => json!({
+                "code": 0, "message": "ok", "data": {"1": {"video_data": {"title": "短剧"}}}
+            }),
+            "6" => json!({"code": 0, "message": "missing"}),
+            "7" => json!({"code": 0, "message": "array", "data": []}),
+            ids => panic!("unexpected series ids: {ids}"),
+        })
+    })
+    .await;
+    let dir = TempDir::new("series-single-batch");
+    let srv = server(&dir, &upstream.origin).await;
+    let body = call(&srv, "series_batch", &[("ids", "1,2,3,4,5")]).await;
+    assert_eq!(
+        body,
+        json!({"code": 0, "message": "ok", "data": {"1": {"video_data": {"title": "短剧"}}}})
+    );
+    for (id, message) in [("6", "missing"), ("7", "array")] {
+        let body = call(&srv, "series_batch", &[("ids", id)]).await;
+        assert_eq!(body, json!({"code": 0, "message": message, "data": {}}));
+    }
+    upstream.shutdown();
+}
+
+#[tokio::test]
 async fn series_batch_posts_batches_and_merges_video_data() {
     let upstream = MockUpstream::start(|r: &Recorded| {
         if r.path != "/novel/player/multi_video_detail/v1/" {
@@ -45,11 +76,18 @@ async fn series_batch_posts_batches_and_merges_video_data() {
         }
         let body: Value = serde_json::from_slice(&r.body).expect("json body");
         let ids: Vec<&str> = body["series_id"].as_str().unwrap().split(',').collect();
+        let batch_len = ids.len();
         let mut data = serde_json::Map::new();
         for id in ids {
             data.insert(id.to_string(), json!({"video_data": {"series_id": id}}));
         }
-        MockReply::json(json!({"code": 0, "data": data}))
+        if batch_len == 5 {
+            data.insert(
+                "76897597310107000001".into(),
+                json!({"video_data": {"title": "更新"}}),
+            );
+        }
+        MockReply::json(json!({"code": 0, "data": data, "batch_len": batch_len}))
     })
     .await;
 
@@ -63,8 +101,13 @@ async fn series_batch_posts_batches_and_merges_video_data() {
     )
     .await;
     assert_eq!(body["code"], 0);
+    assert_eq!(body["batch_len"], 5, "保留最后一批的元数据");
     let data = body["data"].as_object().expect("data map");
     assert_eq!(data.len(), 25, "各片 data 需要合并成一个 map");
+    assert_eq!(
+        data["76897597310107000001"],
+        json!({"video_data": {"title": "更新"}})
+    );
     assert_eq!(
         data["76897597310107000000"]["video_data"]["series_id"],
         "76897597310107000000"
@@ -116,6 +159,7 @@ async fn series_batch_passes_upstream_errors_and_rejects_bad_ids() {
     let body = call(&srv, "series_batch", &[("ids", "7689759731010767896")]).await;
     assert_eq!(body["code"], 7);
     assert_eq!(body["message"], "busy");
+    assert_eq!(body.get("data"), Some(&Value::Null));
 
     let handler = srv.handler("series_batch").unwrap();
     let bad = Params::from_pairs(vec![("series_ids".to_string(), "a,b".to_string())]);

@@ -77,6 +77,12 @@ fn is_anon(request: &common::Recorded) -> bool {
     request.path == ANON_PLAYER_PATH
 }
 
+// Cooldowns have millisecond resolution. The post-rotation anonymous failure
+// must be later than the tab failure for these tests to exercise that ordering.
+fn separate_anon_cooldown(request: &common::Recorded) -> Option<std::time::Duration> {
+    is_anon(request).then_some(std::time::Duration::from_millis(2))
+}
+
 fn is_model(request: &common::Recorded) -> bool {
     request.path == MODEL_PATH
 }
@@ -518,7 +524,11 @@ async fn a_prefetch_never_probes_parked_doors_or_rotates() {
 #[tokio::test]
 async fn a_second_all_empty_request_cannot_rotate_again_inside_the_cooldown() {
     let _guard = exclusive();
-    let upstream = MockUpstream::start(with_identity_setup(|_| MockReply::status(200))).await;
+    let upstream = MockUpstream::start_with_delay(
+        with_identity_setup(|_| MockReply::status(200)),
+        separate_anon_cooldown,
+    )
+    .await;
     let (_dir, server) = server_with(&upstream, "rotate-cooldown").await;
 
     let (status, _) = episode(&server, "").await;
@@ -934,13 +944,16 @@ async fn all_cooling_doors_are_probed_until_the_last_one_recovers() {
     let _guard = exclusive();
     let recover = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ready = recover.clone();
-    let upstream = MockUpstream::start(with_identity_setup(move |request| {
-        if ready.load(Ordering::SeqCst) && is_anon(request) {
-            MockReply::json(v5_body())
-        } else {
-            MockReply::status(200)
-        }
-    }))
+    let upstream = MockUpstream::start_with_delay(
+        with_identity_setup(move |request| {
+            if ready.load(Ordering::SeqCst) && is_anon(request) {
+                MockReply::json(v5_body())
+            } else {
+                MockReply::status(200)
+            }
+        }),
+        separate_anon_cooldown,
+    )
     .await;
     let (_dir, server) = server_with(&upstream, "cooling-last-door").await;
     assert_eq!(episode(&server, "").await.0, 500);
