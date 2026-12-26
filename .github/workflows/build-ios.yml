@@ -1,0 +1,270 @@
+name: Build iOS core
+
+on:
+  workflow_call:
+    inputs:
+      verify_ios_runtime:
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      verify_ios_runtime:
+        description: Run Flutter handshakes on matching macOS simulators after the static checks
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    name: Build and verify three iOS archives with iDroid
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 80
+    outputs:
+      app_repository: ${{ steps.inputs.outputs.app_repository }}
+      app_commit: ${{ steps.inputs.outputs.app_commit }}
+      flutter: ${{ steps.inputs.outputs.ios_smoke_flutter_version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Validate this commit and read pinned iOS inputs
+        id: inputs
+        working-directory: source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 scripts/build_core.py validate
+          jq -er '
+            select((.app_repository | test("^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$")) and
+                   (.app_commit | test("^[0-9a-f]{40}$")) and
+                   (.rust_toolchain | test("^[0-9]+[.][0-9]+[.][0-9]+$")) and
+                   (.ios_smoke_flutter_version | test("^[0-9]+[.][0-9]+[.][0-9]+$"))) |
+            {app_repository, app_commit, rust_toolchain, ios_smoke_flutter_version} |
+            to_entries[] | "\(.key)=\(.value)"' release.json >> "$GITHUB_OUTPUT"
+
+      - name: Read the shell's pinned FRB bindings
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.inputs.outputs.app_repository }}
+          ref: ${{ steps.inputs.outputs.app_commit }}
+          path: bindings
+          sparse-checkout: lib/src/rust
+          persist-credentials: false
+
+      # Stage Darwin binaries on Linux. Only the macOS guest executes them.
+      - name: Prepare ARM64 macOS Python, Rust and locked crates
+        env:
+          RUST_VERSION: ${{ steps.inputs.outputs.rust_toolchain }}
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error --retry 2 -o python.tar.gz \
+            'https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.12.16%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz'
+          echo '608715a9847420a9928bdf8d2fb8138b85fdd688880a5f957c25513160597255  python.tar.gz' | sha256sum -c -
+          tar -xzf python.tar.gz
+          test -x python/bin/python3
+          RUSTUP_HOME="$PWD/guest-rust" rustup toolchain install "$RUST_VERSION-aarch64-apple-darwin" \
+            --force-non-host --profile minimal --no-self-update --component llvm-tools-preview \
+            --target aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+          test -x "guest-rust/toolchains/$RUST_VERSION-aarch64-apple-darwin/bin/rustc"
+          echo "$RUST_VERSION" > guest-rust/version
+          CARGO_HOME="$PWD/guest-cargo" cargo fetch --manifest-path source/rust/Cargo.toml --locked
+
+      - name: Pin Go for the iDroid firmware helper
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.26.12'
+          cache: false
+
+      # This action revision reuses work-dir/iDroid when it contains a Git checkout.
+      # Its URL mode uses curl, so it can consume the verified local Xcode archive.
+      - name: Stage pinned iDroid and verify Xcode before extraction
+        env:
+          IDROID_REV: 1a7bdada05131e92e64c99215f5cbeb6381c6528
+          XCODE_SHA256: c04a30720cd197c880d288b67346fccc023b634e8106d0053c4f115c22db745d
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(go env GOVERSION)" = go1.26.12
+          src="$RUNNER_TEMP/idroid-work/iDroid"
+          git init --quiet "$src"
+          git -C "$src" fetch --no-tags --depth=1 https://github.com/tiann/iDroid.git "$IDROID_REV"
+          git -C "$src" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$src" rev-parse HEAD)" = "$IDROID_REV"
+          # toolchain-xcode-27.3 / xcode-27.3-trimmed.tar.zst
+          asset="$RUNNER_TEMP/xcode-27.3-trimmed.tar.zst"
+          gh api repos/owngoal-dev/xcodebuild-linux-action-arm64/releases/assets/946961572 \
+            -H 'Accept: application/octet-stream' > "$asset"
+          printf '%s  %s\n' "$XCODE_SHA256" "$asset" | sha256sum -c -
+          jq -n --arg go "$(go env GOVERSION)" \
+            '{run_id: env.GITHUB_RUN_ID, workflow_commit: env.GITHUB_SHA, go: $go,
+              idroid_commit: env.IDROID_REV, xcode_sha256: env.XCODE_SHA256}' > toolchain.json
+
+      - name: Provision iDroid and Apple Xcode 27.3
+        id: xcode
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@c0ca50d52c8bb23a05502d997573c8e765a6c0a5
+        env:
+          GOTOOLCHAIN: local
+        with:
+          work-dir: ${{ runner.temp }}/idroid-work
+          enable-network: 'false'
+          toolchain-mode: url
+          toolchain-url: file://${{ runner.temp }}/xcode-27.3-trimmed.tar.zst
+          toolchain-extras-asset: ''
+          github-token: ''
+
+      - name: Build and statically verify all three iOS libraries in the guest
+        env:
+          RUNNER: ${{ steps.xcode.outputs.runner }}
+          ROOTFS: ${{ steps.xcode.outputs.root }}
+          IKERNEL: ${{ steps.xcode.outputs.ikernel }}
+        run: |
+          set -euo pipefail
+          cat > guest.sh <<'GUEST'
+          set -euo pipefail
+          cd /work/workspace
+          rust_version=$(cat guest-rust/version)
+          export PATH="$PWD/python/bin:$PWD/guest-rust/toolchains/$rust_version-aarch64-apple-darwin/bin:$PATH"
+          export CARGO_HOME="$PWD/guest-cargo" CARGO_NET_OFFLINE=true CODE_SIGNING_ALLOWED=NO
+          git config --global --add safe.directory "$PWD/source"
+          git config --global --add safe.directory "$PWD/bindings"
+          cd source
+          uname -sm
+          python3 --version
+          rustc -vV
+          cargo -V
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphonesimulator --show-sdk-version
+          for platform in ios-arm64 ios-sim-arm64 ios-sim-x86_64; do
+            echo "Building $platform"
+            start=$(date +%s)
+            python3 scripts/build_core.py build --platform "$platform"
+            compiled=$(date +%s)
+            python3 scripts/build_core.py verify-ios-static --platform "$platform" --shell ../bindings
+            end=$(date +%s)
+            printf '| %s | %s | %s |\n' "$platform" "$((compiled-start))" "$((end-compiled))" | tee -a ../timings.md
+          done
+          GUEST
+          "$RUNNER" --root "$ROOTFS" --ikernel "$IKERNEL" --timeout 3600 \
+            -- /bin/bash /work/workspace/guest.sh
+
+      - name: Verify archive members, exports and checksums against the iOS contract
+        working-directory: source
+        run: python3 scripts/verify_idroid.py
+
+      - name: Upload device archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: core-ios-arm64
+          path: source/dist/ios-arm64/*
+          if-no-files-found: error
+          retention-days: 14
+
+      # For a runtime check only the verified copy may enter the core-* assembly.
+      - name: Upload arm64 simulator archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.verify_ios_runtime && 'staged-ios-sim-arm64' || 'core-ios-sim-arm64' }}
+          path: source/dist/ios-sim-arm64/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload x86_64 simulator archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.verify_ios_runtime && 'staged-ios-sim-x86_64' || 'core-ios-sim-x86_64' }}
+          path: source/dist/ios-sim-x86_64/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload iDroid build evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-build-evidence
+          path: |
+            timings.md
+            toolchain.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Record completed targets
+        if: always()
+        run: |
+          {
+            echo '## iOS core with iDroid'
+            echo 'Guest timings exclude host setup, artifact comparison and upload.'
+            if test -s timings.md; then
+              echo
+              echo '| Target | Build (s) | Static verification (s) |'
+              echo '| --- | ---: | ---: |'
+              cat timings.md
+            else
+              echo 'No target completed static verification.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  runtime:
+    name: Verify ${{ matrix.platform }} in Flutter
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_ios_runtime
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ios-sim-arm64
+            runner: macos-15
+          - platform: ios-sim-x86_64
+            runner: macos-15-intel
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Download the statically verified simulator archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "staged-${{ matrix.platform }}" --dir "dist/${{ matrix.platform }}"
+      - name: Read the same pinned FRB bindings
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ needs.build.outputs.app_repository }}
+          ref: ${{ needs.build.outputs.app_commit }}
+          path: .ios-shell
+          sparse-checkout: lib/src/rust
+          persist-credentials: false
+      - name: Restore the pinned Flutter host toolchain
+        id: flutter-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/flutter
+          key: flutter-${{ runner.os }}-${{ runner.arch }}-${{ needs.build.outputs.flutter }}
+      - name: Install the pinned Flutter host toolchain
+        if: steps.flutter-cache.outputs.cache-hit != 'true'
+        env:
+          FLUTTER_VERSION: ${{ needs.build.outputs.flutter }}
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
+          "$RUNNER_TEMP/flutter/bin/flutter" precache --ios
+      - name: Enable the pinned Flutter host toolchain
+        run: |
+          "$RUNNER_TEMP/flutter/bin/flutter" config --no-analytics
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Run manual iOS simulator runtime handshake
+        run: python3 scripts/build_core.py verify-ios --platform ${{ matrix.platform }} --shell .ios-shell --device auto
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: core-${{ matrix.platform }}
+          path: dist/${{ matrix.platform }}/*
+          if-no-files-found: error
+          retention-days: 14
