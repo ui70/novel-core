@@ -11,6 +11,8 @@
 
 两个手动入口都可勾选 `verify_ios_runtime`，在 macOS 上额外验证两种模拟器架构。使用 Build core 时还须勾选 `validate_release`。仅手动选择标签不会触发发布。
 
+Apple Silicon 运行器持续排队时，可在分支上手动启动 Build core，勾选 `validate_release` 和 `intel_preflight`，关闭 `verify_ios_runtime`。备用选项仅将两个 macOS 桌面库的构建主机切换至 `macos-15-intel`，保留原有 Rust target、iDroid 工作流和九产物组装。标签构建与模拟器真加载模式忽略此选项。Intel 机型也可能排队。
+
 > 历史记录保留 2026-12-06 的基线 `aaebcc59eb10610c52ab309787263928891e16ee`。当时使用 GitHub macOS runner 编译和验证。2026-12-16 起，日常 PR 和 `main` 检查跳过九平台构建，模拟器验证改为手动选项。
 
 ## 1. 产物形态与文件清单
