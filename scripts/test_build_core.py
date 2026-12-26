@@ -760,10 +760,14 @@ class ParallelTests(unittest.TestCase):
                 build_core.parallel_tests()
                 self.assertEqual(cargo.call_args_list[1:], [mock.call(*self.CLIPPY), mock.call(*self.TEST)])
 
+    @staticmethod
+    def clean_tree(command, **kwargs):
+        return b"" if command[1] == "status" else b"tree\n"
+
     def test_cache_key_tracks_checkout_and_compiler_inputs_and_is_order_independent(self):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(build_core, "parallel_test_plan", return_value=("suite", ["suite"])), \
-                mock.patch.object(subprocess, "check_output", return_value=b"tree\n"):
+                mock.patch.object(subprocess, "check_output", side_effect=self.clean_tree):
             output = Path(tmp) / "key"
 
             def key(**env):
@@ -789,6 +793,48 @@ class ParallelTests(unittest.TestCase):
             self.assertEqual(key(RUSTFLAGS="one", RUSTC="two"), key(RUSTC="two", RUSTFLAGS="one"))
             self.assertNotEqual(key(RUSTFLAGS="one"), key(CARGO_ENCODED_RUSTFLAGS="one"))
 
+    def test_cache_key_tracks_compilation_inputs_across_ci_only_changes(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(build_core, "ROOT", Path(tmp)), \
+                mock.patch.object(build_core, "parallel_test_plan", return_value=("suite", ["suite"])), \
+                mock.patch.dict(os.environ, ImageOS="ubuntu24", ImageVersion="1",
+                                GITHUB_OUTPUT=str(Path(tmp) / "key")):
+            root = Path(tmp)
+            git(root, "init")
+
+            def commit(path):
+                file = root / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text("input", encoding="utf-8")
+                git(root, "add", "--", path)
+                git(root, "-c", "user.name=CI", "-c", "user.email=ci@example.org",
+                    "commit", "-m", path)
+
+            def key():
+                build_core.test_cache_key()
+                return (root / "key").read_text(encoding="utf-8").splitlines()[-1]
+
+            commit("rust/Cargo.toml")
+            first = key()
+            for path in ("scripts/test_build_core.py", ".github/workflows/build-core.yml"):
+                commit(path)
+                self.assertEqual(first, key(), path)
+            with mock.patch.object(build_core, "CARGO_TEST", (*build_core.CARGO_TEST, "--release")):
+                self.assertNotEqual(first, key())
+            for path in ("rust/src/lib.rs", "rust/tests/test.rs", "rust/Cargo.lock",
+                         "assets/config.json", ".cargo/config.toml", "release.json", ".gitattributes"):
+                before = key()
+                commit(path)
+                self.assertNotEqual(before, key(), path)
+
+            for path in ("rust/src/generated.rs", "rust/src/lib.rs"):
+                (root / path).write_text("dirty", encoding="utf-8")
+                (root / "key").write_bytes(b"")
+                build_core.test_cache_key()
+                self.assertEqual((root / "key").read_bytes(), b"", path)
+                if path.endswith("generated.rs"):
+                    (root / path).unlink()
+
     def test_cache_key_skips_feature_gated_tests_only(self):
         suite = {"name": "suite", "kind": ["test"], "test": True}
         target = {"name": "optional", "kind": ["test"], "test": True, "required-features": ["live"]}
@@ -803,9 +849,10 @@ class ParallelTests(unittest.TestCase):
                         mock.patch.dict(os.environ, clear=True, GITHUB_OUTPUT=str(output),
                                         ImageOS="ubuntu24", ImageVersion="1"), \
                         mock.patch.object(build_core, "run", return_value=metadata), \
-                        mock.patch.object(subprocess, "check_output", return_value=b"tree\n"):
+                        mock.patch.object(subprocess, "check_output", side_effect=self.clean_tree):
                     build_core.main(["test-cache-key"])
-                    inputs = b"tree\nubuntu24 1\n" + os.fsencode(ROOT) + b"\0{}"
+                    inputs = b"tree\nubuntu24 1\n" + os.fsencode(ROOT) + b"\0"
+                    inputs += json.dumps([self.TEST, {}]).encode()
                     expected = "" if is_test else "key=" + hashlib.sha256(inputs).hexdigest() + "\n"
                     self.assertEqual(output.read_text(encoding="utf-8"), expected)
 
@@ -918,19 +965,24 @@ class WorkflowContractTests(unittest.TestCase):
         gate = self.required_step(steps, "run", "python3 scripts/test_build_core.py")
         self.assertNotIn("if", gate)
         inputs = self.required_step(steps, "id", "inputs")
-        self.assertEqual(inputs.get("if"), "github.event_name == 'pull_request'")
+        self.assertEqual(
+            inputs.get("if"),
+            "github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')",
+        )
         self.assertEqual(inputs.get("run"), "python3 scripts/build_core.py test-cache-key")
         restore = self.required_step(steps, "id", "tests")
         self.assertEqual(restore.get("if"), "steps.inputs.outputs.key != ''")
         self.assertTrue(restore["uses"].startswith("actions/cache@"))
         self.assertEqual(restore["with"]["path"], ".ci-state/core-tests")
-        self.assertEqual(restore["with"]["key"], "core-tests-pr-${{ steps.inputs.outputs.key }}")
+        self.assertEqual(restore["with"]["key"], "core-tests-v2-${{ steps.inputs.outputs.key }}")
+        self.assertEqual(restore["with"].get("lookup-only"), "${{ github.event_name == 'push' }}")
+        self.assertNotIn("restore-keys", restore["with"])
         checks = self.required_step(steps, "run", "python3 scripts/build_core.py checks --parallel-tests")
         self.assertNotIn("if", checks)
         self.assertEqual(
             checks["env"]["CORE_TEST_CACHE"],
-            "${{ steps.tests.outputs.cache-hit == 'true' && 'restore' || "
-            "steps.inputs.outputs.key != '' && 'save' || '' }}",
+            "${{ github.event_name == 'pull_request' && steps.tests.outputs.cache-hit == 'true' && 'restore' || "
+            "steps.inputs.outputs.key != '' && steps.tests.outputs.cache-hit != 'true' && 'save' || '' }}",
         )
 
     def test_pr_test_cache_requires_a_key(self):
@@ -1022,8 +1074,10 @@ class WorkflowContractTests(unittest.TestCase):
     def test_commented_workflow_gates_are_rejected(self):
         for source, check, lines in (
             (self.workflow, self.assert_test_cache, (
-                "        if: github.event_name == 'pull_request'",
+                "        if: github.event_name == 'pull_request' || "
+                "(github.event_name == 'push' && github.ref == 'refs/heads/main')",
                 "        if: steps.inputs.outputs.key != ''",
+                "          lookup-only: ${{ github.event_name == 'push' }}",
             )),
             (self.vps_workflow, self.assert_vps_gates, (
                 f"        if: {self.FULL_BUILD}",
