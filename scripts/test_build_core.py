@@ -1045,15 +1045,33 @@ class WorkflowContractTests(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         check(source.replace(original, f"\n{commented}\n"))
 
-    def test_matrix_starts_independently_but_assembly_and_publish_wait_for_checks(self):
-        jobs = yaml.load(self.workflow, Loader=yaml.BaseLoader)["jobs"]
+    def assert_matrix_gates(self, source):
+        jobs = yaml.load(source, Loader=yaml.BaseLoader)["jobs"]
         self.assertNotIn("needs", jobs["build"])
         self.assertEqual(jobs["assemble"]["needs"], ["checks", "build"])
         self.assertEqual(jobs["release"]["needs"], ["checks", "build", "assemble"])
-        for name in ("checks", "build", "assemble"):
+        for name in ("checks", "build", "assemble", "release"):
             self.assertNotIn("continue-on-error", jobs[name])
-        for name in ("assemble", "release"):
-            self.assertNotRegex(jobs[name]["if"], r"(?:always|failure|cancelled)\s*\(")
+        # A status function anywhere in the expression disables the implicit
+        # success() gate, even if the tag / dispatch predicates still match.
+        tag = "startsWith(github.ref, 'refs/tags/core-v')"
+        validate = "(github.event_name == 'workflow_dispatch' && inputs.validate_release)"
+        for name in ("build", "assemble"):
+            self.assertEqual(" ".join(jobs[name]["if"].split()), f"{tag} || {validate}")
+        self.assertEqual(jobs["release"]["if"], tag)
+
+    def test_matrix_starts_independently_but_assembly_and_publish_wait_for_checks(self):
+        self.assert_matrix_gates(self.workflow)
+
+    def test_matrix_rejects_overrides_of_implicit_success(self):
+        for job in ("assemble", "release"):
+            with self.subTest(job=job):
+                start = self.workflow.index(f"\n  {job}:\n")
+                modified = self.workflow[:start] + self.workflow[start:].replace(
+                    "startsWith(", "success() == false || startsWith(", 1
+                )
+                with self.assertRaises(AssertionError):
+                    self.assert_matrix_gates(modified)
 
     def test_pr_main_checks_and_release_matrix_contracts_are_preserved(self):
         checks = self.job("checks", "build")
