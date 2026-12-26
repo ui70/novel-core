@@ -197,7 +197,16 @@ impl Upstream {
         raw_url: String,
         headers: Vec<(String, String)>,
     ) -> ApiResult<Value> {
-        self.json(&UpstreamRequestSpec {
+        let raw = self.device_raw_url_bytes(raw_url, headers).await?;
+        crate::endpoints::util::raw_json(&raw)
+    }
+
+    pub(crate) async fn device_raw_url_bytes(
+        &self,
+        raw_url: String,
+        headers: Vec<(String, String)>,
+    ) -> ApiResult<Vec<u8>> {
+        self.raw(&UpstreamRequestSpec {
             mode: UpstreamMode::DeviceSigned,
             raw_url: Some(raw_url),
             headers,

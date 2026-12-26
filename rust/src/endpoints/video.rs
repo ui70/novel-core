@@ -3402,7 +3402,7 @@ pub(crate) async fn stream_download_to_file_with_cap(
     cap_bytes: u64,
 ) -> Result<u64, String> {
     let client = streaming_client().ok_or_else(|| "streaming client unavailable".to_string())?;
-    let mut resp = client
+    let resp = client
         .get(url)
         .timeout(crate::upstream::budget::cap_timeout(VIDEO_DOWNLOAD_TIMEOUT))
         .header(reqwest::header::USER_AGENT, user_agent)
@@ -3413,16 +3413,30 @@ pub(crate) async fn stream_download_to_file_with_cap(
     if resp.status() != reqwest::StatusCode::OK {
         return Err(format!("download video: HTTP {}", resp.status()));
     }
-    if let Some(len) = resp.content_length() {
+    let content_length = resp.content_length();
+    if let Some(len) = content_length {
         if len > cap_bytes {
             return Err(format!(
                 "download video: content-length {len} exceeds cap {cap_bytes}"
             ));
         }
     }
-    let mut file = tokio::fs::File::create(part_path)
+    let file = tokio::fs::File::create(part_path)
         .await
         .map_err(|e| e.to_string())?;
+    if content_length.is_some() {
+        return write_download_body(resp, file, cap_bytes).await;
+    }
+    // Coalesce small chunks before handing them to Tokio's blocking file pool.
+    let buffered = tokio::io::BufWriter::with_capacity(256 * 1024, file);
+    write_download_body(resp, buffered, cap_bytes).await
+}
+
+async fn write_download_body(
+    mut resp: reqwest::Response,
+    mut file: impl tokio::io::AsyncWrite + Unpin,
+    cap_bytes: u64,
+) -> Result<u64, String> {
     let mut total: u64 = 0;
     loop {
         match resp.chunk().await {
@@ -3628,19 +3642,14 @@ fn prune_src_cache_with_budget(src_dir: &str, keep: &Path, max_bytes: i64) {
     let Ok(entries) = std::fs::read_dir(src_dir) else {
         return;
     };
-    let entries: Vec<(String, PathBuf)> = entries
+    let entries: Vec<_> = entries
         .flatten()
-        .map(|entry| {
-            (
-                entry.file_name().to_string_lossy().into_owned(),
-                entry.path(),
-            )
-        })
+        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry))
         .collect();
     let names: HashSet<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
     // Key sidecars (`<video>.key`, P1-7) belong to their video entry: one
     // whose video (or in-flight `.part`) is gone can never serve again.
-    for (name, path) in &entries {
+    for (name, entry) in &entries {
         if let Some(stem) = name.strip_suffix(".key") {
             if !names.contains(stem) && !names.contains(format!("{stem}.part").as_str()) {
                 let video = Path::new(src_dir).join(stem);
@@ -3649,15 +3658,15 @@ fn prune_src_cache_with_budget(src_dir: &str, keep: &Path, max_bytes: i64) {
                 };
                 // The directory snapshot may predate another download's commit.
                 if !video.exists() && !Path::new(src_dir).join(format!("{stem}.part")).exists() {
-                    let _ = std::fs::remove_file(path);
+                    let _ = std::fs::remove_file(entry.path());
                 }
             }
         }
     }
     let mut items: Vec<CacheEntry> = Vec::new();
     let mut total: i64 = 0;
-    for entry in entries.iter().map(|(name, _)| name) {
-        let name = entry.as_str();
+    for (name, entry) in entries {
+        let name = name.as_str();
         if name.ends_with(".part") || name.ends_with(".tmp") {
             continue;
         }
@@ -3673,8 +3682,14 @@ fn prune_src_cache_with_budget(src_dir: &str, keep: &Path, max_bytes: i64) {
         if !is_video && !is_manga_image {
             continue;
         }
-        let path = Path::new(src_dir).join(name);
-        let Ok(meta) = std::fs::metadata(&path) else {
+        // On Windows, regular file metadata is already in the directory
+        // listing. Keep the path lookup for links and other entry types.
+        let metadata = if entry.file_type().is_ok_and(|ty| ty.is_file()) {
+            entry.metadata()
+        } else {
+            std::fs::metadata(entry.path())
+        };
+        let Ok(meta) = metadata else {
             continue;
         };
         if !meta.is_file() || meta.len() == 0 {
@@ -3683,7 +3698,7 @@ fn prune_src_cache_with_budget(src_dir: &str, keep: &Path, max_bytes: i64) {
         let when = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
         total += meta.len() as i64;
         items.push(CacheEntry {
-            path,
+            path: entry.path(),
             size: meta.len(),
             when,
         });
@@ -3856,17 +3871,15 @@ fn cenc_index_for_file(path: &Path) -> Result<Option<Arc<CencIndex>>, String> {
 /// only the requested range. Returns `None` for anything that is not an
 /// encrypted MP4 with a sidecar key question to answer — the caller falls
 /// back to the plain static file path (clear MP4s, manga images, ...).
-pub(crate) async fn serve_src_file(
-    src_dir: &str,
-    rest: &str,
+pub(crate) fn serve_src_file(
+    path: &Path,
     req: &crate::dispatch::Request,
 ) -> Option<crate::dispatch::Response> {
     use crate::dispatch::{Response, ResponseBody};
-    let root = Path::new(src_dir);
-    let path = crate::static_files::resolve_confined(root, rest).await?;
     if path.extension().and_then(|e| e.to_str()) != Some("mp4") {
         return None;
     }
+    let path = path.to_path_buf();
     if cache_cenc_state(&path) != CacheCencState::Encrypted {
         return None;
     }
@@ -4075,7 +4088,7 @@ fn handle_series_batch<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, Ap
         for chunk in ids.chunks(MULTI_VIDEO_DETAIL_BATCH) {
             let joined = chunk.join(",");
             let body = multi_video_detail_body(&joined, &screen_width, &caller_scene)?;
-            let resp = Upstream::new(ctx.up.clone())
+            let mut resp = Upstream::new(ctx.up.clone())
                 .json(&UpstreamRequestSpec {
                     mode: UpstreamMode::DeviceSigned,
                     method: Some("POST".to_string()),
@@ -4091,10 +4104,11 @@ fn handle_series_batch<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, Ap
             if resp.get("code").and_then(Value::as_i64).unwrap_or(0) != 0 {
                 return Ok(resp);
             }
-            if let Some(data) = resp.get("data").and_then(Value::as_object) {
-                for (key, value) in data {
-                    merged.insert(key.clone(), value.clone());
+            if let Some(data) = resp.get_mut("data").and_then(Value::as_object_mut) {
+                if ids.len() <= MULTI_VIDEO_DETAIL_BATCH {
+                    return Ok(resp);
                 }
+                merged.extend(std::mem::take(data));
             }
             last = Some(resp);
         }

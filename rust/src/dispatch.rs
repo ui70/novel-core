@@ -239,10 +239,13 @@ pub async fn dispatch(server: &Server, req: &Request) -> Response {
     // ranges are decrypted on demand, P1-7)
     if !ctx.src_dir.is_empty() && (path == "/src" || path.starts_with("/src/")) {
         let rest = path.strip_prefix("/src/").unwrap_or("");
-        if let Some(resp) = crate::endpoints::video::serve_src_file(&ctx.src_dir, rest, req).await {
-            return resp;
-        }
-        return crate::static_files::serve(Path::new(&ctx.src_dir), rest, req).await;
+        return crate::static_files::serve_with_hook(
+            Path::new(&ctx.src_dir),
+            rest,
+            req,
+            crate::endpoints::video::serve_src_file,
+        )
+        .await;
     }
 
     let mut params = Params::parse(&req.query);
@@ -283,7 +286,7 @@ pub async fn dispatch(server: &Server, req: &Request) -> Response {
         return response;
     }
 
-    // HTML page endpoints write their own response and bypass the envelope.
+    // Endpoints with a pre-encoded response bypass the generic JSON envelope.
     if let Some(raw) = server.raw_handler(m.api) {
         return match raw(ctx, &params).await {
             Ok(RawOut {
