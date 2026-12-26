@@ -20,6 +20,25 @@ cargo build --manifest-path rust/Cargo.toml --locked --release
 
 The library is written to `rust/target/release/`. This build requires no Flutter SDK.
 
+## Regenerate Flutter Rust Bridge bindings
+
+When the Rust API changes, install Flutter, `cargo-expand`, and the
+`flutter_rust_bridge_codegen` version pinned in [release.json](release.json).
+Use a local novel-sound checkout with its matching `pubspec.yaml`,
+`pubspec.lock`, and `analysis_options.yaml`.
+
+```sh
+python scripts/generate_frb.py --app ../novel-sound
+```
+
+The script stages the crate and Flutter project settings in a temporary
+directory. It replaces only the known FRB 2.13.0 byte encoder with a reference
+to the bulk writer in `rust/src/frb_bytes.rs`. An unexpected implementation
+stops generation for review. Each successful run prints a fresh `dist/frb-*`
+directory. Review `rust/src/frb_generated.rs` and `lib/src/rust/` there together,
+then copy the Rust file into Core and the Dart bindings into novel-sound.
+The release sync checks the pinned App binding tree and never regenerates it.
+
 ## Resources
 
 [iOS integration](docs/ios-core-report.md) · [Codemagic](docs/codemagic.md) · [VPS deployment](deploy/vps/README.md) · [GPL v3](LICENSE)

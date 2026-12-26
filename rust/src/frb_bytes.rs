@@ -1,6 +1,5 @@
-//! FRB 2.13 generates a cursor write for each byte. After regenerating the
-//! bindings, remove only the generated `impl SseEncode for Vec<u8>`. Keeping
-//! this impl outside the generated file makes a regression a compile error.
+//! Regenerate bindings with `scripts/generate_frb.py`. It checks and removes
+//! FRB 2.13.0's per-byte encoder so this bulk writer is the only implementation.
 
 use crate::frb_generated::SseEncode;
 use flutter_rust_bridge::for_generated::SseSerializer;

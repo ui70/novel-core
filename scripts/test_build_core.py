@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import build_core
+import generate_frb
 import verify_ios_static
 
 
@@ -35,6 +36,72 @@ def git(root, *args):
     if result.returncode:
         raise AssertionError(f"git {' '.join(args)} failed: {result.stderr}")
     return result.stdout.strip()
+
+
+class FrbGenerationTests(unittest.TestCase):
+    def test_only_the_stock_byte_encoder_is_replaced(self):
+        checked_in = (ROOT / generate_frb.RUST).read_text(encoding="utf-8")
+        self.assertEqual(checked_in.count(generate_frb.MARKER), 1)
+        stock = checked_in.replace(generate_frb.MARKER, generate_frb.GENERATED)
+        self.assertEqual(generate_frb.use_bulk_encoder(stock), checked_in)
+        for invalid in (
+            checked_in,
+            stock.replace("2.13.0", "2.14.0"),
+            stock.replace("for item in self", "for item in self.iter().rev()"),
+            stock + generate_frb.GENERATED + "\n",
+        ):
+            with self.subTest(length=len(invalid)), self.assertRaises(ValueError):
+                generate_frb.use_bulk_encoder(invalid)
+
+    def test_generation_stages_a_fresh_pair_without_editing_either_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = root / "app"
+            app.mkdir()
+            for file in ("pubspec.yaml", "pubspec.lock", "analysis_options.yaml"):
+                (app / file).write_text("", encoding="utf-8")
+            (root / "release.json").write_text('{"frb_version":"2.13.0"}', encoding="utf-8")
+            rust = root / generate_frb.RUST
+            rust.parent.mkdir(parents=True)
+            rust.write_bytes(b"keep")
+            (root / "rust/Cargo.toml").write_text('[lib]\nname = "fqapi_core"\n', encoding="utf-8")
+            original = (ROOT / generate_frb.RUST).read_bytes()
+            dart = {name: b"new" for name in verify_ios_static.BINDING_NAMES}
+            loader = b"stem: 'fqapi_core',\nioDirectory: 'rust/target/release/',"
+            dart["frb_generated.dart"] = loader
+
+            def codegen(command, *, cwd, check):
+                self.assertTrue(check)
+                self.assertIn("--no-rust-format", command)
+                self.assertIn("--no-web", command)
+                (cwd / generate_frb.RUST).write_bytes(original.replace(
+                    generate_frb.MARKER.encode(), generate_frb.GENERATED.encode(),
+                ))
+                for name, content in dart.items():
+                    (cwd / generate_frb.DART / name).write_bytes(content)
+
+            with mock.patch.object(generate_frb, "ROOT", root), mock.patch.object(generate_frb, "subprocess") as cli:
+                cli.check_output.return_value = "flutter_rust_bridge_codegen 2.13.0"
+                cli.run.side_effect = codegen
+                for name in verify_ios_static.BINDING_NAMES:
+                    content = dart.pop(name)
+                    with self.subTest(missing=name), self.assertRaisesRegex(ValueError, "Missing or empty"):
+                        generate_frb.generate(app)
+                    dart[name] = content
+                dart["frb_generated.dart"] = loader.replace(b"fqapi_core", b"UNKNOWN")
+                with self.assertRaisesRegex(ValueError, "library loader"):
+                    generate_frb.generate(app)
+                self.assertFalse((root / "dist").exists())
+                dart["frb_generated.dart"] = loader
+                generate_frb.generate(app)
+                first, = (root / "dist").iterdir()
+                (first / generate_frb.DART / "stale.dart").touch()
+                generate_frb.generate(app)
+            second, = set((root / "dist").iterdir()) - {first}
+            self.assertEqual((second / generate_frb.RUST).read_bytes(), original)
+            self.assertEqual({f.name: f.read_bytes() for f in (second / generate_frb.DART).iterdir()}, dart)
+            self.assertEqual(rust.read_bytes(), b"keep")
+            self.assertFalse((app / "lib").exists())
 
 
 class MachOStaticTests(unittest.TestCase):

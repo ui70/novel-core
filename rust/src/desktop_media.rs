@@ -10,21 +10,21 @@ use std::{
     collections::HashMap,
     ffi::{c_char, CStr, CString},
     fs::File,
-    io::{ErrorKind, Read, Seek, SeekFrom, Write},
-    net::{Shutdown, TcpListener, TcpStream},
+    io::{ErrorKind, Read, Seek, SeekFrom},
+    net::TcpListener,
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock,
     },
     thread,
     time::Duration,
 };
+use tokio::{io::AsyncWriteExt, sync::Semaphore, time::timeout};
 use tokio_util::sync::CancellationToken;
 
 struct Source {
     file: Option<File>,
-    remote: bool,
     url: String,
     size: u64,
     cache_start: u64,
@@ -48,26 +48,23 @@ impl Source {
             None
         };
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (remote, size) = if let Some(file) = &file {
-            let size = file
-                .metadata()
+        let size = if let Some(file) = &file {
+            file.metadata()
                 .map_err(|_| OpenError::new("无法读取文件长度", "file"))?
-                .len();
-            (false, size)
+                .len()
         } else {
             let client = shared_client().ok_or(OpenError::new("无法初始化媒体连接", "other"))?;
             let (_, total) = with_retries(&cancelled, || {
                 fetch_range(&client, &url, 0, 0, PROBE_TIMEOUT)
             })
             .map_err(OpenError::fetch)?;
-            (true, total)
+            total
         };
         if size == 0 || size > i64::MAX as u64 {
             return Err(OpenError::new("媒体文件长度无效", "range"));
         }
         Ok(Self {
             file,
-            remote,
             url,
             size,
             cache_start: 0,
@@ -154,95 +151,56 @@ impl Reader {
 struct Session {
     reader: Mutex<Reader>,
     stop: CancellationToken,
-    /// Shared with the network source: closing ends its pending retries.
-    cancelled: Option<Arc<AtomicBool>>,
+    /// Both readers check this after taking the lock, before starting a read.
+    /// The network reader also checks it before each retry.
+    cancelled: Arc<AtomicBool>,
     size: u64,
     authority: String,
     path: String,
-    sockets: Mutex<SocketRegistry>,
+    sockets: Arc<Semaphore>,
+    #[cfg(test)]
+    writer_waiting: AtomicBool,
 }
 
-#[derive(Default)]
-struct SocketRegistry {
-    next_id: u64,
-    // A pending header counts toward the limit. Once a blocking worker takes
-    // over, keep a socket handle here to interrupt its writes on close.
-    sockets: HashMap<u64, Option<TcpStream>>,
-}
-
-static ACTIVE_SOCKETS: AtomicUsize = AtomicUsize::new(0);
-
-struct SocketAdmission {
-    session: Arc<Session>,
-    id: u64,
-}
-
-impl SocketAdmission {
-    fn register(session: Arc<Session>) -> Option<Self> {
-        let mut registry = session
-            .sockets
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if session.stop.is_cancelled() || registry.sockets.len() >= 8 {
-            return None;
-        }
-        let id = registry.next_id.checked_add(1)?;
-        ACTIVE_SOCKETS
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < 32).then_some(count + 1)
-            })
-            .ok()?;
-        registry.next_id = id;
-        registry.sockets.insert(id, None);
-        drop(registry);
-        Some(Self { session, id })
-    }
-
-    fn attach_writer(&self, socket: &TcpStream) -> std::io::Result<()> {
-        let mut registry = self
-            .session
-            .sockets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        // Closing drains the registry, including any pending headers.
-        let slot = registry
-            .sockets
-            .get_mut(&self.id)
-            .ok_or(ErrorKind::NotConnected)?;
-        *slot = Some(socket.try_clone()?);
-        Ok(())
-    }
-}
-
-impl Drop for SocketAdmission {
-    fn drop(&mut self) {
-        self.session
-            .sockets
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .sockets
-            .remove(&self.id);
-        ACTIVE_SOCKETS.fetch_sub(1, Ordering::AcqRel);
-    }
-}
+const PLAYER_SOCKET_LIMIT: usize = 8;
+static GLOBAL_SOCKETS: Semaphore = Semaphore::const_new(32);
 
 impl Session {
     fn close(&self) {
-        let sockets = {
-            let mut registry = self
-                .sockets
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            // Serialize cancellation with admission so no worker escapes shutdown.
-            self.stop.cancel();
-            if let Some(cancelled) = &self.cancelled {
-                cancelled.store(true, Ordering::Release);
+        self.sockets.close();
+        self.cancelled.store(true, Ordering::Release);
+        self.stop.cancel();
+    }
+
+    // Winsock can leave a blocking send pending after shutdown on a cloned
+    // socket. Keep writes on the listener's runtime so close can cancel them.
+    async fn write_all(
+        &self,
+        socket: &mut tokio::net::TcpStream,
+        mut bytes: &[u8],
+    ) -> std::io::Result<()> {
+        while !bytes.is_empty() {
+            if self.stop.is_cancelled() {
+                return Err(ErrorKind::Interrupted.into());
             }
-            std::mem::take(&mut registry.sockets)
-        };
-        for socket in sockets.into_values().flatten() {
-            let _ = socket.shutdown(Shutdown::Both);
+            let n = match socket.try_write(bytes) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    #[cfg(test)]
+                    self.writer_waiting.store(true, Ordering::Release);
+                    // Each successful partial write restarts the stall timeout.
+                    let result = timeout(Duration::from_secs(3), socket.write(bytes)).await;
+                    #[cfg(test)]
+                    self.writer_waiting.store(false, Ordering::Release);
+                    result??
+                }
+                result => result?,
+            };
+            if n == 0 {
+                return Err(ErrorKind::WriteZero.into());
+            }
+            bytes = &bytes[n..];
         }
+        Ok(())
     }
 }
 static SESSIONS: OnceLock<Mutex<HashMap<String, Arc<Session>>>> = OnceLock::new();
@@ -296,10 +254,9 @@ async fn read_header(socket: impl tokio::io::AsyncRead + Unpin) -> std::io::Resu
     Ok(request)
 }
 
-fn serve(mut socket: TcpStream, session: &Session, request: &[u8]) -> std::io::Result<()> {
-    socket.set_nonblocking(false)?;
-    socket.set_write_timeout(Some(Duration::from_secs(3)))?;
-    let request = String::from_utf8_lossy(request);
+async fn serve(mut socket: tokio::net::TcpStream, session: &Arc<Session>) -> std::io::Result<()> {
+    let request = timeout(Duration::from_secs(3), read_header(&mut socket)).await??;
+    let request = String::from_utf8_lossy(&request);
     let mut lines = request.split("\r\n");
     let first: Vec<_> = lines.next().unwrap_or("").split_whitespace().collect();
     let mut host = None;
@@ -322,73 +279,63 @@ fn serve(mut socket: TcpStream, session: &Session, request: &[u8]) -> std::io::R
         || origin
         || session.stop.is_cancelled()
     {
-        return socket.write_all(
-            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        );
+        return session
+            .write_all(
+                &mut socket,
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
     }
     let (mut position, end, partial) = match parse_range(range, session.size) {
         Ok(range) => range,
-        Err(_) => return write!(socket, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", session.size),
+        Err(_) => {
+            let header = format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", session.size);
+            return session.write_all(&mut socket, header.as_bytes()).await;
+        }
     };
     let status = if partial {
         "206 Partial Content"
     } else {
         "200 OK"
     };
-    write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n", end - position + 1)?;
+    let mut header = format!("HTTP/1.1 {status}\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n", end - position + 1);
     if partial {
-        write!(
-            socket,
+        header.push_str(&format!(
             "Content-Range: bytes {position}-{end}/{}\r\n",
             session.size
-        )?;
+        ));
     }
-    socket.write_all(b"\r\n")?;
+    header.push_str("\r\n");
+    session.write_all(&mut socket, header.as_bytes()).await?;
     if first[0] == "HEAD" {
         return Ok(());
     }
     let mut bytes = vec![0; 64 * 1024];
     while position <= end && !session.stop.is_cancelled() {
         let count = (bytes.len() as u64).min(end - position + 1) as usize;
-        let n = session
-            .reader
-            .lock()
-            .map_err(|_| std::io::Error::other("media lock"))?
-            .read_at(position, &mut bytes[..count])
-            .map_err(|_| std::io::Error::other("media read"))?;
+        // The file/HTTP reader and its lock are synchronous. Reuse the buffer
+        // across chunks without blocking the player's single I/O thread.
+        let source = session.clone();
+        let (buffer, n) = tokio::task::spawn_blocking(move || {
+            let n = source
+                .reader
+                .lock()
+                .map_err(|_| std::io::Error::other("media lock"))?
+                .read_at(position, &mut bytes[..count])
+                .map_err(|_| std::io::Error::other("media read"))?;
+            Ok::<_, std::io::Error>((bytes, n))
+        })
+        .await??;
+        bytes = buffer;
         if n == 0 {
             return Err(std::io::Error::other("unexpected media EOF"));
         }
-        if session.stop.is_cancelled() {
-            return Ok(());
-        }
-        socket.write_all(&bytes[..n])?;
+        session.write_all(&mut socket, &bytes[..n]).await?;
         position = position
             .checked_add(n as u64)
             .ok_or_else(|| std::io::Error::other("media offset"))?;
     }
     Ok(())
-}
-
-async fn start_worker(mut socket: tokio::net::TcpStream, admission: SocketAdmission) {
-    // A blocking Winsock read can outlive shutdown on a cloned handle. Keep
-    // incomplete requests cancellable on the listener's runtime instead.
-    let header = tokio::select! {
-        _ = admission.session.stop.cancelled() => return,
-        result = tokio::time::timeout(Duration::from_secs(3), read_header(&mut socket)) => result,
-    };
-    let Ok(Ok(request)) = header else { return };
-    let Ok(socket) = socket.into_std() else {
-        return;
-    };
-    if admission.attach_writer(&socket).is_err() {
-        return;
-    }
-    let _ = thread::Builder::new()
-        .name("media-socket".into())
-        .spawn(move || {
-            let _ = serve(socket, &admission.session, &request);
-        });
 }
 
 async fn accept_connections(listener: tokio::net::TcpListener, session: Arc<Session>) {
@@ -411,9 +358,23 @@ async fn accept_connections(listener: tokio::net::TcpListener, session: Arc<Sess
         if !address.ip().is_loopback() {
             continue;
         }
-        if let Some(admission) = SocketAdmission::register(session.clone()) {
-            tokio::spawn(start_worker(socket, admission));
-        }
+        // Pending headers and streaming responses share both limits. Dropping
+        // the task releases both permits, including when the runtime stops.
+        let Ok(local) = session.sockets.clone().try_acquire_owned() else {
+            continue;
+        };
+        let Ok(global) = GLOBAL_SOCKETS.try_acquire() else {
+            continue;
+        };
+        let session = session.clone();
+        tokio::spawn(async move {
+            let _permits = (local, global);
+            tokio::select! {
+                biased;
+                _ = session.stop.cancelled() => (),
+                _ = serve(socket, &session) => (),
+            }
+        });
     }
 }
 
@@ -425,7 +386,7 @@ struct OpenRequest {
 }
 fn open(request: OpenRequest) -> Result<serde_json::Value, OpenError> {
     let source = Box::new(Source::open(request.url)?);
-    let cancelled = source.remote.then(|| source.cancelled.clone());
+    let cancelled = source.cancelled.clone();
     let last_error = source.last_error.clone();
     let reader = if request.key.is_empty() {
         Reader::Clear(source)
@@ -478,7 +439,9 @@ fn open(request: OpenRequest) -> Result<serde_json::Value, OpenError> {
         cancelled,
         authority,
         path,
-        sockets: Mutex::default(),
+        sockets: Arc::new(Semaphore::new(PLAYER_SOCKET_LIMIT)),
+        #[cfg(test)]
+        writer_waiting: AtomicBool::new(false),
     });
     sessions()
         .lock()
@@ -546,11 +509,15 @@ pub unsafe extern "C" fn fq_desktop_media_free(value: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
+    use std::{io::Write, net::TcpStream, time::Instant};
 
     fn local_player() -> (CString, Arc<Session>) {
+        player_for(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into())
+    }
+
+    fn player_for(url: String) -> (CString, Arc<Session>) {
         let opened = open(OpenRequest {
-            url: concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml").into(),
+            url,
             key: String::new(),
         })
         .unwrap();
@@ -578,6 +545,27 @@ mod tests {
         wait_until(|| weak.upgrade().is_none());
     }
 
+    fn connect(session: &Session) -> TcpStream {
+        let stream = TcpStream::connect(&session.authority).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+    }
+
+    fn assert_disconnected(mut stream: TcpStream) {
+        match stream.read(&mut [0; 1]) {
+            Ok(n) => assert_eq!(n, 0),
+            Err(e) => assert!(
+                matches!(
+                    e.kind(),
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+                ),
+                "{e}"
+            ),
+        }
+    }
+
     #[test]
     fn idle_listener_exits_without_another_connection() {
         for _ in 0..4 {
@@ -602,35 +590,20 @@ mod tests {
     fn closing_an_incomplete_request_leaves_other_players_running() {
         let (first_id, first) = local_player();
         let (second_id, second) = local_player();
-        let mut incomplete = TcpStream::connect(&first.authority).unwrap();
-        incomplete
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        let mut incomplete = connect(&first);
         incomplete.write_all(b"GET ").unwrap();
-        wait_until(|| !first.sockets.lock().unwrap().sockets.is_empty());
+        wait_until(|| first.sockets.available_permits() < PLAYER_SOCKET_LIMIT);
         close_and_wait(&first_id, first);
-        match incomplete.read(&mut [0; 1]) {
-            Ok(n) => assert_eq!(n, 0),
-            Err(e) => assert!(
-                matches!(
-                    e.kind(),
-                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
-                ),
-                "{e}"
-            ),
-        }
+        assert_disconnected(incomplete);
 
-        let mut stream = TcpStream::connect(&second.authority).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        let mut stream = connect(&second);
         write!(
             stream,
             "GET {} HTTP/1.1\r\nHost: {}\r\nRange: bytes=1-16\r\n\r",
             second.path, second.authority
         )
         .unwrap();
-        wait_until(|| !second.sockets.lock().unwrap().sockets.is_empty());
+        wait_until(|| second.sockets.available_permits() < PLAYER_SOCKET_LIMIT);
         stream.write_all(b"\n").unwrap();
         let mut response = Vec::new();
         stream.read_to_end(&mut response).unwrap();
@@ -641,6 +614,59 @@ mod tests {
             &include_bytes!("../Cargo.toml")[1..17]
         );
         close_and_wait(&second_id, second);
+    }
+
+    #[test]
+    fn close_interrupts_a_writer_when_the_client_stops_reading() {
+        use tokio::net::TcpSocket;
+
+        // Use the running test binary as a large local file, without a temp fixture.
+        let path = std::env::current_exe().unwrap();
+        let (id, session) = player_for(path.to_str().unwrap().into());
+        let mut client = connect(&session);
+        TcpSocket::from_std_stream(client.try_clone().unwrap())
+            .set_recv_buffer_size(4096)
+            .unwrap();
+        write!(
+            client,
+            "GET {} HTTP/1.1\r\nHost: {}\r\n\r\n",
+            session.path, session.authority
+        )
+        .unwrap();
+        let mut prefix = [0; 512];
+        client.read_exact(&mut prefix).unwrap();
+        assert!(prefix.starts_with(b"HTTP/1.1 200 "));
+        assert!(prefix.windows(4).any(|w| w == b"\r\n\r\n"));
+        wait_until(|| session.writer_waiting.load(Ordering::Acquire));
+        // The worker must exit before its 3s write timeout, with the client still open.
+        close_and_wait(&id, session);
+        drop(client);
+    }
+
+    #[test]
+    fn full_player_reuses_a_slot_after_an_incomplete_request_disconnects() {
+        let (id, session) = local_player();
+        let mut pending: Vec<_> = (0..8).map(|_| connect(&session)).collect();
+        let count = || PLAYER_SOCKET_LIMIT - session.sockets.available_permits();
+        wait_until(|| count() == 8);
+        assert_disconnected(connect(&session));
+        assert_eq!(count(), 8);
+
+        drop(pending.pop().unwrap());
+        wait_until(|| count() == 7);
+        let mut stream = connect(&session);
+        write!(
+            stream,
+            "GET {} HTTP/1.1\r\nHost: {}\r\nRange: bytes=0-7\r\n\r\n",
+            session.path, session.authority
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 206 "));
+        assert!(response.ends_with(&include_bytes!("../Cargo.toml")[..8]));
+        wait_until(|| count() == 7);
+        close_and_wait(&id, session);
     }
 
     #[test]
