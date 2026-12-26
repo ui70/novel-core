@@ -2,10 +2,6 @@ name: iOS core on Linux ARM64 (iDroid experiment)
 
 on:
   workflow_dispatch:
-  # Temporary manual control for this unmerged experiment only.
-  pull_request:
-    branches: [main]
-    types: [edited]
 
 permissions:
   contents: read
@@ -13,15 +9,6 @@ permissions:
 jobs:
   ios:
     name: Compare three iOS archives with core-v1.0.208+224
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.repository == 'ui70/novel-core' &&
-       github.event.pull_request.head.repo.full_name == github.repository &&
-       github.head_ref == 'experiment/idroid-ios-libraries' &&
-       github.event.pull_request.draft &&
-       github.actor == github.event.pull_request.user.login &&
-       contains(github.event.changes.body.from, '- [ ] Run the iDroid experiment once') &&
-       contains(github.event.pull_request.body, '- [x] Run the iDroid experiment once'))
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 80
     steps:
