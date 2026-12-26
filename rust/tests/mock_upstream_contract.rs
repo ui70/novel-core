@@ -134,6 +134,62 @@ async fn gzip_responses_are_inflated_with_and_without_the_header() {
     }
 }
 
+#[tokio::test]
+async fn directory_route_override_replaces_the_pre_encoded_response() {
+    let dir = TempDir::new("directory-override");
+    let mut server = server_with(&dir, "http://127.0.0.1:1").await;
+    let routes = Arc::get_mut(&mut server).unwrap();
+    assert!(routes.raw_handler("directory").is_some());
+    routes.add_route("directory", |_, _| {
+        Box::pin(async { Ok(json!({"custom": true})) })
+    });
+    let (status, result) =
+        json_body(dispatch(&server, &api_get("/api/v1/books/123/directory", "")).await).await;
+    assert_eq!(status, 200);
+    assert_eq!(result, json!({"custom": true}));
+}
+
+#[tokio::test]
+async fn directory_routes_preserve_json_bytes_and_upstream_errors() {
+    let sample = r#"{"code":0,"data":{"item_data_list":[{"item_id":"c1","title":"第1章","volume_name":"第一卷","version":"v"}]}}"#;
+    let upstream = MockUpstream::start(move |req| {
+        let body = if query_map(&req.query).get("book_id").map(String::as_str) == Some("456") {
+            br#"{"code":1e9999}"#.to_vec()
+        } else {
+            sample.as_bytes().to_vec()
+        };
+        MockReply {
+            status: 200,
+            headers: Vec::new(),
+            body,
+        }
+    })
+    .await;
+    let dir = TempDir::new("directory");
+    let server = server_with(&dir, &upstream.origin).await;
+    let expected = serde_json::to_vec(&serde_json::from_str::<Value>(sample).unwrap()).unwrap();
+    for (suffix, upstream_path) in [
+        ("", "/reading/bookapi/directory/all_items/v"),
+        ("/novel", "/api/novel/book/directory/list/v1/"),
+    ] {
+        let path = format!("/api/v1/books/123/directory{suffix}");
+        let response = dispatch(&server, &api_get(&path, "")).await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, "application/json; charset=utf-8");
+        assert_eq!(response.into_bytes().await.unwrap(), expected);
+        assert_eq!(upstream.last_request().unwrap().path, upstream_path);
+    }
+    let (status, body) =
+        json_body(dispatch(&server, &api_get("/api/v1/books/456/directory", "")).await).await;
+    assert_eq!(status, 500);
+    assert_eq!(body["success"], false);
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .starts_with("parse upstream json:"));
+    upstream.shutdown();
+}
+
 // --- V1.1: exact ids and parameters reach the upstream unchanged ------------
 
 #[tokio::test]

@@ -283,7 +283,7 @@ pub async fn dispatch(server: &Server, req: &Request) -> Response {
         return response;
     }
 
-    // HTML page endpoints write their own response and bypass the envelope.
+    // Endpoints with a pre-encoded response bypass the generic JSON envelope.
     if let Some(raw) = server.raw_handler(m.api) {
         return match raw(ctx, &params).await {
             Ok(RawOut {

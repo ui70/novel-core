@@ -100,6 +100,13 @@ async fn scheduled_prune_runs_in_the_background_and_never_overlaps() {
 /// advertised `Content-Length` and from the running byte count.
 /// A local TCP server stands in for the upstream host.
 async fn serve_once(body: Vec<u8>, advertised: Option<u64>) -> (u16, tokio::task::JoinHandle<()>) {
+    let header = advertised
+        .map(|len| format!("Content-Length: {len}\r\n"))
+        .unwrap_or_default();
+    serve_response(body, header).await
+}
+
+async fn serve_response(body: Vec<u8>, header: String) -> (u16, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -109,12 +116,7 @@ async fn serve_once(body: Vec<u8>, advertised: Option<u64>) -> (u16, tokio::task
         if let Ok((mut socket, _)) = listener.accept().await {
             let mut buf = [0u8; 4096];
             let _ = socket.read(&mut buf).await;
-            let header = match advertised {
-                Some(len) => {
-                    format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {len}\r\n\r\n")
-                }
-                None => "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string(),
-            };
+            let header = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{header}\r\n");
             let _ = socket.write_all(header.as_bytes()).await;
             let _ = socket.write_all(&body).await;
             let _ = socket.shutdown().await;
@@ -150,6 +152,35 @@ async fn stream_download_writes_body_without_whole_file_buffer() {
     assert_eq!(std::fs::read(&part).expect("read part"), body);
     let _ = server.await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stream_download_flushes_chunked_tail_at_exact_cap() {
+    ensure_test_crypto_provider();
+    // Cross the buffer boundary, then leave a short final chunk for flush().
+    let body: Vec<u8> = (0..256 * 1024 + 37).map(|i| (i % 251) as u8).collect();
+    let mut wire = Vec::new();
+    for chunk in body.chunks(4096) {
+        wire.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        wire.extend_from_slice(chunk);
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire.extend_from_slice(b"0\r\n\r\n");
+    let (port, server) = serve_response(wire, "Transfer-Encoding: chunked\r\n".into()).await;
+    let part = std::env::temp_dir().join(format!(
+        "fqapp-stream-chunked-{}-{:?}.part",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let url = format!("http://127.0.0.1:{port}/ep.mp4");
+    let total =
+        stream_download_to_file_with_cap(&url, UA_WINDOWS_BROWSER, &part, body.len() as u64)
+            .await
+            .expect("chunked download");
+    server.await.unwrap();
+    assert_eq!(total, body.len() as u64);
+    assert_eq!(std::fs::read(&part).expect("read part"), body);
+    std::fs::remove_file(part).unwrap();
 }
 
 #[tokio::test]

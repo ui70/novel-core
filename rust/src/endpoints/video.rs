@@ -3402,7 +3402,7 @@ pub(crate) async fn stream_download_to_file_with_cap(
     cap_bytes: u64,
 ) -> Result<u64, String> {
     let client = streaming_client().ok_or_else(|| "streaming client unavailable".to_string())?;
-    let mut resp = client
+    let resp = client
         .get(url)
         .timeout(crate::upstream::budget::cap_timeout(VIDEO_DOWNLOAD_TIMEOUT))
         .header(reqwest::header::USER_AGENT, user_agent)
@@ -3413,16 +3413,30 @@ pub(crate) async fn stream_download_to_file_with_cap(
     if resp.status() != reqwest::StatusCode::OK {
         return Err(format!("download video: HTTP {}", resp.status()));
     }
-    if let Some(len) = resp.content_length() {
+    let content_length = resp.content_length();
+    if let Some(len) = content_length {
         if len > cap_bytes {
             return Err(format!(
                 "download video: content-length {len} exceeds cap {cap_bytes}"
             ));
         }
     }
-    let mut file = tokio::fs::File::create(part_path)
+    let file = tokio::fs::File::create(part_path)
         .await
         .map_err(|e| e.to_string())?;
+    if content_length.is_some() {
+        return write_download_body(resp, file, cap_bytes).await;
+    }
+    // Coalesce small chunks before handing them to Tokio's blocking file pool.
+    let buffered = tokio::io::BufWriter::with_capacity(256 * 1024, file);
+    write_download_body(resp, buffered, cap_bytes).await
+}
+
+async fn write_download_body(
+    mut resp: reqwest::Response,
+    mut file: impl tokio::io::AsyncWrite + Unpin,
+    cap_bytes: u64,
+) -> Result<u64, String> {
     let mut total: u64 = 0;
     loop {
         match resp.chunk().await {
@@ -4075,7 +4089,7 @@ fn handle_series_batch<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, Ap
         for chunk in ids.chunks(MULTI_VIDEO_DETAIL_BATCH) {
             let joined = chunk.join(",");
             let body = multi_video_detail_body(&joined, &screen_width, &caller_scene)?;
-            let resp = Upstream::new(ctx.up.clone())
+            let mut resp = Upstream::new(ctx.up.clone())
                 .json(&UpstreamRequestSpec {
                     mode: UpstreamMode::DeviceSigned,
                     method: Some("POST".to_string()),
@@ -4091,10 +4105,11 @@ fn handle_series_batch<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, Ap
             if resp.get("code").and_then(Value::as_i64).unwrap_or(0) != 0 {
                 return Ok(resp);
             }
-            if let Some(data) = resp.get("data").and_then(Value::as_object) {
-                for (key, value) in data {
-                    merged.insert(key.clone(), value.clone());
+            if let Some(data) = resp.get_mut("data").and_then(Value::as_object_mut) {
+                if ids.len() <= MULTI_VIDEO_DETAIL_BATCH {
+                    return Ok(resp);
                 }
+                merged.extend(std::mem::take(data));
             }
             last = Some(resp);
         }

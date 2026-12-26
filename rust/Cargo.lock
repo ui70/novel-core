@@ -489,6 +489,7 @@ dependencies = [
  "http-body-util",
  "log",
  "md-5",
+ "memchr",
  "num-bigint",
  "num-traits",
  "once_cell",
