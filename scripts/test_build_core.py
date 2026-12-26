@@ -1099,6 +1099,16 @@ class WorkflowContractTests(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         check(source.replace(original, f"\n{commented}\n"))
 
+    def test_only_main_pushes_use_the_separate_checks_queue(self):
+        workflow = yaml.load(self.workflow, Loader=yaml.BaseLoader)
+        self.assertEqual(workflow["concurrency"], {
+            "group": (
+                "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' "
+                "&& 'core-checks' || 'core' }}-${{ github.ref }}"
+            ),
+            "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+        })
+
     def assert_matrix_gates(self, source):
         jobs = yaml.load(source, Loader=yaml.BaseLoader)["jobs"]
         self.assertNotIn("needs", jobs["build"])
