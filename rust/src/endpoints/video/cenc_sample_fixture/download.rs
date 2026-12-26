@@ -27,6 +27,13 @@ fn src_cache_prune_evicts_oldest_manga_images_too() {
     let new_image = write_at("img_new.png", 60, 200);
     let in_flight = write_at("img_tmp.png.part", 60, 10);
     let unrelated = write_at("notes.txt", 60, 10);
+    let image_dir = dir.join("img_directory.png");
+    std::fs::create_dir_all(&image_dir).expect("create image-like directory");
+    let empty_image = write_at("img_empty.webp", 0, 10);
+
+    // At the exact budget, neither directories nor empty files add to the total.
+    prune_src_cache_with_budget(&dir.to_string_lossy(), &new_image, 180);
+    assert!(old_video.exists() && old_image.exists() && new_image.exists());
 
     // Total counted = 180 (video + 2 images); budget 100 forces eviction
     // of the oldest first: old video, then old image. The kept (newest)
@@ -36,6 +43,8 @@ fn src_cache_prune_evicts_oldest_manga_images_too() {
     assert!(!old_video.exists(), "oldest video must be evicted");
     assert!(!old_image.exists(), "oldest manga image must be evicted");
     assert!(new_image.exists(), "kept image must survive");
+    assert!(image_dir.is_dir());
+    assert!(empty_image.exists());
     assert!(in_flight.exists(), "in-flight .part must never be deleted");
     assert!(unrelated.exists(), "unrelated files must never be deleted");
     let _ = std::fs::remove_dir_all(&dir);

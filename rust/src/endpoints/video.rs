@@ -3642,19 +3642,14 @@ fn prune_src_cache_with_budget(src_dir: &str, keep: &Path, max_bytes: i64) {
     let Ok(entries) = std::fs::read_dir(src_dir) else {
         return;
     };
-    let entries: Vec<(String, PathBuf)> = entries
+    let entries: Vec<_> = entries
         .flatten()
-        .map(|entry| {
-            (
-                entry.file_name().to_string_lossy().into_owned(),
-                entry.path(),
-            )
-        })
+        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry))
         .collect();
     let names: HashSet<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
     // Key sidecars (`<video>.key`, P1-7) belong to their video entry: one
     // whose video (or in-flight `.part`) is gone can never serve again.
-    for (name, path) in &entries {
+    for (name, entry) in &entries {
         if let Some(stem) = name.strip_suffix(".key") {
             if !names.contains(stem) && !names.contains(format!("{stem}.part").as_str()) {
                 let video = Path::new(src_dir).join(stem);
@@ -3663,15 +3658,15 @@ fn prune_src_cache_with_budget(src_dir: &str, keep: &Path, max_bytes: i64) {
                 };
                 // The directory snapshot may predate another download's commit.
                 if !video.exists() && !Path::new(src_dir).join(format!("{stem}.part")).exists() {
-                    let _ = std::fs::remove_file(path);
+                    let _ = std::fs::remove_file(entry.path());
                 }
             }
         }
     }
     let mut items: Vec<CacheEntry> = Vec::new();
     let mut total: i64 = 0;
-    for entry in entries.iter().map(|(name, _)| name) {
-        let name = entry.as_str();
+    for (name, entry) in entries {
+        let name = name.as_str();
         if name.ends_with(".part") || name.ends_with(".tmp") {
             continue;
         }
@@ -3687,8 +3682,14 @@ fn prune_src_cache_with_budget(src_dir: &str, keep: &Path, max_bytes: i64) {
         if !is_video && !is_manga_image {
             continue;
         }
-        let path = Path::new(src_dir).join(name);
-        let Ok(meta) = std::fs::metadata(&path) else {
+        // On Windows, regular file metadata is already in the directory
+        // listing. Keep the path lookup for links and other entry types.
+        let metadata = if entry.file_type().is_ok_and(|ty| ty.is_file()) {
+            entry.metadata()
+        } else {
+            std::fs::metadata(entry.path())
+        };
+        let Ok(meta) = metadata else {
             continue;
         };
         if !meta.is_file() || meta.len() == 0 {
@@ -3697,7 +3698,7 @@ fn prune_src_cache_with_budget(src_dir: &str, keep: &Path, max_bytes: i64) {
         let when = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
         total += meta.len() as i64;
         items.push(CacheEntry {
-            path,
+            path: entry.path(),
             size: meta.len(),
             when,
         });
@@ -3870,17 +3871,15 @@ fn cenc_index_for_file(path: &Path) -> Result<Option<Arc<CencIndex>>, String> {
 /// only the requested range. Returns `None` for anything that is not an
 /// encrypted MP4 with a sidecar key question to answer — the caller falls
 /// back to the plain static file path (clear MP4s, manga images, ...).
-pub(crate) async fn serve_src_file(
-    src_dir: &str,
-    rest: &str,
+pub(crate) fn serve_src_file(
+    path: &Path,
     req: &crate::dispatch::Request,
 ) -> Option<crate::dispatch::Response> {
     use crate::dispatch::{Response, ResponseBody};
-    let root = Path::new(src_dir);
-    let path = crate::static_files::resolve_confined(root, rest).await?;
     if path.extension().and_then(|e| e.to_str()) != Some("mp4") {
         return None;
     }
+    let path = path.to_path_buf();
     if cache_cenc_state(&path) != CacheCencState::Encrypted {
         return None;
     }

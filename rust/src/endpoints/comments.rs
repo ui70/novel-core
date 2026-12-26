@@ -195,47 +195,51 @@ fn fetch_paragraph_comments_legacy<'a>(
 /// Re-shapes the legacy `comments[]` payload into the primary endpoint's
 /// `common_list_info + data_list[]` envelope so callers keep one parser.
 fn legacy_comments_to_book_reviews(legacy: &Value) -> Value {
-    let data = legacy.get("data").cloned().unwrap_or_else(|| json!({}));
+    let data = &legacy["data"];
     let comments = data
         .get("comments")
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
+    // Move completed subtrees into their parents. Interpolating an existing
+    // Value into json! serializes the entire subtree again.
     let data_list: Vec<Value> = comments
         .iter()
         .map(|comment| {
-            json!({
-                "comment": legacy_comment_to_paragraph(comment),
-                "data_type": 0,
-            })
+            let mut row = json!({ "data_type": 0 });
+            row["comment"] = legacy_comment_to_paragraph(comment);
+            row
         })
         .collect();
-    let next_offset = data.get("next_offset").cloned().unwrap_or_else(|| json!(0));
-    let cursor = match &next_offset {
+    let cursor = match &data["next_offset"] {
         Value::String(text) => text.clone(),
         Value::Number(number) => number.to_string(),
         _ => "0".to_string(),
     };
-    json!({
+    let mut out = json!({
         "code": 0,
-        "message": legacy.get("message").cloned().unwrap_or_else(|| json!("success")),
         "data": {
             "common_list_info": {
-                "cursor": cursor,
                 "has_more": data.get("has_more").and_then(Value::as_bool).unwrap_or(false),
-                "total": data.get("count").cloned().unwrap_or_else(|| json!(0)),
+                "total": data.get("count").unwrap_or(&Value::from(0)),
             },
-            "data_list": data_list,
         }
-    })
+    });
+    out["message"] = legacy
+        .get("message")
+        .cloned()
+        .unwrap_or_else(|| Value::from("success"));
+    out["data"]["common_list_info"]["cursor"] = Value::String(cursor);
+    out["data"]["data_list"] = Value::Array(data_list);
+    out
 }
 
 fn legacy_comment_to_paragraph(comment: &Value) -> Value {
-    let user = comment
-        .get("user_info")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let user_id = user.get("user_id").cloned().unwrap_or_else(|| json!(""));
+    let empty = Value::from("");
+    let zero = Value::from(0);
+    let user = &comment["user_info"];
+    let user_id = user.get("user_id").unwrap_or(&empty);
+    let group_id = comment.get("group_id").unwrap_or(&empty);
     // Legacy image entries carry `expand_web_url` / `web_uri` rather than the
     // `web_url` the newer shape uses; normalize so the client's image parser
     // (which reads `web_url`) keeps rendering legacy comment pictures.
@@ -249,8 +253,7 @@ fn legacy_comment_to_paragraph(comment: &Value) -> Value {
                     let url = item
                         .get("web_url")
                         .or_else(|| item.get("expand_web_url"))
-                        .or_else(|| item.get("web_uri"))
-                        .cloned()?;
+                        .or_else(|| item.get("web_uri"))?;
                     Some(json!({ "web_url": url }))
                 })
                 .collect()
@@ -272,34 +275,24 @@ fn legacy_comment_to_paragraph(comment: &Value) -> Value {
                 Value::String(text) => !text.is_empty() && text != "0",
                 _ => false,
             };
-            if blocked {
-                json!(1)
-            } else {
-                json!(0)
-            }
+            u8::from(blocked)
         })
-        .unwrap_or_else(|| json!(0));
+        .unwrap_or(0);
     let mut common = json!({
-        "comment_type": comment.get("comment_type").cloned().unwrap_or_else(|| json!(0)),
+        "comment_type": comment.get("comment_type").unwrap_or(&zero),
         "content": {
-            "text": comment.get("text").cloned().unwrap_or_else(|| json!("")),
-            "image_data_list": { "image_data": images },
+            "text": comment.get("text").unwrap_or(&empty),
+            "image_data_list": {},
         },
-        "create_timestamp": comment
-            .get("create_timestamp")
-            .cloned()
-            .unwrap_or_else(|| json!(0)),
-        "group_id": comment.get("group_id").cloned().unwrap_or_else(|| json!("")),
-        "service_id": comment.get("service_id").cloned().unwrap_or_else(|| json!("")),
-        "status": comment.get("status").cloned().unwrap_or_else(|| json!(0)),
+        "create_timestamp": comment.get("create_timestamp").unwrap_or(&zero),
+        "group_id": group_id,
+        "service_id": comment.get("service_id").unwrap_or(&empty),
+        "status": comment.get("status").unwrap_or(&zero),
         "user_info": {
             "base_info": {
-                "user_name": user.get("user_name").cloned().unwrap_or_else(|| json!("")),
-                "user_avatar": user.get("user_avatar").cloned().unwrap_or_else(|| json!("")),
-                "user_id_str": comment
-                    .get("creator_id")
-                    .cloned()
-                    .unwrap_or_else(|| user_id.clone()),
+                "user_name": user.get("user_name").unwrap_or(&empty),
+                "user_avatar": user.get("user_avatar").unwrap_or(&empty),
+                "user_id_str": comment.get("creator_id").unwrap_or(user_id),
                 "user_id": user_id,
             },
             "user_tag": {
@@ -310,6 +303,7 @@ fn legacy_comment_to_paragraph(comment: &Value) -> Value {
             },
         },
     });
+    common["content"]["image_data_list"]["image_data"] = Value::Array(images);
     if let Some(suffix) = comment.get("date_suffix_text") {
         common["date_suffix_text"] = suffix.clone();
     }
@@ -322,18 +316,19 @@ fn legacy_comment_to_paragraph(comment: &Value) -> Value {
     } else {
         0
     };
-    json!({
-        "comment_id": comment.get("comment_id").cloned().unwrap_or_else(|| json!("")),
-        "common": common,
+    let mut paragraph = json!({
+        "comment_id": comment.get("comment_id").unwrap_or(&empty),
         "stat": {
-            "digg_count": comment.get("digg_count").cloned().unwrap_or_else(|| json!(0)),
-            "read_duration": comment.get("read_duration").cloned().unwrap_or_else(|| json!(0)),
-            "reply_count": comment.get("reply_count").cloned().unwrap_or_else(|| json!(0)),
+            "digg_count": comment.get("digg_count").unwrap_or(&zero),
+            "read_duration": comment.get("read_duration").unwrap_or(&zero),
+            "reply_count": comment.get("reply_count").unwrap_or(&zero),
         },
         "user_action": { "author_digg_time": author_digg_time },
         "permission_executed_by": permission,
-        "group_id": comment.get("group_id").cloned().unwrap_or_else(|| json!("")),
-    })
+        "group_id": group_id,
+    });
+    paragraph["common"] = common;
+    paragraph
 }
 
 fn handle_playlet_comments<'a>(

@@ -260,6 +260,33 @@ async fn loopback_adapter_serves_plain_and_ranged_requests() {
 }
 
 #[tokio::test]
+async fn loopback_image_ranges_use_fresh_metadata_per_request() {
+    let (dir, server) = fixture().await;
+    let file = dir.path().join("src/img_page 1.png");
+    let lb = start_loopback(server).await;
+    let path = "/src/img_page%201.png";
+
+    for (contents, expected, range) in [
+        ("0123456789", "789", "bytes 7-9/10"),
+        ("abcde", "cde", "bytes 2-4/5"),
+    ] {
+        std::fs::write(&file, contents).unwrap();
+        let (status, headers, body) = http_get(&lb, path, Some("bytes=-3")).await;
+        assert_eq!(status, 206);
+        assert_eq!(body, expected.as_bytes());
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "content-type" && v == "image/png"));
+        assert!(headers
+            .iter()
+            .any(|(k, v)| k == "content-range" && v == range));
+    }
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(http_get(&lb, path, None).await.0, 404);
+    lb.task.abort();
+}
+
+#[tokio::test]
 async fn loopback_adapter_refuses_traversal_over_a_real_socket() {
     let (_dir, server) = fixture().await;
     let lb = start_loopback(server).await;
