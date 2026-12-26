@@ -11,6 +11,9 @@ from pathlib import Path
 APP = Path("app/build/ios/iphonesimulator/Runner.app").resolve()
 EVIDENCE = Path("evidence")
 VERSION = "fqapi_core 0.1.0"  # Rust Cargo package version, independent of App build +224.
+# On a fresh +224 install ShellDock uses zh_CN. The drama tab is optional.
+HOME_TABS = ("首页", "书架", "我的")
+ERROR_TITLES = ("无法读取本地数据", "启动失败")
 
 
 def simctl(*args, timeout=60):
@@ -69,9 +72,50 @@ def wait_for_core(backend, pid, result):
     raise TimeoutError("Local core did not pass init, health and version checks within 120s")
 
 
+def wait_for_home(udid, pid, result):
+    # AppBootstrap starts Rust and local data initialization concurrently.
+    # Only a successful bootstrap renders RootShell and its navigation bar.
+    image = EVIDENCE / "simulator.png"
+    reader = Path(__file__).with_name("read_ios_home.swift")
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        check_alive(pid)
+        result["stage"] = "capture App screen"
+        remaining = max(1, deadline - time.monotonic())
+        simctl("io", udid, "screenshot", str(image), timeout=min(15, remaining))
+        result["stage"] = "verify home navigation with Vision"
+        try:
+            output = subprocess.check_output(
+                ["xcrun", "--sdk", "macosx", "swift", reader, image,
+                 "|".join(HOME_TABS), "|".join(ERROR_TITLES)],
+                text=True, encoding="utf-8", timeout=max(1, deadline - time.monotonic()),
+            )
+            matches = json.loads(output)
+            if not isinstance(matches, list) or any(m not in HOME_TABS + ERROR_TITLES for m in matches):
+                raise ValueError("Unexpected Vision output")
+        except (subprocess.SubprocessError, ValueError) as exc:
+            result["ui_status"] = "recognition_failed"
+            raise RuntimeError("Vision could not inspect the simulator screenshot") from exc
+        for title in ERROR_TITLES:
+            if title in matches:
+                result.update(ui_status="startup_error", error_title=title)
+                raise RuntimeError(f"Simulator shows a startup error: {title}")
+        result["visible_tabs"] = [tab for tab in HOME_TABS if tab in matches]
+        if result["visible_tabs"] == list(HOME_TABS):
+            check_alive(pid)
+            result.update(ui_status="home_navigation_visible", ui_ready=True)
+            return
+        result["ui_status"] = "navigation_unconfirmed"
+        time.sleep(min(2, max(0, deadline - time.monotonic())))
+    raise TimeoutError("Could not confirm home navigation within 60s. Inspect simulator.png.")
+
+
 def main():
     EVIDENCE.mkdir(exist_ok=True)
-    result = {"passed": False, "stage": "check simulator build", "host": platform.machine()}
+    result = {
+        "passed": False, "stage": "check simulator build", "host": platform.machine(),
+        "core_healthy": False, "ui_ready": False, "ui_status": "not_checked",
+    }
     udid = None
     try:
         bundle = plistlib.loads((APP / "Info.plist").read_bytes())["CFBundleIdentifier"]
@@ -92,10 +136,9 @@ def main():
         result.update(pid=pid, stage="verify local Rust startup")
         data = Path(simctl("get_app_container", udid, bundle, "data"))
         wait_for_core(data / "Library/Application Support/backend", pid, result)
-        result["stage"] = "capture UI and check process"
+        result.update(core_healthy=True, stage="wait for first Flutter frame")
         time.sleep(8)  # The first Flutter frame is independent of backend startup.
-        simctl("io", udid, "screenshot", str(EVIDENCE / "simulator.png"))
-        check_alive(pid)
+        wait_for_home(udid, pid, result)
         result.update(passed=True, stage="complete")
     finally:
         try:

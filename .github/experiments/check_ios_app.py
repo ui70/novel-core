@@ -1,35 +1,27 @@
 """Check the pinned iDroid archives before and after the real +224 App build."""
 
-import hashlib
 import json
+import re
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
 
+from ios_candidate import CANDIDATE, RECEIPT, digest
+
 APP = Path("app")
 EVIDENCE = Path("evidence")
-ZIP_SHA = "c5a17a949b3953e890eb7fcfac1067b78a934911ee7a06adfae3b3d6b4595125"
-ARCHIVES = {
-    "ios-arm64": "016f5f5b2d83795bfce414668abffcbd0b810191388bec5031f35892d4fc5d28",
-    "ios-sim-arm64": "8fb9afe34966d62c6e45820f1b5c078bd9b61e9b086332e1ae467ceaf3c626fb",
-    "ios-sim-x86_64": "4d589858fc054e2e587ba76533c7e6ce38eefcd0940c95aee5691194670fea3b",
-}
-
-
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
 
 
 def prepare(build_target):
-    archive = Path("candidate.zip")
-    if digest(archive.read_bytes()) != ZIP_SHA:
-        raise ValueError("Expected the original artifact from run 51965960335")
+    source = json.loads(RECEIPT.read_text())
+    if digest(CANDIDATE.read_bytes()) != source["zip_sha256"]:
+        raise ValueError("Core ZIP changed after verification")
     script = APP / "scripts/prepare_ios_core.sh"
     checks = script.read_text(encoding="utf-8")
     staged = {}
-    with zipfile.ZipFile(archive) as z:
-        for target, sha in ARCHIVES.items():
+    with zipfile.ZipFile(CANDIDATE) as z:
+        for target, sha in source["verified_inputs"].items():
             path = APP / "prebuilt/core" / f"fqapi_core-1.0.208+224-{target}.a"
             original = digest(path.read_bytes())
             pin = f"{original}  {path.name}"
@@ -60,51 +52,95 @@ def prepare(build_target):
             output.write(f"\nLD_GENERATE_MAP_FILE = YES\nLD_MAP_FILE_PATH = {map_path}\n")
 
 
+REQUIRED = {"_frb_get_rust_content_hash", "_frb_init_frb_dart_api_dl", "_fq_desktop_media_open"}
+
+
+def exported_symbols(binary):
+    output = subprocess.check_output(["xcrun", "nm", "-arch", "arm64", "-gU", binary], text=True)
+    entries = re.findall(r"(?m)^([0-9a-fA-F]+)[ \t]+\S[ \t]+(\S+)$", output)
+    return {name: int(address, 16) for address, name in entries if name in REQUIRED}
+
+
+def inspect_link_map(lines, archive, bundle, exports):
+    """Associate each live ld symbol with its archive member and the matching nm output."""
+    # Flutter copies Debug-iphonesimulator/Runner.app to iphonesimulator/Runner.app
+    # (similarly for Release-iphoneos), preserving binary contents and addresses.
+    sdk = bundle.parent.name
+    mode = "Release" if sdk == "iphoneos" else "Debug"
+    product = bundle.parent.parent / f"{mode}-{sdk}" / bundle.name
+    headers = [line for line in lines if line.startswith(("# Path:", "# Arch:"))]
+    paths = [Path(line.split(":", 1)[1].strip()) for line in headers if line.startswith("# Path:")]
+    samples = [line.strip() for line in lines if archive.name in line][:2]
+    info = {"headers": headers, "sample": samples, "owners": {}}
+    arches = [line.split(":", 1)[1].strip() for line in headers if line.startswith("# Arch:")]
+    if len(paths) != 1 or arches != ["arm64"]:
+        return info
+    output = paths[0].resolve()
+    if output.parent not in (bundle.resolve(), product.resolve()) or output.name not in exports:
+        return info
+    info["binary"] = output.name
+    section = ""
+    members = {}
+    archive = archive.resolve()
+    for line in lines:
+        if line.startswith("#"):
+            # The column caption "# Address Size File Name" is part of # Symbols.
+            if line.rstrip().endswith(":"):
+                section = line.strip()
+        elif section == "# Object files:" and archive.name in line:
+            # Apple ld uses archive.a(member.o) or archive.a[index](member.o).
+            match = re.fullmatch(r"\s*\[\s*(\d+)\]\s+(.+\.a)(?:\[\d+\])?\(.+\)\s*", line)
+            if match and Path(match[2]).resolve() == archive:
+                members[int(match[1])] = line.strip()
+        elif section == "# Symbols:":
+            match = re.fullmatch(r"\s*(0x[\da-fA-F]+)\s+0x[\da-fA-F]+\s+\[\s*(\d+)\]\s+(\S+)\s*", line)
+            if not match:
+                continue
+            address, index, name = match.groups()
+            if int(index) in members and exports[output.name].get(name) == int(address, 16):
+                info["owners"][name] = members[int(index)]
+    return info
+
+
 def verify(target):
+    source = json.loads(RECEIPT.read_text())
+    archives = source["verified_inputs"]
     sdk = {"device": "iphoneos", "simulator": "iphonesimulator"}[target]
     # Check the exact inputs staged by Xcode, including both simulator slices.
     frameworks = APP / "ios/Frameworks"
     device = frameworks / "iphoneos/libfqapi_core.a"
-    if digest(device.read_bytes()) != ARCHIVES["ios-arm64"]:
+    if digest(device.read_bytes()) != archives["ios-arm64"]:
         raise ValueError("Device archive changed")
     for arch in ("arm64", "x86_64"):
         thin = Path(f"thin-{arch}.a")
         subprocess.run(["xcrun", "lipo", frameworks / "iphonesimulator/libfqapi_core.a",
                         "-thin", arch, "-output", thin], check=True)
-        if digest(thin.read_bytes()) != ARCHIVES[f"ios-sim-{arch}"]:
+        if digest(thin.read_bytes()) != archives[f"ios-sim-{arch}"]:
             raise ValueError(f"Simulator slice {arch} changed")
 
     bundle = APP / "build/ios" / sdk / "Runner.app"
     binaries = [bundle / "Runner"]
     if (bundle / "Runner.debug.dylib").exists():
         binaries.append(bundle / "Runner.debug.dylib")
-    required = {"_frb_get_rust_content_hash", "_frb_init_frb_dart_api_dl", "_fq_desktop_media_open"}
-    exports = {}
-    for binary in binaries:
-        output = subprocess.check_output(["xcrun", "nm", "-arch", "arm64", "-gU", binary], text=True)
-        exports[binary.name] = sorted(required.intersection(output.split()))
-
-    maps = {}
-    linked = []
-    for path in EVIDENCE.glob("*.map"):
-        lines = path.read_text(errors="replace").splitlines()
-        headers = [line for line in lines if line.startswith(("# Path:", "# Arch:"))]
-        objects = [line.strip() for line in lines if "libfqapi_core.a" in line]
-        maps[path.name] = {"headers": headers, "sample": objects[:2]}
-        if "# Arch: arm64" in headers:
-            linked.extend(line for line in objects if f"/{sdk}/libfqapi_core.a" in line)
+    exports = {binary.name: exported_symbols(binary) for binary in binaries}
+    archive = frameworks / sdk / "libfqapi_core.a"
+    maps = {
+        path.name: inspect_link_map(path.read_text(errors="replace").splitlines(), archive, bundle, exports)
+        for path in EVIDENCE.glob("*.map")
+    }
     details = json.dumps({"symbols": exports, "maps": maps}, indent=2)
     print(details, flush=True)
     (EVIDENCE / f"{target}-diagnostics.json").write_text(details + "\n")
-    if not linked:
-        raise ValueError("No iDroid core objects in the arm64 App link map")
-    if not any(set(symbols) == required for symbols in exports.values()):
-        raise ValueError("No App binary exports all of the required core symbols")
+    linked = [info for info in maps.values() if info["owners"].keys() == REQUIRED]
+    if len(linked) != 1:
+        raise ValueError("Expected one arm64 App link map tying every required export to the verified archive")
+    link = linked[0]
     result = {
-        "sdk": sdk, "arch": "arm64", "source_artifact": 17919527682,
+        "sdk": sdk, "arch": "arm64", **source,
         "app_commit": subprocess.check_output(["git", "-C", APP, "rev-parse", "HEAD"], text=True).strip(),
-        "verified_inputs": ARCHIVES, "core_link_example": linked[0],
-        "exported": sorted(required),
+        "core_link_example": next(iter(link["owners"].values())),
+        "linked_binary": link["binary"], "symbol_owners": link["owners"],
+        "exported": sorted(REQUIRED),
         "binary_sha256": {binary.name: digest(binary.read_bytes()) for binary in binaries},
     }
     summary = json.dumps(result, indent=2)

@@ -3,6 +3,11 @@ name: Validate iDroid archives in novel-sound +224
 on:
   workflow_dispatch:
     inputs:
+      core_run_id:
+        description: 'Successful +224 iDroid library run ID. Select a fresh run after the original expires.'
+        type: string
+        required: true
+        default: '51965960335'
       simulator_only:
         description: 'Run only the simulator after validating the device IPA'
         type: boolean
@@ -38,15 +43,16 @@ jobs:
           ref: 0a32e0c383664d977a03e8430feed24eca24c2b8
           path: app
           persist-credentials: false
-      - name: Fetch the exact iDroid artifact from run 51965960335
+      - name: Verify the selected iDroid run and download its checked archives
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh api repos/ui70/novel-core/actions/artifacts/17919527682/zip > candidate.zip
+          CORE_RUN_ID: ${{ inputs.core_run_id }}
+        run: python3 -B .github/experiments/ios_candidate.py
       - name: Verify both sets of archives and stage the experiment in the App checkout
         run: |
           test "$(uname -m)" = arm64
           xcodebuild -version
-          python3 .github/experiments/check_ios_app.py prepare ${{ matrix.target }}
+          python3 -B .github/experiments/check_ios_app.py prepare ${{ matrix.target }}
           git -C app diff --stat
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
@@ -64,11 +70,11 @@ jobs:
         working-directory: app
         run: bash scripts/build_ios.sh ${{ matrix.target }}
       - name: Verify all staged slices, the link map and the App's core symbols
-        run: python3 .github/experiments/check_ios_app.py ${{ matrix.target }}
+        run: python3 -B .github/experiments/check_ios_app.py ${{ matrix.target }}
       - name: Verify and retain the unsigned IPA
         if: matrix.target == 'device'
+        working-directory: app/dist
         run: |
-          cd app/dist
           shasum -a 256 -c ./*.ipa.sha256
           unzip -tq ./*.ipa
       - name: Upload the unsigned device build
