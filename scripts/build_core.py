@@ -355,7 +355,7 @@ def verify_test_targets(binaries, expected):
 
 
 def test_binaries(test, expected):
-    """Return the runnable harnesses and whether they came from the cache."""
+    """Return the complete set of runnable harnesses."""
     cache = ROOT / ".ci-state/core-tests"
     manifest = cache / "binaries.json"
     mode = os.environ.get("CORE_TEST_CACHE")
@@ -368,7 +368,7 @@ def test_binaries(test, expected):
                 raise ValueError(f"Invalid cached test executable: {name}")
             binaries.append(str(binary))
         verify_test_targets(binaries, expected)
-        return binaries, True
+        return binaries
 
     messages = run(*test, "--no-run", "--message-format=json-render-diagnostics", capture=True)
     binaries = []
@@ -394,7 +394,7 @@ def test_binaries(test, expected):
             os.link(binary, cache / name)
             records[name] = digest(Path(binary))
         write_json(manifest, records)
-    return binaries, False
+    return binaries
 
 
 def parallel_tests():
@@ -406,33 +406,27 @@ def parallel_tests():
         run(*test)
         return
     integration, expected = plan
-    binaries, restored = test_binaries(test, expected)
-
-    # A cache hit still needs a library build for doctests. Use separate target
-    # directories in that case so Cargo can lint while building the library.
-    lint_dir = None
-    if restored and (ROOT / "rust/target").is_dir():
-        lint_dir = Path(os.environ["RUNNER_TEMP"]) / "lint"
-        shutil.copytree(ROOT / "rust/target", lint_dir)
-    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=2) as pool:
+    binaries = test_binaries(test, expected)
+    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as pool:
         manifest = Path(tmp) / "tests.json"
         write_json(manifest, binaries)
         runner = [sys.executable, str(Path(__file__).with_name("run_core_tests.py")), str(manifest)]
-        lint = pool.submit(clippy, lint_dir)
-        docs = pool.submit(run, *test, "--doc")
-        run(*test, "--test", integration, "--config",
-            "target.'cfg(all())'.runner=" + json.dumps(runner, ensure_ascii=False))
+        # Both test commands need the same library. Let Cargo share that build,
+        # then lint while the harnesses run with the build lock released.
+        harnesses = pool.submit(
+            run, *test, "--test", integration, "--config",
+            "target.'cfg(all())'.runner=" + json.dumps(runner, ensure_ascii=False),
+        )
+        run(*test, "--doc")
+        clippy()
+        harnesses.result()
         if not manifest.with_suffix(".done").is_file():
             raise ValueError("Cargo did not complete the parallel test runner")
-        lint.result()
-        docs.result()
 
 
-def clippy(lint_dir=None):
-    cmd = ["cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--locked", "--all-targets"]
-    if lint_dir:
-        cmd.extend(["--target-dir", lint_dir])
-    run(*cmd, "--", "-D", "warnings")
+def clippy():
+    run("cargo", "clippy", "--manifest-path", "rust/Cargo.toml", "--locked",
+        "--all-targets", "--", "-D", "warnings")
 
 
 def checks(parallel=False):

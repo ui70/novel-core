@@ -514,6 +514,26 @@ class ParallelTests(unittest.TestCase):
             for binary in ("fqapi_core-abc", "fresh/new_suite-def")
         ])
 
+    def test_restored_checks_share_the_build_before_linting(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(build_core, "ROOT", Path(tmp)), \
+                mock.patch.dict(os.environ, CORE_TEST_CACHE="restore", RUNNER_TEMP=tmp):
+            (Path(tmp) / "rust/target").mkdir(parents=True)
+            cache = Path(tmp) / ".ci-state/core-tests"
+            cache.mkdir(parents=True)
+            binary = cache / "new_suite-def"
+            binary.write_bytes(b"test")
+            build_core.write_json(cache / "binaries.json", {binary.name: sha256(binary)})
+            plan = ("new-suite", ["new_suite"])
+            with mock.patch.object(build_core, "parallel_test_plan", return_value=plan), \
+                    mock.patch.object(build_core, "run", side_effect=self.cargo) as cargo, \
+                    mock.patch.object(subprocess, "run") as execute:
+                build_core.parallel_tests()
+            self.assertEqual(
+                [call for call in cargo.call_args_list if "--config" not in call.args],
+                [mock.call(*self.TEST, "--doc"), mock.call(*self.CLIPPY)],
+            )
+            execute.assert_called_once_with(["fresh/new_suite-def"], check=True)
+
     def test_fails_on_missing_harness_or_runner(self):
         with mock.patch.object(build_core, "parallel_test_plan", return_value=("suite", ["suite"])):
             for artifact, error in ((None, "mismatch"), ("suite-abc", "did not complete")):
@@ -621,8 +641,8 @@ class ParallelTests(unittest.TestCase):
             self.assertEqual(sibling.read_bytes(), b"keep")
             self.assertEqual(set(cache.iterdir()), {cache / binary.name, cache / "binaries.json"})
             os.environ["CORE_TEST_CACHE"] = "restore"
-            (cached,), restored = build_core.test_binaries([], ["suite"])
-            self.assertTrue(restored)
+            cached, = build_core.test_binaries([], ["suite"])
+            self.assertEqual(Path(cached), cache / binary.name)
             self.assertTrue(Path(cached).samefile(binary))
             self.assertEqual(Path(cached).read_bytes(), b"rebuilt")
 
@@ -646,8 +666,9 @@ class ParallelTests(unittest.TestCase):
             with mock.patch.object(build_core, "run", return_value=messages):
                 build_core.test_binaries(["cargo", "test"], expected)
             os.environ["CORE_TEST_CACHE"] = "restore"
-            cached, restored = build_core.test_binaries([], expected)
-            self.assertTrue(restored)
+            cached = build_core.test_binaries([], expected)
+            cache = Path(tmp) / ".ci-state/core-tests"
+            self.assertEqual([Path(path) for path in cached], [cache / b.name for b in binaries])
             self.assertEqual([Path(path).read_bytes() for path in cached], [b"test", b"test"])
             Path(cached[0]).write_bytes(b"corrupt")
             with self.assertRaisesRegex(ValueError, "Invalid cached"):
