@@ -131,7 +131,7 @@ pub struct Ctx {
 
 pub type Handler = for<'a> fn(&'a Ctx, &'a Params) -> BoxFuture<'a, ApiResult<Value>>;
 
-/// Output of an HTML page endpoint, which bypasses the JSON envelope.
+/// A fully encoded response, including its content type.
 pub struct RawOut {
     pub status: u16,
     pub content_type: String,
@@ -160,6 +160,8 @@ impl Server {
     }
 
     pub fn add_route(&mut self, name: &'static str, handler: Handler) {
+        // A replacement handler must also supersede any pre-encoded response.
+        self.raw.remove(name);
         self.routes.insert(name, handler);
     }
 

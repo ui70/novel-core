@@ -60,31 +60,34 @@ fn candidate_path(root: &Path, raw_suffix: &str) -> Option<PathBuf> {
 /// Canonicalises `candidate` and requires it to be a regular file inside
 /// `canonical_root`. Symlinks are resolved first, so a link that points out of
 /// the root is refused.
-async fn confine(canonical_root: &Path, candidate: &Path) -> Option<PathBuf> {
-    let canonical = tokio::fs::canonicalize(candidate).await.ok()?;
+fn confine(canonical_root: &Path, candidate: &Path) -> Option<(PathBuf, u64)> {
+    let canonical = std::fs::canonicalize(candidate).ok()?;
     if !canonical.starts_with(canonical_root) {
         return None;
     }
-    match tokio::fs::metadata(&canonical).await {
-        Ok(meta) if meta.is_file() => Some(canonical),
-        _ => None,
-    }
+    let meta = std::fs::metadata(&canonical).ok()?;
+    meta.is_file().then_some((canonical, meta.len()))
 }
 
 /// Resolves a request suffix inside `root`, refusing anything that could leave
 /// it. Returns the canonical path of a regular file.
 pub async fn resolve_confined(root: &Path, raw_suffix: &str) -> Option<PathBuf> {
+    resolve_file(root, raw_suffix).await.map(|(path, _)| path)
+}
+
+/// Run the filesystem checks in one blocking job. Keep the length from the
+/// regular-file check for this request only.
+async fn resolve_file(root: &Path, raw_suffix: &str) -> Option<(PathBuf, u64)> {
     let candidate = candidate_path(root, raw_suffix)?;
-    let canonical_root = tokio::fs::canonicalize(root).await.ok()?;
-
-    if let Some(path) = confine(&canonical_root, &candidate).await {
-        return Some(path);
-    }
-
-    // Directory fallback. The joined index is validated by exactly the same
-    // rules as a directly requested file, which is what closes the symlinked
-    // index escape.
-    confine(&canonical_root, &candidate.join("index.html")).await
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let canonical_root = std::fs::canonicalize(root).ok()?;
+        // The directory index must pass the same checks as a direct request.
+        confine(&canonical_root, &candidate)
+            .or_else(|| confine(&canonical_root, &candidate.join("index.html")))
+    })
+    .await
+    .ok()?
 }
 
 /// Parsed `Range: bytes=…` header for a resource of `total` bytes.
@@ -166,13 +169,22 @@ pub fn parse_range(header: Option<&str>, total: u64) -> ByteRange {
 
 /// Serves one static file request.
 pub async fn serve(root: &Path, raw_suffix: &str, req: &Request) -> Response {
-    let Some(path) = resolve_confined(root, raw_suffix).await else {
+    serve_with_hook(root, raw_suffix, req, |_, _| None).await
+}
+
+/// The media hook and plain file response share a single path resolution.
+pub(crate) async fn serve_with_hook(
+    root: &Path,
+    raw_suffix: &str,
+    req: &Request,
+    hook: impl FnOnce(&Path, &Request) -> Option<Response>,
+) -> Response {
+    let Some((path, total)) = resolve_file(root, raw_suffix).await else {
         return Response::not_found(format!("not found: {}", Path::new(raw_suffix).display()));
     };
-    let Ok(meta) = tokio::fs::metadata(&path).await else {
-        return Response::not_found(format!("not found: {}", path.display()));
-    };
-    let total = meta.len();
+    if let Some(response) = hook(&path, req) {
+        return response;
+    }
     let content_type = crate::dispatch::mime_for(&path).to_string();
 
     let range = parse_range(req.header("range"), total);

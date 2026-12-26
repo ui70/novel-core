@@ -194,6 +194,80 @@ async fn paragraph_primary_error_falls_back_to_legacy_and_re_shapes_payload() {
 }
 
 #[tokio::test]
+async fn paragraph_fallback_preserves_order_nulls_defaults_and_image_priority() {
+    let legacy = json!({
+        "code": 200,
+        "data": {
+            "next_offset": "00021",
+            "count": "2",
+            "comments": [
+                {
+                    "comment_id": "first",
+                    "user_info": {"user_id": 42},
+                    "text": null,
+                    "date_suffix_text": "已编辑",
+                    "permission_executed_by": {"3": 1},
+                    "image_data": [
+                        {"web_url": "first", "expand_web_url": "unused"},
+                        {},
+                        {"web_uri": "last"}
+                    ]
+                },
+                {"comment_id": "second", "user_info": null}
+            ]
+        }
+    });
+    let upstream = MockUpstream::start(upstream_for(json!({"code": 110001}), legacy)).await;
+    let dir = TempDir::new("paragraph-fallback-shape");
+    let server =
+        Arc::new(build_server(&dir, Some(upstream.origin.clone()), &[], &[], &pool_json(2)).await);
+    let (status, body) = json_body(
+        dispatch(
+            &server,
+            &api_get(
+                "/api/v1/books/7535538904091331608/reviews",
+                "group_id=7276663560427471412&group_type=15&para_index=0",
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["message"], "success");
+    assert_eq!(
+        body["data"]["common_list_info"],
+        json!({"cursor": "00021", "total": "2", "has_more": false})
+    );
+    let rows = body["data"]["data_list"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["data_type"], 0);
+    let first = &rows[0]["comment"];
+    assert_eq!(first["comment_id"], "first");
+    assert_eq!(first["permission_executed_by"], 1);
+    assert_eq!(first["common"]["date_suffix_text"], "已编辑");
+    assert_eq!(first["common"]["user_info"]["base_info"]["user_id_str"], 42);
+    assert_eq!(
+        first["common"]["content"],
+        json!({"text": null, "image_data_list": {
+            "image_data": [{"web_url": "first"}, {"web_url": "last"}]
+        }})
+    );
+    let second = &rows[1]["comment"];
+    assert_eq!(second["comment_id"], "second");
+    assert_eq!(second["permission_executed_by"], 0);
+    assert_eq!(
+        second["common"]["user_info"]["base_info"]["user_id_str"],
+        ""
+    );
+    assert!(second["common"].get("date_suffix_text").is_none());
+    assert_eq!(
+        second["common"]["content"],
+        json!({"text": "", "image_data_list": {"image_data": []}})
+    );
+    upstream.shutdown();
+}
+
+#[tokio::test]
 async fn book_review_errors_do_not_call_the_paragraph_fallback() {
     let upstream = MockUpstream::start(upstream_for(
         json!({"code": 110001, "message": "未知异常"}),
