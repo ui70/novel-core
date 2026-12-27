@@ -938,8 +938,8 @@ class WorkflowContractTests(unittest.TestCase):
             Loader=yaml.BaseLoader,
         )
 
-    def assert_runners(self, job, expected):
-        self.assertEqual(job["runs-on"], "${{ matrix.runner }}")
+    def assert_runners(self, job, expected, *, runs_on="${{ matrix.runner }}"):
+        self.assertEqual(" ".join(job["runs-on"].split()), runs_on)
         matrix = job["strategy"]["matrix"]["include"]
         self.assertCountEqual(
             [(entry["platform"], entry["runner"]) for entry in matrix], expected.items()
@@ -1167,11 +1167,21 @@ class WorkflowContractTests(unittest.TestCase):
             "linux-x86_64": "ubuntu-24.04",
             "macos-arm64": "macos-15",
             "macos-x86_64": "macos-15",
-        })
+        }, runs_on=(
+            "${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && "
+            "inputs.validate_release && inputs.intel_preflight && !inputs.verify_ios_runtime && "
+            "startsWith(matrix.platform, 'macos-') && 'macos-15-intel' || matrix.runner }}"
+        ))
         ios = jobs["ios"]
         self.assertEqual(ios["uses"], "./.github/workflows/build-ios.yml")
         self.assertNotIn("secrets", ios)
         self.assertEqual(ios["with"]["verify_ios_runtime"], "${{ " + self.RUNTIME + " }}")
+
+    def test_intel_preflight_is_opt_in_and_not_forwarded_to_ios(self):
+        option = self.core["on"]["workflow_dispatch"]["inputs"]["intel_preflight"]
+        self.assertEqual(option["default"], "false")
+        self.assertEqual(option["type"], "boolean")
+        self.assertEqual(set(self.core["jobs"]["ios"]["with"]), {"verify_ios_runtime"})
 
     def test_publish_permissions_are_isolated_from_sync(self):
         jobs = self.core["jobs"]

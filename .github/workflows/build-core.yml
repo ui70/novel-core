@@ -35,6 +35,11 @@ on:
         required: false
         type: boolean
         default: false
+      intel_preflight:
+        description: Use Intel hosts for both macOS libraries in static branch preflights
+        required: false
+        type: boolean
+        default: false
       verify_ios_runtime:
         description: With validate_release, also run Flutter iOS simulator runtime handshakes for bridge or binding changes
         required: false
@@ -119,7 +124,12 @@ jobs:
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.validate_release)
-    runs-on: ${{ matrix.runner }}
+    # Only change the host for desktop cross-compilation. Leave the separate
+    # iDroid build and simulator runtime hosts under build-ios.yml.
+    runs-on: >-
+      ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
+          inputs.validate_release && inputs.intel_preflight && !inputs.verify_ios_runtime &&
+          startsWith(matrix.platform, 'macos-') && 'macos-15-intel' || matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
