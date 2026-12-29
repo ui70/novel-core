@@ -921,7 +921,6 @@ class WorkflowContractTests(unittest.TestCase):
     PUBLIC_PR = "github.event_name == 'pull_request' && !github.event.repository.private"
     FULL_BUILD = "github.event_name != 'pull_request' || github.event.repository.private"
     TAG_PUSH = "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')"
-    RUNTIME = "github.event_name == 'workflow_dispatch' && inputs.verify_ios_runtime"
 
     @classmethod
     def setUpClass(cls):
@@ -938,12 +937,11 @@ class WorkflowContractTests(unittest.TestCase):
             Loader=yaml.BaseLoader,
         )
 
-    def assert_runners(self, job, expected, *, runs_on="${{ matrix.runner }}"):
-        self.assertEqual(" ".join(job["runs-on"].split()), runs_on)
-        matrix = job["strategy"]["matrix"]["include"]
-        self.assertCountEqual(
-            [(entry["platform"], entry["runner"]) for entry in matrix], expected.items()
+        cls.idroid = yaml.load(
+            (ROOT / ".github/actions/build-idroid/action.yml").read_text(encoding="utf-8"),
+            Loader=yaml.BaseLoader,
         )
+        cls.guest = (ROOT / "scripts/build_idroid.sh").read_text(encoding="utf-8")
 
     def required_step(self, steps, field, value):
         matches = [step for step in steps if step.get(field) == value]
@@ -1115,7 +1113,7 @@ class WorkflowContractTests(unittest.TestCase):
         })
 
     def assert_matrix_gates(self, jobs):
-        parallel = ["checks", "build", "ios"]
+        parallel = ["checks", "build", "ios", "macos"]
         for name in parallel:
             self.assertNotIn("needs", jobs[name])
         self.assertEqual(jobs["assemble"]["needs"], parallel)
@@ -1126,7 +1124,7 @@ class WorkflowContractTests(unittest.TestCase):
         # A status function anywhere in the expression disables the implicit
         # success() gate, even if the tag / dispatch predicates still match.
         validation = "github.event_name == 'workflow_dispatch' && inputs.validate_release"
-        for name in ("build", "ios", "assemble"):
+        for name in ("build", "ios", "macos", "assemble"):
             self.assertEqual(" ".join(jobs[name]["if"].split()), f"({self.TAG_PUSH}) || ({validation})")
         for name in ("release", "sync-novel-sound"):
             self.assertEqual(jobs[name]["if"], self.TAG_PUSH)
@@ -1135,7 +1133,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assert_matrix_gates(self.core["jobs"])
 
     def test_matrix_rejects_overrides_of_implicit_success(self):
-        for job in ("build", "ios", "assemble", "release", "sync-novel-sound"):
+        for job in ("build", "ios", "macos", "assemble", "release", "sync-novel-sound"):
             with self.subTest(job=job):
                 modified = copy.deepcopy(self.core["jobs"])
                 modified[job]["if"] = "success() == false || " + modified[job]["if"]
@@ -1151,6 +1149,7 @@ class WorkflowContractTests(unittest.TestCase):
                 "rust/**", "assets/**", ".cargo/**", ".gitattributes", "rustfmt.toml",
                 "release.json", "codemagic.yaml", "scripts/**",
                 ".github/workflows/build-core.yml", ".github/workflows/build-ios.yml",
+                ".github/actions/build-idroid/**",
             ):
                 self.assertIn(path, events[event]["paths"])
         self.assertEqual(events["push"]["tags"], ["core-v*"])
@@ -1160,28 +1159,35 @@ class WorkflowContractTests(unittest.TestCase):
             gate = self.required_step(checks, "run", f"python3 scripts/test_{suite}.py")
             self.assertNotIn("if", gate)
 
-        self.assert_runners(jobs["build"], {
-            "android-arm64": "ubuntu-24.04",
-            "android-armv7": "ubuntu-24.04",
-            "windows-x64": "windows-latest",
-            "linux-x86_64": "ubuntu-24.04",
-            "macos-arm64": "macos-15",
-            "macos-x86_64": "macos-15",
-        }, runs_on=(
-            "${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && "
-            "inputs.validate_release && inputs.intel_preflight && !inputs.verify_ios_runtime && "
-            "startsWith(matrix.platform, 'macos-') && 'macos-15-intel' || matrix.runner }}"
-        ))
+        build = jobs["build"]
+        self.assertEqual(build["runs-on"], "${{ matrix.runner }}")
+        self.assertCountEqual(
+            [(entry["platform"], entry["runner"]) for entry in build["strategy"]["matrix"]["include"]],
+            [
+                ("android-arm64", "ubuntu-24.04"),
+                ("android-armv7", "ubuntu-24.04"),
+                ("windows-x64", "windows-latest"),
+                ("linux-x86_64", "ubuntu-24.04"),
+            ],
+        )
         ios = jobs["ios"]
         self.assertEqual(ios["uses"], "./.github/workflows/build-ios.yml")
         self.assertNotIn("secrets", ios)
-        self.assertEqual(ios["with"]["verify_ios_runtime"], "${{ " + self.RUNTIME + " }}")
+        self.assertNotIn("with", ios)
 
-    def test_intel_preflight_is_opt_in_and_not_forwarded_to_ios(self):
-        option = self.core["on"]["workflow_dispatch"]["inputs"]["intel_preflight"]
+    def test_dispatch_uses_static_checks_without_runner_overrides(self):
+        inputs = self.core["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"validate_release"})
+        option = inputs["validate_release"]
         self.assertEqual(option["default"], "false")
         self.assertEqual(option["type"], "boolean")
-        self.assertEqual(set(self.core["jobs"]["ios"]["with"]), {"verify_ios_runtime"})
+        for event in ("workflow_dispatch", "workflow_call"):
+            self.assertFalse(self.ios["on"][event])
+        self.assertEqual(set(self.ios["jobs"]), {"build"})
+        for name in ("assemble", "release"):
+            steps = self.core["jobs"][name]["steps"]
+            assemble = self.required_step(steps, "run", "python3 scripts/build_core.py assemble")
+            self.assertNotIn("if", assemble)
 
     def test_publish_permissions_are_isolated_from_sync(self):
         jobs = self.core["jobs"]
@@ -1194,11 +1200,9 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(set(self.ios["on"]), {"workflow_call", "workflow_dispatch"})
         self.assertEqual(self.ios["permissions"], {"contents": "read", "actions": "read"})
         build = self.ios["jobs"]["build"]
-        self.assertEqual(build["runs-on"], "ubuntu-24.04-arm")
         self.assertNotIn("if", build)
         self.assertNotIn("continue-on-error", build)
         steps = build["steps"]
-        self.assertEqual(steps[0]["with"]["ref"], "${{ github.sha }}")
         inputs = self.required_step(steps, "id", "inputs")
         self.assertNotIn("if", inputs)
         self.assertIn("python3 scripts/build_core.py validate", inputs["run"].splitlines())
@@ -1206,19 +1210,8 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("if", bindings)
         self.assertEqual(bindings["with"]["repository"], "${{ steps.inputs.outputs.app_repository }}")
         self.assertEqual(bindings["with"]["ref"], "${{ steps.inputs.outputs.app_commit }}")
-        xcode = self.required_step(steps, "id", "xcode")
-        self.assertNotIn("if", xcode)
-        self.assertRegex(xcode["uses"], r"^owngoal-dev/xcodebuild-linux-action-arm64@[0-9a-f]{40}$")
-        self.assertEqual(xcode["with"]["enable-network"], "false")
-        self.assertEqual(xcode["with"]["github-token"], "")
-        guest_step = "Build and statically verify all three iOS libraries in the guest"
-        guest = self.required_script(steps, guest_step, (
-            'export CARGO_HOME="$PWD/guest-cargo" CARGO_NET_OFFLINE=true CODE_SIGNING_ALLOWED=NO',
-            "for platform in ios-arm64 ios-sim-arm64 ios-sim-x86_64; do",
-            '  python3 scripts/build_core.py build --platform "$platform"',
-            '  python3 scripts/build_core.py verify-ios-static --platform "$platform" --shell ../bindings',
-        ))
-        self.assertNotIn("verify_ios_runtime", guest["run"])
+        guest = self.required_step(steps, "uses", "./source/.github/actions/build-idroid")
+        self.assertLess(steps.index(bindings), steps.index(guest))
         verify = self.required_step(steps, "run", "python3 scripts/verify_idroid.py")
         self.assertNotIn("if", verify)
         self.assertLess(steps.index(guest), steps.index(verify))
@@ -1227,10 +1220,7 @@ class WorkflowContractTests(unittest.TestCase):
         steps = self.ios["jobs"]["build"]["steps"]
         verify = self.required_step(steps, "run", "python3 scripts/verify_idroid.py")
         for platform in ("ios-arm64", "ios-sim-arm64", "ios-sim-x86_64"):
-            name = f"core-{platform}"
-            if platform.startswith("ios-sim-"):
-                name = "${{ inputs.verify_ios_runtime && 'staged-%s' || 'core-%s' }}" % (platform, platform)
-            upload = self.required_upload(steps, f"source/dist/{platform}/*", name)
+            upload = self.required_upload(steps, f"source/dist/{platform}/*", f"core-{platform}")
             self.assertLess(steps.index(verify), steps.index(upload))
 
         for job in ("assemble", "release"):
@@ -1255,51 +1245,74 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(upload["with"]["if-no-files-found"], "error")
         return upload
 
-    def test_manual_runtime_uses_the_staged_simulator_archives(self):
-        runtime = self.ios["jobs"]["runtime"]
-        self.assertEqual(runtime["needs"], "build")
-        self.assertEqual(runtime["if"], self.RUNTIME)
-        self.assertNotIn("continue-on-error", runtime)
-        self.assert_runners(runtime, {"ios-sim-arm64": "macos-15", "ios-sim-x86_64": "macos-15-intel"})
-        steps = runtime["steps"]
-        download = self.required_script(steps, "Download the statically verified simulator archive", (
-            'gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \\',
-            '  --name "staged-${{ matrix.platform }}" --dir "dist/${{ matrix.platform }}"',
-        ))
-        bindings = self.required_step(steps, "name", "Read the same pinned FRB bindings")
-        self.assertNotIn("if", bindings)
-        self.assertEqual(bindings["with"]["ref"], "${{ needs.build.outputs.app_commit }}")
-        for name in ("Restore the pinned Flutter host toolchain", "Enable the pinned Flutter host toolchain"):
-            self.assertNotIn("if", self.required_step(steps, "name", name))
-        install = self.required_step(steps, "name", "Install the pinned Flutter host toolchain")
-        self.assertEqual(install["if"], "steps.flutter-cache.outputs.cache-hit != 'true'")
-        self.assertEqual(install["env"]["FLUTTER_VERSION"], "${{ needs.build.outputs.flutter }}")
-        handshake = self.required_script(steps, "Run manual iOS simulator runtime handshake", (
-            "python3 scripts/build_core.py verify-ios --platform ${{ matrix.platform }} "
-            "--shell .ios-shell --device auto",
-        ))
-        upload = self.required_upload(steps, "dist/${{ matrix.platform }}/*", "core-${{ matrix.platform }}")
-        self.assertLess(steps.index(download), steps.index(handshake))
-        self.assertLess(steps.index(handshake), steps.index(upload))
+    def test_github_workflows_only_schedule_linux_and_windows_runners(self):
+        for path in (ROOT / ".github/workflows").glob("*.y*ml"):
+            workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+            for name, job in workflow["jobs"].items():
+                if "uses" in job:
+                    continue  # Reusable workflows declare their own runners.
+                with self.subTest(workflow=path.name, job=name):
+                    runner = job["runs-on"]
+                    if runner == "${{ matrix.runner }}":
+                        labels = [entry["runner"] for entry in job["strategy"]["matrix"]["include"]]
+                    else:
+                        labels = [runner]
+                    for label in labels:
+                        self.assertRegex(label, r"^(ubuntu|windows)-[a-zA-Z0-9.-]+$")
 
-    def test_manual_runtime_mode_reaches_assembly_requirement(self):
-        inputs = self.core["on"]["workflow_dispatch"]["inputs"]
-        self.assertIn("With validate_release", inputs["verify_ios_runtime"]["description"])
-        for option in (
-            inputs["validate_release"], inputs["verify_ios_runtime"],
-            self.ios["on"]["workflow_call"]["inputs"]["verify_ios_runtime"],
-            self.ios["on"]["workflow_dispatch"]["inputs"]["verify_ios_runtime"],
+    def test_all_apple_libraries_use_idroid_on_linux_arm(self):
+        ios = self.ios["jobs"]["build"]
+        macos = self.core["jobs"]["macos"]
+        for platform, job in (("ios", ios), ("macos", macos)):
+            with self.subTest(platform=platform):
+                self.assertEqual(job["runs-on"], "ubuntu-24.04-arm")
+                steps = job["steps"]
+                self.assertEqual(steps[0]["with"]["ref"], "${{ github.sha }}")
+                self.assertEqual(steps[0]["with"]["path"], "source")
+                build = self.required_step(steps, "uses", "./source/.github/actions/build-idroid")
+                self.assertNotIn("if", build)
+                self.assertEqual(build["with"]["platform"], platform)
+                if platform == "macos":
+                    for target in ("macos-arm64", "macos-x86_64"):
+                        upload = self.required_upload(steps, f"source/dist/{target}/*", f"core-{target}")
+                        self.assertLess(steps.index(build), steps.index(upload))
+
+    def test_macos_guest_sets_native_sdk_and_per_architecture_deployment_targets(self):
+        lines = [line.strip() for line in self.guest.splitlines()]
+        macos = lines.index("macos)")
+        loop = lines.index('for platform in "${targets[@]}"; do')
+        build = lines.index('python3 scripts/build_core.py build --platform "$platform"')
+        self.assertIn('SDKROOT=$(xcrun --sdk macosx --show-sdk-path)', lines[macos:loop])
+        self.assertIn("export SDKROOT", lines[macos:loop])
+        self.assertIn('export CFLAGS="-isysroot $SDKROOT"', lines[macos:loop])
+        for arch, minimum in (("arm64", "11.0"), ("x86_64", "10.12")):
+            self.assertIn(f"macos-{arch}) export MACOSX_DEPLOYMENT_TARGET={minimum} ;;", lines[loop:build])
+
+    def test_idroid_runs_pinned_xcode_and_static_checks_offline(self):
+        self.assertEqual(self.idroid["runs"]["using"], "composite")
+        steps = self.idroid["runs"]["steps"]
+        xcode = self.required_step(steps, "id", "xcode")
+        self.assertNotIn("if", xcode)
+        self.assertRegex(xcode["uses"], r"^owngoal-dev/xcodebuild-linux-action-arm64@[0-9a-f]{40}$")
+        self.assertEqual(xcode["with"]["enable-network"], "false")
+        self.assertEqual(xcode["with"]["github-token"], "")
+        launch = self.required_script(steps, "Build and verify the requested Apple libraries in the guest", (
+            '  -- /bin/bash /work/workspace/source/scripts/build_idroid.sh "$PLATFORM"',
+        ))
+        self.assertLess(steps.index(xcode), steps.index(launch))
+        self.assertEqual(launch["env"]["PLATFORM"], "${{ inputs.platform }}")
+        self.assertEqual(launch["env"]["RUNNER"], "${{ steps.xcode.outputs.runner }}")
+        lines = [line.strip() for line in self.guest.splitlines()]
+        for line in (
+            "set -euo pipefail",
+            'export CARGO_HOME="$PWD/guest-cargo" CARGO_NET_OFFLINE=true CODE_SIGNING_ALLOWED=NO',
+            "targets=(ios-arm64 ios-sim-arm64 ios-sim-x86_64)",
+            "targets=(macos-arm64 macos-x86_64)",
+            'for platform in "${targets[@]}"; do',
+            'python3 scripts/build_core.py build --platform "$platform"',
+            'python3 scripts/build_core.py verify-ios-static --platform "$platform" --shell ../bindings',
         ):
-            self.assertEqual(option["type"], "boolean")
-            self.assertEqual(option["default"], "false")
-        assemble = self.required_script(
-            self.core["jobs"]["assemble"]["steps"], "Assemble and validate all nine libraries", (
-                'if [ "$REQUIRE_IOS_RUNTIME" = "true" ]; then',
-                '  args+=(--require-ios-runtime)',
-                'python3 scripts/build_core.py assemble "${args[@]}"',
-            ),
-        )
-        self.assertEqual(assemble["env"]["REQUIRE_IOS_RUNTIME"], "${{ " + self.RUNTIME + " }}")
+            self.assertIn(line, lines)
 
 
 if __name__ == "__main__":

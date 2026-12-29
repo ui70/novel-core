@@ -1,6 +1,6 @@
 # iOS 核心构建与 CI 验证报告
 
-[Build core](../.github/workflows/build-core.yml) 的九平台预检和标签发版默认调用 [Build iOS core](../.github/workflows/build-ios.yml)。三份 iOS 静态库由同一台 `ubuntu-24.04-arm` 上的 iDroid 编译和静态校验。Android、Windows、Linux 和 macOS 的六份库仍由原有构建矩阵生成。[Codemagic](codemagic.md) 保留为手动备用。
+[Build core](../.github/workflows/build-core.yml) 的九平台预检和标签发版并行使用两台 `ubuntu-24.04-arm` 运行器。它们共用 [iDroid 构建环境](../.github/actions/build-idroid/action.yml) 和[编译脚本](../scripts/build_idroid.sh)。[Build iOS core](../.github/workflows/build-ios.yml) 编译并静态校验三份 iOS 库，另一台运行器编译 macOS arm64 和 x86_64 两份动态库。Android、Windows 和 Linux 的四份库仍由原有构建矩阵生成。[Codemagic](codemagic.md) 保留为手动备用。
 
 | 操作 | 构建与验证 | 发布行为 |
 | --- | --- | --- |
@@ -9,9 +9,7 @@
 | 手动运行 Build core 并勾选 `validate_release` | 构建、验证和组装九份库 | 不发布 |
 | 推送与 `release.json` 版本匹配的 `core-v*` 标签 | 构建、验证和组装九份库 | 检查通过后发布 Release 并创建 `novel-sound` 同步 PR |
 
-两个手动入口都可勾选 `verify_ios_runtime`，在 macOS 上额外验证两种模拟器架构。使用 Build core 时还须勾选 `validate_release`。仅手动选择标签不会触发发布。
-
-Apple Silicon 运行器持续排队时，可在分支上手动启动 Build core，勾选 `validate_release` 和 `intel_preflight`，关闭 `verify_ios_runtime`。备用选项仅将两个 macOS 桌面库的构建主机切换至 `macos-15-intel`，保留原有 Rust target、iDroid 工作流和九产物组装。标签构建与模拟器真加载模式忽略此选项。Intel 机型也可能排队。
+GitHub Actions 不再申请 macOS 运行器。手动选择标签不会触发发布。九库组装要求 Rust 检查、四个矩阵目标和两组 iDroid 构建全部通过。
 
 > 历史记录保留 2026-12-06 的基线 `aaebcc59eb10610c52ab309787263928891e16ee`。当时使用 GitHub macOS runner 编译和验证。2026-12-16 起，日常 PR 和 `main` 检查跳过九平台构建，模拟器验证改为手动选项。
 
@@ -43,14 +41,24 @@ Apple Silicon 运行器持续排队时，可在分支上手动启动 Build core�
 
 1. iDroid 内对每个目标执行 `cargo rustc --lib --crate-type staticlib` 和 `verify-ios-static`。静态检查核对架构、Mach-O 平台、部署下限、18 个必需的 FFI 符号，以及 Rust 和 `release.json.app_commit` 固定的 Dart 绑定之间的 FRB 版本与内容哈希。随后将同一份 `.a` 以 App 的 `-force_load` 和导出参数链接到对应 SDK 的最小探针，检查导出符号、部署版本、SDK 版本和系统动态依赖。
 2. Linux 宿主运行 [verify_idroid.py](../scripts/verify_idroid.py)，检查归档成员、平台和全部公开符号，将导出列表写入 `exports.txt`。对照基准 [ios-abi.json](../scripts/ios-abi.json) 来自 `core-v1.0.208+224`。新库的 SHA-256 须匹配本次静态校验记录，允许与历史库不同。
-3. 默认流程不安装 Flutter、不启动模拟器。启用 `verify_ios_runtime` 后，`macos-15` 和 `macos-15-intel` 分别下载本次构建的 `staged-ios-sim-arm64` 和 `staged-ios-sim-x86_64`，不重新编译核心库。临时 Flutter 宿主验证 `ExternalLibrary.process()`、`RustLib.init()` 和 `version()`，通过后上传含验证记录的 `core-ios-sim-*`。
-4. 九平台组装从同一次运行下载 `core-*`，核对提交、Rust 树、版本、大小、SHA-256、静态证据与日志哈希。启用模拟器验证时，`--require-ios-runtime` 要求两份运行记录齐全。结果见 `assembly-verification`。标签发版会重新核对同批产物。
+3. GitHub 直接上传静态校验通过的三份 `core-ios-*` 归档。macOS 两个目标分别使用 `aarch64-apple-darwin` 和 `x86_64-apple-darwin`，构建脚本核对 Mach-O 动态库类型与 CPU 架构，并用 `otool -L` 列出依赖。
+4. 九平台组装从同一次运行下载 `core-*`，核对提交、Rust 树、版本、大小、SHA-256、静态证据与日志哈希。结果见 `assembly-verification`。标签发版会重新核对同批产物。
 
-`ios-build-evidence` 中的 `toolchain.json` 记录工具和提交信息。`timings.md` 仅统计 iDroid 内各目标的编译与静态校验时间，不含宿主准备、额外比对和上传。
+`ios-build-evidence` 和 `macos-build-evidence` 中的 `toolchain.json` 记录工具和提交信息。`timings.md` 仅统计 iDroid 内各目标的编译与静态校验时间，不含宿主准备、额外比对和上传。
 
 有意升级 Rust、Xcode 或改动导出符号时，请复核 ABI 基准。将独立核验过的三份参考库放入同一目录，在仓库根目录运行 `python3 scripts/verify_idroid.py --describe-release <目录> <版本号>`，版本号含构建号。审查输出与现有清单的差异及原因后再决定是否更新基准。
 
 **静态校验不覆盖 FRB 初始化和实际调用。** 模拟器加载成功也不能证明真机签名、启动、播放或完整 App 验收通过。真机验证状态见 `physical_device_runtime_verified`。
+
+### 本地模拟器验证
+
+在装有 Xcode、对应架构模拟器及固定版本 Flutter 的 Mac 上检出构建时的 Core 提交，按 `release.json` 的 `app_commit` 准备壳仓。将对应的 `core-ios-sim-*` 归档解压至 `dist/<平台键>/`，保留元数据和日志。以 arm64 为例，启动模拟器后运行
+
+```sh
+python3 scripts/build_core.py verify-ios --platform ios-sim-arm64 --shell ../novel-sound --device auto
+```
+
+Intel Mac 使用 `ios-sim-x86_64`。该命令由临时 Flutter 宿主验证 `ExternalLibrary.process()`、`RustLib.init()` 和 `version()`。GitHub Actions 不执行此步骤。
 
 ## 4. 壳侧接入事项（本次未执行）
 
