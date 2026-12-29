@@ -3,14 +3,12 @@
 mod alert;
 mod availability;
 mod delivery;
-pub(crate) mod fleet;
 mod host;
 mod jobs;
 mod offsite;
 pub(crate) mod reports;
 mod restarts;
 pub(crate) mod restore;
-pub(crate) mod rollout;
 mod stats;
 mod traffic;
 pub(crate) mod versions;
@@ -141,8 +139,6 @@ fn init(db: &mut Connection) -> rusqlite::Result<()> {
     jobs::init(&tx)?;
     offsite::init(&tx)?;
     reports::init(&tx)?;
-    fleet::init(&tx)?;
-    rollout::init(&tx)?;
     tx.commit()
 }
 

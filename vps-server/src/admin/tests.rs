@@ -356,7 +356,7 @@ fn admin_off_by_default_and_refuses_invalid_configuration() {
     assert!(cfg.secure);
 }
 
-pub(super) async fn panel(dir: &std::path::Path, disabled: bool) -> Router {
+async fn panel(dir: &std::path::Path, disabled: bool) -> Router {
     let mut config = ServerConfig::for_test("hidden-private-secret");
     config.data_dir = dir.to_owned();
     config.disabled = disabled;
@@ -405,6 +405,47 @@ async fn overview(panel: &Router, cookie: &str) -> Response {
         )
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn standalone_panel_has_no_fleet_routes_and_preserves_legacy_data() {
+    let dir = std::env::temp_dir().join(format!("standalone-panel-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(dir.join("instances")).unwrap();
+    let db = rusqlite::Connection::open(dir.join("admin.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE fleet(id INTEGER PRIMARY KEY, name TEXT NOT NULL);
+         INSERT INTO fleet VALUES(1, 'old member');",
+    )
+    .unwrap();
+    let panel = panel(&dir, false).await;
+    let cookie = login(&panel).await;
+    assert_eq!(overview(&panel, &cookie).await.status(), StatusCode::OK);
+    for path in ["/api/fleet", "/api/fleet/rollout"] {
+        let req = Request::get(path)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let response = panel.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "GET {path}");
+    }
+    for path in [
+        "/api/fleet",
+        "/api/fleet/batch",
+        "/api/fleet/heartbeat",
+        "/api/fleet/rollout",
+        "/api/fleet/routing",
+    ] {
+        let req = post_request(path, "{}", &cookie);
+        let response = panel.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "POST {path}");
+    }
+    let name: String = db
+        .query_row("SELECT name FROM fleet WHERE id=1", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(name, "old member");
+    drop(panel);
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]

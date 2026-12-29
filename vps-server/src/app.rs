@@ -417,8 +417,6 @@ async fn process_request(
     stages.begin("鉴权与访问控制");
     let now = auth::unix_now_secs();
     let forwarded_headers = collect_forwarded_headers(req.headers());
-    let mut cluster_read = None;
-    let direct = !req.headers().contains_key(crate::admin::gateway::HOP);
 
     // Signed media capability path: /_signed/{exp}/{instance}/{sig}/src/{rest}
     // The instance in the path selects whose isolated src/ cache serves it
@@ -603,11 +601,6 @@ async fn process_request(
             }
         }
 
-        if direct && method == "GET" && body.is_empty() {
-            if let Some(control) = &state.control {
-                cluster_read = control.gateway.prepare(&uri, &parsed);
-            }
-        }
         (
             parsed.instance,
             Some(parsed.timestamp),
@@ -675,28 +668,6 @@ async fn process_request(
         None
     };
 
-    let mut timeout = timeout_for_path(
-        &dispatch_req.path,
-        state
-            .control
-            .as_ref()
-            .map_or(state.config.request_timeout_secs, |c| c.timeout()),
-    );
-    if let (Some(control), Some(read)) = (&state.control, cluster_read) {
-        stages.begin("集群调度");
-        let start = Instant::now();
-        let response = tokio::select! {
-            biased;
-            _ = state.shutdown.cancelled() => return admission_denied(Denial::ShuttingDown, outcome),
-            response = control.gateway.forward(read, timeout.min(Duration::from_secs(600)) / 3 * 2) => response,
-        };
-        if let Some(response) = response {
-            *outcome = Outcome::Dispatched;
-            return stream::hold(response, permit);
-        }
-        timeout = timeout.saturating_sub(start.elapsed());
-    }
-
     // Lazily create (or fetch) this instance's isolated core server. Only
     // authenticated, gate-passing requests reach here, so instance
     // directories/pools cannot be created by unauthenticated traffic.
@@ -717,6 +688,13 @@ async fn process_request(
         }
     };
 
+    let timeout = timeout_for_path(
+        &dispatch_req.path,
+        state
+            .control
+            .as_ref()
+            .map_or(state.config.request_timeout_secs, |c| c.timeout()),
+    );
     let shutdown = state.shutdown.clone();
     *outcome = Outcome::Dispatched;
     stages.begin("核心处理");

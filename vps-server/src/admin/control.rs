@@ -85,7 +85,6 @@ fn empty_sample() -> Value {
 
 pub struct Control {
     pub store: Arc<Store>,
-    pub(crate) gateway: super::gateway::Gateway,
     pub(crate) cache: Cache,
     // Publish the version and its settings together. A dashboard request must
     // never associate a pre-update form with a post-update revision.
@@ -139,7 +138,6 @@ impl Control {
         let backups = Backups::open(&store).await?;
         let control = Arc::new(Self {
             store,
-            gateway: super::gateway::Gateway::from_env()?,
             cache: Cache::for_runtime(&app.config.data_dir),
             current: RwLock::new((Arc::new(defaults), version)),
             concurrent: Arc::default(),
@@ -316,10 +314,7 @@ impl Control {
                 maintenance,
                 heartbeat,
                 remote,
-                control.gateway.monitor(&control.store, &shutdown),
-                super::rollout::schedule(&control, &shutdown),
-                super::reports::schedule(&control, &shutdown),
-                super::fleet::report(&app, &control, &shutdown)
+                super::reports::schedule(&control, &shutdown)
             );
         });
         Ok((run_id, worker))

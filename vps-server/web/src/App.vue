@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
 import {
-  Activity, Network, ArrowRight, ChartNoAxesCombined, CircleGauge, Clock3, Database, HardDrive,
+  Activity, ArrowRight, ChartNoAxesCombined, CircleGauge, Clock3, Database, HardDrive,
   Layers, LayoutDashboard, LoaderCircle, LockKeyhole, LogOut, Moon, Pause, Play, RefreshCw,
   Server, Settings2, Sun, Timer, Users, Monitor, ScrollText, Smartphone, Wrench, ShieldCheck,
 } from '@lucide/vue'
@@ -22,12 +22,10 @@ import System from './System.vue'
 import Operations from './Operations.vue'
 import Security from './Security.vue'
 import MonitorPage from './Monitor.vue'
-import Fleet from './Fleet.vue'
 
 const nav = [
   { id: 'overview', name: '运行概览', icon: LayoutDashboard, keywords: '首页 卡片 趋势 安装面板' },
   { id: 'monitor', name: '监控看板', icon: Activity, keywords: '请求 流量 延迟 上游 资源 可用率 趋势' },
-  { id: 'fleet', name: '服务器管理', icon: Network, keywords: '多服务器 节点 集群 心跳 排空 配置同步' },
   { id: 'instances', name: '实例管理', icon: Layers, keywords: '访问策略 限流 封禁 备注' },
   { id: 'devices', name: '设备池监控', icon: Smartphone, keywords: '设备状态' },
   { id: 'requests', name: '请求统计', icon: ChartNoAxesCombined, keywords: '历史对比 接口性能 上游调用 熔断器 错误分析 流量 资源排行' },
@@ -167,7 +165,6 @@ function confirmToggle() {
         </template>
 
         <MonitorPage v-else-if="current.id === 'monitor'" :data="data" />
-        <Fleet v-else-if="current.id === 'fleet'" :data="data" />
         <template v-else-if="current.id === 'instances'">
           <p class="hint">已加载 {{ data.instances.length }} / {{ data.settings.max_instances }} 个实例，近 5 分钟有 {{ active }} 个活跃。</p>
           <Instances :data="data" />
