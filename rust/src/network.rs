@@ -1,6 +1,6 @@
-//! Explicit desktop proxies override default routing without a direct fallback.
+//! Explicit proxies override default routing without a direct fallback.
 //! Linux defaults retain OS/environment routing; Windows defaults force direct.
-//! Desktop client caches rotate with each core initialization.
+//! Clients rotate on core initialization and live server proxy changes.
 use std::sync::{Mutex, RwLock};
 
 use crate::config::NetworkProxy;
@@ -63,7 +63,19 @@ pub(crate) fn apply(_config: &NetworkProxy) -> Result<(), String> {
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) fn apply(config: &NetworkProxy) -> Result<(), String> {
-    let proxy = config.validate()?;
+    set_server_proxy(config.validate()?)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+pub(crate) fn set_server_proxy(proxy: Option<reqwest::Proxy>) -> Result<(), String> {
+    if proxy.is_some() {
+        return Err("server proxy requires Linux or Windows".into());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(crate) fn set_server_proxy(proxy: Option<reqwest::Proxy>) -> Result<(), String> {
     let mut policy = POLICY.write().map_err(|_| "network policy lock poisoned")?;
     policy.generation = policy.generation.wrapping_add(1);
     policy.proxy = proxy;
@@ -123,11 +135,14 @@ impl<T: Clone> ClientCache<T> {
     pub(crate) const fn new() -> Self {
         Self(Mutex::new(None))
     }
+    pub(crate) fn seeded(policy: &Policy, client: T) -> Self {
+        Self(Mutex::new(Some((policy.generation, client))))
+    }
     pub(crate) fn get(
         &self,
         build: impl FnOnce(&Policy) -> Result<T, String>,
     ) -> Result<T, String> {
-        // Keep publication and cache construction ordered across a core restart.
+        // Keep publication and cache construction ordered across policy changes.
         let policy = POLICY.read().map_err(|_| "network policy lock poisoned")?;
         let mut cache = self
             .0

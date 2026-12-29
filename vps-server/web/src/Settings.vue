@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import SettingsDiff from './SettingsDiff.vue'
 import SettingsVersions from './SettingsVersions.vue'
 import DailyReport from './DailyReport.vue'
+import EgressProxy from './EgressProxy.vue'
 import { fields, stabilityFields, cacheFields, alertFields, quietFields, clock } from './settingsFields'
 import { AdminError, message, useApi, type Dashboard, type Settings } from './dashboard'
 import Modal from './Modal.vue'
@@ -158,6 +159,7 @@ async function save() {
       </dl>
     </section>
   </form>
+  <EgressProxy />
   <DailyReport :data="data" />
   <SettingsVersions :data="data" :dirty="dirty" :revision="revision" />
   <Modal v-if="testing" title="发送测试通知" :locked="sending" @close="testing = false">

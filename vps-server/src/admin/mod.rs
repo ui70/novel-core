@@ -6,6 +6,7 @@ mod auth;
 mod backup;
 pub(crate) mod cache;
 mod control;
+mod egress;
 mod host;
 mod jobs;
 mod maintenance;
@@ -20,6 +21,7 @@ mod updates;
 pub(crate) mod upstream;
 use backup::transfer;
 pub use control::Control;
+pub use egress::has_config as has_egress_config;
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -166,6 +168,8 @@ pub fn router(app: AppState, config: AdminConfig) -> Result<Router, String> {
         .route("/api/security/totp/disable", post(auth::disable_totp))
         .route("/api/policy", post(operations::policy))
         .route("/api/settings", post(operations::settings))
+        .route("/api/egress", get(egress::read).post(egress::save))
+        .route("/api/egress/test", post(egress::test))
         .route("/api/settings/versions", get(operations::versions))
         .route("/api/settings/rollback", post(operations::rollback))
         .route("/api/logs", get(operations::logs))
