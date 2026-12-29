@@ -7,8 +7,8 @@ import Pager from './Pager.vue'
 const { now, instance } = defineProps<{now:number; instance:string}>()
 const names = {
   loaded:'已加载', unloaded:'已卸载', capacity:'容量变化', refill_start:'开始补充',
-  refill_end:'补充结束', refill_failed:'补充失败', save_failed:'保存失败',
-  load_failed:'加载失败', removed:'移除异常设备', low:'低于下限', empty:'设备池为空', recovered:'已恢复',
+  refill_end:'补充请求结束', refill_failed:'补充请求异常', save_failed:'存储异常',
+  load_failed:'加载失败', removed:'设备数减少', low:'低于下限', empty:'设备池为空', recovered:'已恢复',
 }
 interface Event { time:number; key:string; kind:keyof typeof names; count:number | null }
 const kind = ref('')

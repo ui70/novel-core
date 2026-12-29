@@ -207,9 +207,9 @@ fn conditions(c: &Control, now: i64, cfg: &super::control::Settings) -> [Conditi
             reading: pool_reading(1),
         },
         Condition {
-            kind: "设备池保存",
-            firing: "Novel Core 设备池保存失败超过 30 秒，请检查磁盘与权限",
-            resolved: "Novel Core 已加载设备池中无持续保存失败",
+            kind: "设备池存储",
+            firing: "Novel Core 设备池存储异常持续 30 秒，请检查磁盘与权限",
+            resolved: "Novel Core 已加载设备池中无持续存储异常",
             reading: pool_reading(2),
         },
         Condition {
@@ -230,7 +230,7 @@ fn conditions(c: &Control, now: i64, cfg: &super::control::Settings) -> [Conditi
 fn severity(kind: &str) -> &'static str {
     match kind {
         "磁盘空间" | "数据库写入" | "服务错误" | "备份校验" | "过载保护" | "设备池为空"
-        | "设备池保存" | "设备池加载" | "多池异常" => "critical",
+        | "设备池存储" | "设备池加载" | "多池异常" => "critical",
         _ => "warning",
     }
 }

@@ -11,13 +11,13 @@ import Stat from './Stat.vue'
 import Tabs from './Tabs.vue'
 
 const states = {
-  load_failed:'加载失败', save_failed:'保存失败', empty:'设备池为空', low:'容量不足',
+  load_failed:'加载失败', save_failed:'存储异常', empty:'设备池为空', low:'容量不足',
   refilling:'补充中', unknown:'未观测', healthy:'正常',
 }
 type State = keyof typeof states
 interface Pool {
   key:string; note:string; last_seen:number; devices:number | null; min_devices:number; max_devices:number
-  state:State; since:number; last_used_at:number; last_error_at:number; last_saved_at:number
+  state:State; since:number; last_upstream_at:number; last_error_at:number; last_saved_at:number
   refilling:boolean; saving_failed:boolean; low:boolean
 }
 const { data } = defineProps<{data:Dashboard}>()
@@ -92,7 +92,7 @@ async function diagnose() {
         <Stat :icon="Layers" label="已加载" :value="fmt(loaded.length)">未观测 {{ fmt(pools.filter(r => r.state === 'unknown').length) }} 个</Stat>
         <Stat :icon="CircleGauge" label="设备总数" color="green" :value="fmt(devices)">仅计已加载的设备池</Stat>
         <Stat :icon="RefreshCw" label="补充中" color="violet" :value="fmt(pools.filter(r => r.refilling).length)">低于下限 {{ fmt(pools.filter(r => r.low).length) }} 个</Stat>
-        <Stat :icon="TriangleAlert" label="异常" color="orange" :value="fmt(issues)">空池、加载或保存失败</Stat>
+        <Stat :icon="TriangleAlert" label="异常" color="orange" :value="fmt(issues)">空池、加载或存储异常</Stat>
       </div>
       <div class="summary">
         <small>本机采样 {{ dateTime(snapshot.time) }} · 未主动探测上游</small>
@@ -134,9 +134,9 @@ async function diagnose() {
         <small v-if="row.refilling && row.state !== 'refilling'"> · 正在补充</small>
         <dl>
           <div><dt>最近访问</dt><dd>{{ dateTime(row.last_seen) }}</dd></div>
-          <div><dt>最近取用</dt><dd>{{ dateTime(row.last_used_at) }}</dd></div>
+          <div><dt>上游成功</dt><dd>{{ dateTime(row.last_upstream_at) }}</dd></div>
           <div><dt>最近异常</dt><dd>{{ dateTime(row.last_error_at) }}</dd></div>
-          <div><dt>最近保存</dt><dd :class="{issue:row.saving_failed}">{{ dateTime(row.last_saved_at) }}</dd></div>
+          <div><dt>文件修改</dt><dd :class="{issue:row.saving_failed}">{{ dateTime(row.last_saved_at) }}</dd></div>
         </dl>
         <footer>
           <button class="link" @click="events(row.key)">查看事件</button>

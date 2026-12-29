@@ -46,6 +46,7 @@ use fqapi_core::upstream::UpstreamClient;
 use serde_json::{json, Value};
 
 use crate::auth::{instance_dir_key, is_valid_instance_id, unix_now_secs};
+use crate::pool_observation::{Activity, PoolTelemetry};
 
 /// On-disk layout for one instance. Derived only from the hashed instance
 /// ID, never from client-controlled path segments.
@@ -82,6 +83,7 @@ pub struct InstanceHandle {
     pub paths: InstancePaths,
     pub server: Arc<Server>,
     pool: Arc<DevicePool>,
+    pub(crate) activity: Arc<Activity>,
 }
 
 impl InstanceHandle {
@@ -120,7 +122,7 @@ pub(crate) struct PoolReading {
     pub last_seen: i64,
     pub count: usize,
     pub encrypted: bool,
-    pub telemetry: fqapi_core::device::PoolTelemetry,
+    pub telemetry: PoolTelemetry,
 }
 
 impl RegistryInner {
@@ -271,24 +273,40 @@ impl InstanceRegistry {
             .contains_key(instance)
     }
 
-    pub(crate) async fn sample_pools(&self) -> (VecDeque<PoolChange>, Vec<PoolReading>) {
+    pub(crate) async fn sample_pools(
+        &self,
+    ) -> Result<(VecDeque<PoolChange>, Vec<PoolReading>), tokio::task::JoinError> {
         let (changes, entries) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let entries = inner.entries.values().cloned().collect::<Vec<_>>();
             (std::mem::take(&mut inner.changes), entries)
         };
-        let mut readings = Vec::with_capacity(entries.len());
+        let mut samples = Vec::with_capacity(entries.len());
         for entry in entries {
-            let pool = &entry.handle.pool;
-            readings.push(PoolReading {
-                key: instance_dir_key(&entry.handle.instance),
-                last_seen: entry.last_seen,
-                count: pool.count().await,
-                encrypted: pool.requires_encrypted_storage(),
-                telemetry: pool.telemetry(),
-            });
+            let handle = entry.handle;
+            samples.push((
+                instance_dir_key(&handle.instance),
+                entry.last_seen,
+                handle.pool.count().await,
+                handle.activity.clone(),
+                handle.paths.pool_path.clone(),
+            ));
         }
-        (changes, readings)
+        let encrypted = self.use_runtime_pool && cfg!(target_os = "linux");
+        tokio::task::spawn_blocking(move || {
+            let readings = samples
+                .into_iter()
+                .map(|(key, last_seen, count, activity, path)| PoolReading {
+                    key,
+                    last_seen,
+                    count,
+                    encrypted,
+                    telemetry: activity.snapshot(&path, count),
+                })
+                .collect();
+            (changes, readings)
+        })
+        .await
     }
 
     /// Copy the loaded entries without refreshing LRU order or creating
@@ -387,6 +405,8 @@ impl InstanceRegistry {
         std::fs::create_dir_all(&paths.src_dir)
             .map_err(|e| format!("create instance src dir {}: {e}", paths.src_dir.display()))?;
 
+        // The non-strict core can move a corrupt file aside during loading.
+        let existed = paths.pool_path.try_exists().unwrap_or(false);
         let pool = match (&self.mock_origin, self.use_runtime_pool) {
             (Some(origin), _) => {
                 DevicePool::with_mock_origin(&paths.pool_path, origin.clone()).await?
@@ -394,6 +414,7 @@ impl InstanceRegistry {
             (None, true) => DevicePool::for_runtime(&paths.pool_path).await?,
             (None, false) => DevicePool::new(&paths.pool_path).await?,
         };
+        let activity = Arc::new(Activity::new(existed && !paths.pool_path.exists()));
         let signer = Manager::new();
         let up = match &self.mock_origin {
             Some(origin) => UpstreamClient::with_mock_origin(pool.clone(), signer, origin.clone())?,
@@ -424,6 +445,7 @@ impl InstanceRegistry {
             paths,
             server: Arc::new(Server::new(ctx)),
             pool,
+            activity,
         })
     }
 

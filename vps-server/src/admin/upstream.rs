@@ -114,6 +114,7 @@ impl Monitor {
         let sink = samples.clone();
         let output = observer::with_gate(
             move |sample| {
+                crate::pool_observation::finished(sample);
                 if sample.outcome != Outcome::Rejected {
                     totals
                         .lock()

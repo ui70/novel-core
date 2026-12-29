@@ -139,6 +139,7 @@ impl Breakers {
 
 impl Gate for Breakers {
     fn admit(&self, service: Service) -> Option<u64> {
+        crate::pool_observation::started(service);
         self.lock()
             .circuits
             .entry(service)

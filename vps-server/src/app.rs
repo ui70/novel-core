@@ -704,7 +704,7 @@ async fn process_request(
         _ = shutdown.cancelled() => {
             admission_denied(Denial::ShuttingDown, outcome)
         }
-        result = tokio::time::timeout(timeout, dispatch(&handle.server, &dispatch_req)) => {
+        result = tokio::time::timeout(timeout, handle.activity.observe(dispatch(&handle.server, &dispatch_req))) => {
             match result {
                 Ok(resp) => {
                     stages.begin("构建响应");

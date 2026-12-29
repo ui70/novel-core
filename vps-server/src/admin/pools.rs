@@ -1,5 +1,6 @@
 //! Read-only, process-local pool observations. Sampling never creates an instance.
 use super::{error, maintenance::check, operations::result, AdminState, Control};
+use crate::pool_observation::PoolTelemetry;
 use crate::{
     app::AppState,
     auth::{is_valid_instance_id, unix_now_secs},
@@ -12,7 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use fqapi_core::device::{PoolTelemetry, MAX_POOL_SIZE, MIN_POOL_SIZE};
+use fqapi_core::device::{MAX_POOL_SIZE, MIN_POOL_SIZE};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -42,7 +43,7 @@ struct Row {
     max_devices: usize,
     state: &'static str,
     since: i64,
-    last_used_at: u64,
+    last_upstream_at: u64,
     last_error_at: u64,
     last_saved_at: u64,
     refilling: bool,
@@ -142,7 +143,10 @@ impl Sampler {
                 })
             };
             let load_error = t.load_warning && t.last_saved_at == 0;
-            let observed = count > 0 || t.last_used_at > 0 || t.refill_started > 0 || t.removed > 0;
+            let observed = count > 0
+                || t.refill_started > 0
+                || old.low_since.is_some()
+                || old.count.is_some_and(|n| n > 0);
             let low = observed && count < MIN_POOL_SIZE;
             let empty = low && count == 0;
             let state = if load_error {
@@ -166,7 +170,7 @@ impl Sampler {
             if t.refill_started > old.stats.refill_started {
                 emit("refill_start");
             }
-            if t.removed > old.stats.removed {
+            if old.count.is_some_and(|n| n > count) {
                 emit("removed");
             }
             if old.count.is_some_and(|n| n != count) {
@@ -227,7 +231,7 @@ impl Sampler {
                 max_devices: MAX_POOL_SIZE,
                 state,
                 since: old.since,
-                last_used_at: t.last_used_at,
+                last_upstream_at: t.last_upstream_at,
                 last_error_at: t.last_error_at,
                 last_saved_at: t.last_saved_at,
                 refilling: t.refilling,
@@ -262,7 +266,7 @@ impl Sampler {
                 max_devices: MAX_POOL_SIZE,
                 state: "load_failed",
                 since,
-                last_used_at: 0,
+                last_upstream_at: 0,
                 last_error_at: last_seen as u64,
                 last_saved_at: 0,
                 refilling: false,
@@ -277,7 +281,14 @@ impl Sampler {
     }
 
     pub(super) async fn sample(&mut self, app: &AppState, c: &Control) {
-        let (changes, readings) = app.instances.sample_pools().await;
+        let (changes, readings) = match app.instances.sample_pools().await {
+            Ok(sample) => sample,
+            Err(e) => {
+                c.pools.write().unwrap_or_else(|e| e.into_inner()).alarms = None;
+                log::warn!("pool observation failed: {e}");
+                return;
+            }
+        };
         let (mut snapshot, sample) = self.collect(unix_now_secs(), changes, readings);
         for row in &mut snapshot.rows {
             if let Some(p) = c.store.policy(&row.key) {
@@ -387,7 +398,7 @@ impl Snapshot {
         vec![
             check("加载与格式",level(load>0,false),&format!("已加载 {loaded} 个，加载或文件解析异常 {load} 个。按最近加载结果判断，不重新读取设备内容")),
             check("加密存储策略",level(false,self.encrypted!=loaded),&format!("已加载的池中有 {} 个要求加密存储，共 {loaded} 个",self.encrypted)),
-            check("持久化",level(failed>0,saved==0),&format!("本次加载后写入成功过 {saved} 个，当前保存失败 {failed} 个。无写入时无法确认落盘情况")),
+            check("持久化",level(failed>0,saved==0),&format!("已观测到文件修改时间 {saved} 个，当前存储异常 {failed} 个。按文件和目录状态判断，无法确认每次写入结果")),
             check("容量与使用",level(empty>0,low+unknown+refilling>0),&format!("空池 {empty} 个，偏低 {low} 个，补充中 {refilling} 个，未观测 {unknown} 个")),
         ]
     }

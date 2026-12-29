@@ -168,7 +168,7 @@ pub(super) fn daily_summary(db: &Connection, day: i64) -> rusqlite::Result<Strin
             .unwrap_or(0))
     };
     Ok(format!(
-        "{snapshot}\n设备池事件 · 偏低 {} · 空池 {} · 加载失败 {} · 保存失败 {} · 补充失败 {} · 恢复 {}",
+        "{snapshot}\n设备池事件 · 偏低 {} · 空池 {} · 加载失败 {} · 存储异常 {} · 补充请求异常 {} · 恢复 {}",
         total("low")?, total("empty")?, total("load_failed")?, total("save_failed")?,
         total("refill_failed")?, total("recovered")?,
     ))

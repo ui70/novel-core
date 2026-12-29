@@ -93,7 +93,7 @@ fn simultaneous_faults_and_write_recovery_are_observed_without_exposing_keys() {
     assert_eq!((counts.loaded, counts.abnormal), (1, 3));
     let report = json!(s.checks(1031)).to_string();
     assert!(!report.contains(&"a".repeat(32)));
-    assert!(report.contains("保存失败 1 个"));
+    assert!(report.contains("存储异常 1 个"));
     let saved = PoolTelemetry {
         last_saved_at: 1040,
         saving_failed: false,
