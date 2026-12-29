@@ -1018,6 +1018,19 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertEqual(checked.get("if"), self.FULL_BUILD)
         self.assertEqual(checked.get("needs"), "checks")
         self.assertIs(checked["steps"], build["steps"])
+        panel = self.required_step(build["steps"], "name", "Build embedded admin panel")
+        binary = self.required_step(build["steps"], "name", "Build release binary")
+        self.assertLess(build["steps"].index(panel), build["steps"].index(binary))
+        self.assertEqual(panel.get("if"), "steps.binary.outputs.cache-hit != 'true'")
+        self.assertEqual(panel.get("if"), binary.get("if"))
+        self.assertEqual(panel.get("working-directory"), "vps-server/web")
+        self.assertIn("npm ci --no-audit --no-fund", panel["run"].splitlines())
+        self.assertIn("npm run build", panel["run"].splitlines())
+        self.assertEqual(binary["env"]["NOVEL_CORE_REQUIRE_WEB"], "1")
+        self.assertEqual(
+            binary["env"]["NOVEL_CORE_RELEASE_TAG"],
+            "${{ github.ref_type == 'tag' && github.ref_name || '' }}",
+        )
         verify = self.required_script(build["steps"], "Verify packaged binary", (
             'sha256sum "$binary" | cmp - SHA256SUMS',
             "sha256sum -c SHA256SUMS",
@@ -1085,6 +1098,7 @@ class WorkflowContractTests(unittest.TestCase):
             (self.vps_workflow, self.assert_vps_gates, (
                 f"        if: {self.FULL_BUILD}",
                 f"        if: {self.PUBLIC_PR}",
+                "          npm run build",
                 '          wait "$fmt"',
                 '          wait "$lint"',
                 '          sha256sum "$binary" | cmp - SHA256SUMS',

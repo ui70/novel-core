@@ -70,8 +70,11 @@ jobs:
           cargo test --manifest-path vps-server/Cargo.toml --locked
           wait "$lint"
           wait "$fmt"
-      - name: Validate deploy script syntax
-        run: bash -n deploy/vps/deploy.sh
+      - name: Validate deploy script and exercise rollback
+        run: |
+          bash -n deploy/vps/deploy.sh
+          bash -n deploy/vps/test_rollback.sh
+          bash deploy/vps/test_rollback.sh
 
   # Public PRs upload only a checksum, so the build can run alongside checks.
   build-linux:
@@ -113,8 +116,29 @@ jobs:
           workspaces: vps-server
           # Keep the original build-linux cache available to both job IDs.
           shared-key: vps-build-linux-x86_64-build-linux
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        if: steps.binary.outputs.cache-hit != 'true'
+        with:
+          node-version: '24.18.0'
+          package-manager-cache: false
+      - name: Build embedded admin panel
+        if: steps.binary.outputs.cache-hit != 'true'
+        working-directory: vps-server/web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          test -s dist/index.html
+          test -s dist/app.js
+          test -s dist/app.css
+          test -s dist/manifest.webmanifest
+          test -s dist/sw.js
+          test -s dist/icon-192.png
+          test -s dist/icon-512.png
       - name: Build release binary
         if: steps.binary.outputs.cache-hit != 'true'
+        env:
+          NOVEL_CORE_REQUIRE_WEB: '1'
+          NOVEL_CORE_RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
           build=(cargo build --manifest-path vps-server/Cargo.toml --release --locked --target x86_64-unknown-linux-gnu)
           if [[ "$GITHUB_EVENT_NAME" != pull_request || ! -d vps-server/target ]]; then

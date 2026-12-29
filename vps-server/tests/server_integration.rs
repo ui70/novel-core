@@ -462,6 +462,8 @@ async fn replay_cache_full_returns_503_fail_closed() {
         None,
     ));
     let state = AppState {
+        control: None,
+        metrics: Default::default(),
         instances: registry,
         config: Arc::new(cfg),
         rate_limiter: Arc::new(RateLimiter::new(100, 100, 100, 100)),

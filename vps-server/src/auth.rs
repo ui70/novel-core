@@ -233,38 +233,76 @@ pub enum ReplayError {
 }
 
 struct ReplayCacheInner {
-    entries: HashMap<String, i64>,
+    entries: HashMap<String, (i64, u64)>,
     expiry_heap: BinaryHeap<Reverse<(i64, String)>>,
+    capacity: usize,
+    generation: u64,
+    previous_entries: usize,
+    previous_limit: usize,
+}
+
+impl ReplayCacheInner {
+    fn capacity(&self) -> usize {
+        // Repeated policy changes must not stack another full allowance per edit.
+        self.capacity
+            .saturating_add(self.previous_entries.min(self.previous_limit))
+    }
+
+    fn resize(&mut self, capacity: usize) {
+        if capacity < self.capacity && !self.entries.is_empty() {
+            self.generation = self.generation.wrapping_add(1);
+            self.previous_entries = self.entries.len();
+            self.previous_limit = self.previous_limit.max(self.capacity);
+        }
+        self.capacity = capacity;
+    }
 }
 
 /// Bounded replay cache that fails closed when full rather than evicting
 /// unexpired nonces.
 pub struct ReplayCache {
-    capacity: usize,
     inner: Mutex<ReplayCacheInner>,
 }
 
 impl ReplayCache {
     pub fn for_config(global_rps: u32, skew_secs: u64) -> Self {
+        Self::with_capacity(Self::required_capacity(global_rps, skew_secs))
+    }
+
+    fn required_capacity(global_rps: u32, skew_secs: u64) -> usize {
         let computed = (global_rps as usize)
             .saturating_mul(2)
             .saturating_mul(skew_secs as usize);
-        Self::with_capacity(MIN_REPLAY_CACHE_CAPACITY.max(computed))
+        MIN_REPLAY_CACHE_CAPACITY.max(computed)
+    }
+
+    // Reserve room for new traffic while pre-change nonces expire naturally.
+    pub(crate) fn resize(&self, global_rps: u32, skew_secs: u64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resize(Self::required_capacity(global_rps, skew_secs));
     }
 
     pub fn with_capacity(capacity: usize) -> Self {
         let cap = capacity.max(1);
         ReplayCache {
-            capacity: cap,
             inner: Mutex::new(ReplayCacheInner {
                 entries: HashMap::new(),
                 expiry_heap: BinaryHeap::new(),
+                capacity: cap,
+                generation: 0,
+                previous_entries: 0,
+                previous_limit: 0,
             }),
         }
     }
 
     pub fn capacity(&self) -> usize {
-        self.capacity
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capacity()
     }
 
     /// Checks whether `nonce` is already present and inserts it if not.
@@ -288,8 +326,17 @@ impl ReplayCache {
         while let Some(Reverse((entry_ts, _))) = inner.expiry_heap.peek() {
             if *entry_ts < cutoff {
                 let Reverse((popped_ts, popped_nonce)) = inner.expiry_heap.pop().unwrap();
-                if inner.entries.get(&popped_nonce) == Some(&popped_ts) {
+                if let Some(&(ts, generation)) = inner.entries.get(&popped_nonce) {
+                    if ts != popped_ts {
+                        continue;
+                    }
                     inner.entries.remove(&popped_nonce);
+                    if generation != inner.generation {
+                        inner.previous_entries -= 1;
+                        if inner.previous_entries == 0 {
+                            inner.previous_limit = 0;
+                        }
+                    }
                 }
             } else {
                 break;
@@ -303,12 +350,13 @@ impl ReplayCache {
             return Err(ReplayError::Replayed);
         }
 
-        if inner.entries.len() >= self.capacity {
+        if inner.entries.len() >= inner.capacity() {
             return Err(ReplayError::CacheFull);
         }
 
         let owned = key;
-        inner.entries.insert(owned.clone(), ts);
+        let generation = inner.generation;
+        inner.entries.insert(owned.clone(), (ts, generation));
         inner.expiry_heap.push(Reverse((ts, owned)));
         Ok(())
     }
@@ -516,6 +564,54 @@ mod tests {
         assert_eq!(
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn replay_cache_shrink_preserves_nonces_and_reclaims_only_old_slots() {
+        let cache = ReplayCache::with_capacity(3);
+        let now = 1_700_000_000;
+        let skew = 300;
+        let insert = |nonce, ts, time| cache.check_and_insert(INST_A, nonce, ts, time, skew);
+        for nonce in ["first", "second", "third"] {
+            assert_eq!(insert(nonce, now + 1, now), Ok(()));
+        }
+        cache.inner.lock().unwrap().resize(1);
+        assert_eq!(cache.capacity(), 4);
+        assert_eq!(insert("first", now, now), Err(ReplayError::Replayed));
+        assert_eq!(insert("short", now - 300, now), Ok(()));
+        assert_eq!(insert("full", now, now), Err(ReplayError::CacheFull));
+        // Expiry of a newer, backdated request must not consume the reserve.
+        assert_eq!(insert("new", now + 2, now + 1), Ok(()));
+        assert_eq!(cache.capacity(), 4);
+        assert_eq!(
+            insert("first", now + 1, now + 301),
+            Err(ReplayError::Replayed)
+        );
+        assert_eq!(
+            insert("more", now + 302, now + 302),
+            Err(ReplayError::CacheFull)
+        );
+        assert_eq!(cache.capacity(), 1);
+        assert_eq!(insert("more", now + 303, now + 303), Ok(()));
+    }
+
+    #[test]
+    fn replay_cache_repeated_rate_changes_do_not_stack_reserves() {
+        let cache = ReplayCache::for_config(500, 300);
+        let now = 1_700_000_000;
+        cache
+            .check_and_insert(INST_A, "issued", now, now, 300)
+            .unwrap();
+        cache.resize(100, 300);
+        assert_eq!(cache.capacity(), MIN_REPLAY_CACHE_CAPACITY + 1);
+        cache.resize(100, 300);
+        cache.resize(500, 300);
+        cache.resize(100, 300);
+        assert_eq!(cache.capacity(), MIN_REPLAY_CACHE_CAPACITY + 1);
+        assert_eq!(
+            cache.check_and_insert(INST_A, "issued", now, now, 300),
+            Err(ReplayError::Replayed)
         );
     }
 

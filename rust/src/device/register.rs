@@ -7,7 +7,7 @@ use crate::crypto::gzip;
 use crate::device::crypto::*;
 use crate::device::Device;
 use crate::sign::Manager;
-use crate::upstream::http::{HttpTransport, API_BODY_LIMIT_BYTES};
+use crate::upstream::http::{HttpTransport, TransportError, API_BODY_LIMIT_BYTES};
 
 const PKG_NAME: &str = "com.dragon.read";
 const SDK_VERSION: &str = "v04.04.05-ov-android";
@@ -234,6 +234,37 @@ pub struct Registrar {
     mock_origin: Option<String>,
 }
 
+/// Keep a local admission refusal distinct through the pool's retry loops.
+#[derive(Debug)]
+pub(super) enum RegistrationError {
+    CircuitOpen(&'static str),
+    Failed(String),
+}
+
+impl From<String> for RegistrationError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<TransportError> for RegistrationError {
+    fn from(error: TransportError) -> Self {
+        match error {
+            TransportError::CircuitOpen(reason) => Self::CircuitOpen(reason),
+            other => Self::Failed(format!("{other:?}")),
+        }
+    }
+}
+
+impl std::fmt::Display for RegistrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CircuitOpen(reason) => f.write_str(reason),
+            Self::Failed(error) => f.write_str(error),
+        }
+    }
+}
+
 impl Registrar {
     pub fn new() -> Result<Self, String> {
         Self::build(None)
@@ -275,12 +306,18 @@ impl Registrar {
     /// Full registration: device_register -> app_alert_check -> privilege
     /// activation -> registerkey.
     pub async fn register(&self) -> Result<Device, String> {
+        self.try_register().await.map_err(|e| e.to_string())
+    }
+
+    pub(super) async fn try_register(&self) -> Result<Device, RegistrationError> {
         let di = new_dev_info();
 
-        let (device_id, install_id) = self
-            .device_register(&di)
-            .await
-            .map_err(|e| format!("device_register: {e}"))?;
+        let (device_id, install_id) = self.device_register(&di).await.map_err(|e| match e {
+            RegistrationError::Failed(error) => {
+                RegistrationError::Failed(format!("device_register: {error}"))
+            }
+            refused => refused,
+        })?;
 
         let _ = self.app_alert_check(&di, &device_id, &install_id).await;
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -290,7 +327,8 @@ impl Registrar {
 
         let secret_key = match self.register_key(&device_id, &install_id).await {
             Ok(k) => k,
-            Err(e) => {
+            Err(e @ RegistrationError::CircuitOpen(_)) => return Err(e),
+            Err(RegistrationError::Failed(e)) => {
                 // The device is still returned, but with an empty key it can
                 // decrypt nothing. The reason must reach the log: this used to
                 // go to a no-op `log_line`, which made the degradation
@@ -319,7 +357,7 @@ impl Registrar {
         })
     }
 
-    async fn device_register(&self, di: &DevInfo) -> Result<(String, String), String> {
+    async fn device_register(&self, di: &DevInfo) -> Result<(String, String), RegistrationError> {
         let gtime = crate::timeutil::now_millis();
         let header = json!({
             "display_name": "番茄小说",
@@ -398,17 +436,16 @@ impl Registrar {
                 None,
                 Some(API_BODY_LIMIT_BYTES),
             )
-            .await
-            .map_err(|e| format!("{e:?}"))?;
+            .await?;
         if resp.status != 200 {
-            return Err(format!("HTTP {}", resp.status));
+            return Err(format!("HTTP {}", resp.status).into());
         }
         let raw = resp.body;
         let rd: Value = serde_json::from_slice(&raw).map_err(|e| format!("json: {e}"))?;
         let device_id = pick_str(&rd, &["device_id_str", "device_id"]);
         let install_id = pick_str(&rd, &["install_id_str", "install_id"]);
         if device_id.is_empty() || install_id.is_empty() {
-            return Err(format!("bad response: {}", body_head(&raw)));
+            return Err(format!("bad response: {}", body_head(&raw)).into());
         }
         Ok((device_id, install_id))
     }
@@ -516,7 +553,11 @@ impl Registrar {
         Ok(())
     }
 
-    async fn register_key(&self, device_id: &str, install_id: &str) -> Result<String, String> {
+    async fn register_key(
+        &self,
+        device_id: &str,
+        install_id: &str,
+    ) -> Result<String, RegistrationError> {
         let content = encrypt_register_key_request(device_id, None)?;
 
         let mut parts = vec![
@@ -564,6 +605,7 @@ impl Registrar {
                 .await
             {
                 Ok(r) => r,
+                Err(e @ TransportError::CircuitOpen(_)) => return Err(e.into()),
                 Err(e) => {
                     last_err = format!("{e:?}");
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -609,7 +651,7 @@ impl Registrar {
                 }
             }
         }
-        Err(last_err)
+        Err(last_err.into())
     }
 }
 
@@ -647,6 +689,57 @@ fn pick_str(v: &Value, keys: &[&str]) -> String {
 fn body_head(bytes: &[u8]) -> String {
     let head = &bytes[..bytes.len().min(256)];
     String::from_utf8_lossy(head).into_owned()
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn open_circuit_stops_key_retries_and_pool_batches() {
+    use crate::device::DevicePool;
+    use crate::upstream::http::observer::{with_gate, Gate, Outcome, Sample, Service};
+    use futures::FutureExt;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct ClosedGate(AtomicUsize);
+    impl Gate for ClosedGate {
+        fn admit(&self, _: Service) -> Option<u64> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        fn finish(&self, _: u64, _: Sample) {
+            panic!("refused attempts do not have a ticket");
+        }
+    }
+
+    let origin = "http://127.0.0.1:1";
+    let file = std::env::temp_dir().join(format!("pool-closed-{}.json", uuid_v4()));
+    let pool = DevicePool::with_mock_origin(file, origin).await.unwrap();
+    let registrar = Registrar::with_mock_origin(origin).unwrap();
+    let gate = Arc::new(ClosedGate(AtomicUsize::new(0)));
+    with_gate(
+        |s| assert_eq!(s.outcome, Outcome::Rejected),
+        Some(gate.clone()),
+        async {
+            assert!(matches!(
+                registrar.register_key("1", "2").now_or_never(),
+                Some(Err(RegistrationError::CircuitOpen(_)))
+            ));
+            assert_eq!(gate.0.load(Ordering::Relaxed), 1);
+            assert!(pool.get().await.unwrap_err().contains("circuit open"));
+            assert_eq!(gate.0.load(Ordering::Relaxed), 2);
+            assert!(pool.refill(5).await.unwrap_err().contains("circuit open"));
+            assert_eq!(gate.0.load(Ordering::Relaxed), 3);
+            assert!(pool
+                .replace_failed("1")
+                .await
+                .unwrap_err()
+                .contains("circuit open"));
+            assert_eq!(gate.0.load(Ordering::Relaxed), 4);
+        },
+    )
+    .await;
 }
 
 #[cfg(test)]

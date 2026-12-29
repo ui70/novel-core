@@ -142,6 +142,41 @@ fn ensure_test_crypto_provider() {
 }
 
 #[tokio::test]
+async fn stream_download_respects_circuit_before_connecting_or_writing() {
+    use crate::upstream::http::observer::{with_gate, Gate, Sample};
+
+    struct Block;
+    impl Gate for Block {
+        fn admit(&self, service: HttpService) -> Option<u64> {
+            assert_eq!(service, HttpService::Video);
+            None
+        }
+
+        fn finish(&self, _: u64, _: Sample) {
+            panic!("no probe was admitted")
+        }
+    }
+
+    ensure_test_crypto_provider();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/ep.mp4", listener.local_addr().unwrap());
+    let part = std::env::temp_dir().join(format!("fqapp-blocked-{}.part", std::process::id()));
+    let result = with_gate(
+        |sample| assert_eq!(sample.outcome, HttpOutcome::Rejected),
+        Some(std::sync::Arc::new(Block)),
+        stream_download_to_file(&url, UA_WINDOWS_BROWSER, &part),
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), "upstream circuit open");
+    assert!(!part.exists());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
 async fn stream_download_writes_body_without_whole_file_buffer() {
     ensure_test_crypto_provider();
     let body: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();

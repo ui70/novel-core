@@ -24,7 +24,6 @@ cleanup_work_dir() {
         rm -rf "${WORK_DIR}"
     fi
 }
-trap cleanup_work_dir EXIT
 
 log() {
     printf '[deploy] %s\n' "$*" >&2
@@ -204,6 +203,12 @@ ensure_env_file() {
         umask 077
         cat > "${ENV_FILE}" <<EOF
 NOVEL_CORE_BIND=127.0.0.1:${port}
+# Optional admin panel. See deploy/vps/README.md before enabling.
+# NOVEL_CORE_ADMIN_BIND=127.0.0.1:18922
+# NOVEL_CORE_ADMIN_PASSWORD_HASH=
+# NOVEL_CORE_ADMIN_SECURE_COOKIE=true
+# NOVEL_CORE_TELEGRAM_BOT_TOKEN=
+# NOVEL_CORE_TELEGRAM_CHAT_ID=
 NOVEL_CORE_HMAC_SECRET=${hmac_secret}
 NOVEL_CORE_HMAC_SECRET_PREV=
 NOVEL_CORE_DEVICE_POOL_KEY=${pool_key}
@@ -414,6 +419,13 @@ cmd_install() {
     log "Install complete (active release: ${release_dir})"
 }
 
+restart_rollback() {
+    # A crash loop in the failed release can exhaust StartLimitBurst before
+    # the health check expires. Reset only after switching to the old binary.
+    systemctl reset-failed "${SERVICE_NAME}" || die "Rollback could not reset the service start limit"
+    systemctl restart "${SERVICE_NAME}" || die "Rollback could not restart ${SERVICE_NAME}; check journalctl -u ${SERVICE_NAME}"
+}
+
 cmd_upgrade() {
     require_root
     local binary_arg="$1"
@@ -452,7 +464,7 @@ cmd_upgrade() {
         else
             rm -f "${PREVIOUS_LINK}"
         fi
-        systemctl restart "${SERVICE_NAME}" || true
+        restart_rollback
         if wait_for_healthz "${active_port}"; then
             err "Automatic rollback succeeded; previous release is healthy"
         else
@@ -487,7 +499,7 @@ cmd_rollback() {
         atomic_swap_symlink "${current_before}" "${PREVIOUS_LINK}"
     fi
 
-    systemctl restart "${SERVICE_NAME}"
+    restart_rollback
     local active_port
     active_port="$(read_configured_port "${port_arg}")"
     wait_for_healthz "${active_port}"
@@ -634,4 +646,7 @@ main() {
     esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    trap cleanup_work_dir EXIT
+    main "$@"
+fi

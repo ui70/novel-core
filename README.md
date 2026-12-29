@@ -58,4 +58,4 @@ The release sync checks the pinned App binding tree and never regenerates it.
 
 ## Resources
 
-[iOS integration](docs/ios-core-report.md) · [Codemagic](docs/codemagic.md) · [VPS deployment](deploy/vps/README.md) · [GPL v3](LICENSE)
+[iOS integration](docs/ios-core-report.md) · [Codemagic](docs/codemagic.md) · [VPS deployment](deploy/vps/README.md) · [Admin panel](deploy/vps/README.md#内置管理面板) · [GPL v3](LICENSE)
