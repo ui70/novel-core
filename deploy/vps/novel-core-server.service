@@ -3,6 +3,9 @@ Description=novel-core VPS fallback HTTP server
 Documentation=file:///opt/novel-core/README.md
 After=network-online.target
 Wants=network-online.target
+# Bound repeated failures (e.g. invalid configuration or corrupt storage).
+StartLimitIntervalSec=120s
+StartLimitBurst=5
 
 [Service]
 Type=simple
@@ -28,7 +31,8 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 ProtectProc=invisible
-ProcSubset=pid
+# Host CPU/memory samples require /proc/stat and /proc/meminfo.
+ProcSubset=all
 ReadWritePaths=/var/lib/novel-core
 CapabilityBoundingSet=
 AmbientCapabilities=

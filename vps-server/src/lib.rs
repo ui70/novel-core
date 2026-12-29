@@ -1,6 +1,11 @@
+pub mod admin;
+mod admission;
 pub mod app;
 pub mod auth;
 pub mod config;
 pub mod instances;
+pub mod metrics;
+pub mod monitor;
 pub mod rate_limit;
+pub mod store;
 pub mod stream;

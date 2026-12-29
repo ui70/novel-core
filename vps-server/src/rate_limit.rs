@@ -158,8 +158,12 @@ impl RateLimiter {
     }
 
     pub fn check_global_at(&self, now: Instant) -> Result<(), u64> {
+        self.global_at(now, self.global_rps, self.global_burst)
+    }
+
+    pub(crate) fn global_at(&self, now: Instant, rps: u32, burst: u32) -> Result<(), u64> {
         let mut global = self.global.lock().unwrap_or_else(|e| e.into_inner());
-        global.try_take(self.global_rps, self.global_burst, now)
+        global.try_take(rps, burst, now)
     }
 
     /// Charges `instance`'s own bucket. Called only after the request has
@@ -169,9 +173,19 @@ impl RateLimiter {
     }
 
     pub fn check_instance_at(&self, instance: &str, now: Instant) -> Result<(), u64> {
+        self.instance_at(instance, now, self.instance_rps, self.instance_burst)
+    }
+
+    pub(crate) fn instance_at(
+        &self,
+        instance: &str,
+        now: Instant,
+        rps: u32,
+        burst: u32,
+    ) -> Result<(), u64> {
         let mut table = self.per_instance.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(bucket) = table.buckets.get_mut(instance) {
-            return bucket.try_take(self.instance_rps, self.instance_burst, now);
+            return bucket.try_take(rps, burst, now);
         }
         // New bucket: throttled idle eviction when at capacity, then fail
         // closed rather than growing without bound. Buckets deliberately
@@ -193,8 +207,8 @@ impl RateLimiter {
         if table.buckets.len() >= self.max_buckets {
             return Err(1);
         }
-        let mut bucket = TokenBucket::new(self.instance_burst, now);
-        let res = bucket.try_take(self.instance_rps, self.instance_burst, now);
+        let mut bucket = TokenBucket::new(burst, now);
+        let res = bucket.try_take(rps, burst, now);
         table.buckets.insert(instance.to_string(), bucket);
         res
     }

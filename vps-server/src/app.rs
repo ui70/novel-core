@@ -12,11 +12,14 @@ use http_body_util::BodyExt;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use crate::admin::analytics::{self, Completed, Stages};
+use crate::admission::Denial;
 use crate::auth::{
     self, HeaderAuthError, ReplayCache, ReplayError, SignedSrcError, HEADER_SERVER_TIME,
 };
 use crate::config::ServerConfig;
 use crate::instances::InstanceRegistry;
+use crate::metrics::{Metrics, Outcome};
 use crate::rate_limit::{self, RateLimiter};
 use crate::stream;
 
@@ -25,11 +28,13 @@ pub const MEDIA_ROUTE_MIN_TIMEOUT_SECS: u64 = 90;
 
 #[derive(Clone)]
 pub struct AppState {
+    pub control: Option<Arc<crate::admin::Control>>,
     /// Per-install-instance core servers (isolated pool/src/filter each).
     pub instances: Arc<InstanceRegistry>,
     pub config: Arc<ServerConfig>,
     pub rate_limiter: Arc<RateLimiter>,
     pub replay_cache: Arc<ReplayCache>,
+    pub metrics: Arc<Metrics>,
     pub shutdown: CancellationToken,
 }
 
@@ -50,10 +55,12 @@ impl AppState {
             config.timestamp_skew_secs,
         ));
         AppState {
+            control: None,
             instances,
             config: Arc::new(config),
             rate_limiter,
             replay_cache,
+            metrics: Arc::default(),
             shutdown,
         }
     }
@@ -82,14 +89,6 @@ pub fn timeout_for_path(path: &str, base_timeout_secs: u64) -> Duration {
 
 fn is_account_route(path: &str) -> bool {
     path == "/api/v1/account/fanqie" || path.starts_with("/api/v1/account/fanqie/")
-}
-
-fn sanitize_path_for_log(path: &str) -> &str {
-    if path.starts_with("/_signed/") {
-        "/_signed/[redacted]"
-    } else {
-        path
-    }
 }
 
 fn json_response(
@@ -209,18 +208,104 @@ async fn handle_http(
     let client_ip =
         rate_limit::extract_client_ip(peer.ip(), req.headers(), state.config.trust_proxy_headers);
 
-    let response = process_request(state, client_ip, req).await;
-
-    let elapsed_ms = started.elapsed().as_millis();
+    let control = state
+        .control
+        .as_ref()
+        .filter(|_| raw_path_owned != "/healthz");
+    let inflight = control.map(|c| c.enter());
+    let mut outcome = Outcome::Gateway;
+    let mut key = None;
+    let mut stages = Stages::new(started, control.is_some());
+    let request = process_request(&state, &mut outcome, &mut key, &mut stages, req);
+    let (mut response, upstream) = if let Some(c) = control {
+        c.upstream.observe(request).await
+    } else {
+        (request.await, serde_json::Value::Null)
+    };
+    let finished = Instant::now();
+    stages.end(finished);
+    let elapsed = finished - started;
+    let route = analytics::route(&raw_path_owned);
+    let id = control.map(|_| format!("{:032x}", rand::random::<u128>()));
+    state
+        .metrics
+        .record(&raw_path_owned, response.status(), outcome, elapsed);
     log::info!(
-        "http {} {} -> {} ({}ms, client={})",
-        method_str,
-        sanitize_path_for_log(&raw_path_owned),
+        "http {} {} -> {} ({}ms, client={}, request_id={})",
+        analytics::method(&method_str),
+        route,
         response.status().as_u16(),
-        elapsed_ms,
-        client_ip
+        elapsed.as_millis(),
+        client_ip,
+        id.as_deref().unwrap_or("-")
     );
+    if let (Some(c), Some(id)) = (control, id) {
+        response.headers_mut().insert(
+            "x-request-id",
+            HeaderValue::from_str(&id).expect("hex request ID"),
+        );
+        c.record(
+            key.as_deref(),
+            response.status().as_u16(),
+            elapsed.as_millis() as u64,
+            matches!(
+                outcome,
+                Outcome::Disabled
+                    | Outcome::Draining
+                    | Outcome::Overloaded
+                    | Outcome::QueueFull
+                    | Outcome::QueueTimeout
+                    | Outcome::ShuttingDown
+            ),
+        );
+        c.analytics.record(Completed {
+            id: &id,
+            path: &raw_path_owned,
+            method: &method_str,
+            route,
+            key: key.as_deref(),
+            status: response.status().as_u16(),
+            outcome,
+            elapsed,
+            stages,
+            upstream,
+        });
+        let response = if method_str == "HEAD" {
+            response
+        } else {
+            stream::measure_traffic(response, c.store.clone(), key, route)
+        };
+        return stream::hold(response, inflight);
+    }
     response
+}
+
+// Called only after the client or media signature authenticates this install.
+fn check_install(
+    state: &AppState,
+    instance: &str,
+    key: &mut Option<String>,
+    outcome: &mut Outcome,
+) -> Option<AxumResponse> {
+    let result = if let Some(control) = &state.control {
+        let hash = key.insert(auth::instance_dir_key(instance));
+        let Some((rate, burst)) = control.instance_limit(hash) else {
+            return Some(error_response(
+                StatusCode::FORBIDDEN,
+                "instance suspended",
+                &[],
+            ));
+        };
+        state
+            .rate_limiter
+            .instance_at(instance, Instant::now(), rate, burst)
+    } else {
+        state.rate_limiter.check_instance(instance)
+    };
+    result.err().map(|retry_after| {
+        *outcome = Outcome::InstanceLimit;
+        rate_limited(retry_after)
+    })
 }
 
 fn rate_limited(retry_after: u64) -> AxumResponse {
@@ -231,10 +316,37 @@ fn rate_limited(retry_after: u64) -> AxumResponse {
     )
 }
 
+fn admission_denied(reason: Denial, outcome: &mut Outcome) -> AxumResponse {
+    let (decision, message) = match reason {
+        Denial::Draining => (Outcome::Draining, "server draining"),
+        Denial::Overloaded => (Outcome::Overloaded, "server overloaded"),
+        Denial::QueueFull => (Outcome::QueueFull, "request queue full"),
+        Denial::QueueTimeout => (Outcome::QueueTimeout, "request queue timeout"),
+        Denial::ShuttingDown => (Outcome::ShuttingDown, "server shutting down"),
+    };
+    *outcome = decision;
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        message,
+        &[("retry-after", "1".to_string())],
+    )
+}
+
+fn body_error(status: StatusCode, outcome: &mut Outcome) -> AxumResponse {
+    let message = match status {
+        StatusCode::PAYLOAD_TOO_LARGE => "request body too large",
+        StatusCode::REQUEST_TIMEOUT => "request body read timeout",
+        StatusCode::SERVICE_UNAVAILABLE => return admission_denied(Denial::ShuttingDown, outcome),
+        _ => "failed to read request body",
+    };
+    error_response(status, message, &[])
+}
+
 async fn process_request(
-    state: AppState,
-    // Logging only (in handle_http): rate limiting is per instance + global.
-    _client_ip: std::net::IpAddr,
+    state: &AppState,
+    outcome: &mut Outcome,
+    key: &mut Option<String>,
+    stages: &mut Stages,
     req: axum::extract::Request,
 ) -> AxumResponse {
     let method = req.method().as_str().to_string();
@@ -250,6 +362,7 @@ async fn process_request(
     // answers 503 (never a masking 429) and clients fall back to local.
     // /healthz is 503 too while disabled, 200 when running.
     if state.config.is_disabled() {
+        *outcome = Outcome::Disabled;
         if raw_path == "/healthz" {
             return json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -260,10 +373,32 @@ async fn process_request(
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "server disabled", &[]);
     }
 
+    if let Some(control) = &state.control {
+        if raw_path == "/healthz" {
+            if control.admission.draining() {
+                *outcome = Outcome::Draining;
+                return json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({ "status": "draining" }),
+                    &[("retry-after", "1".to_string())],
+                );
+            }
+        } else if let Some(reason) = control.admission.preflight(raw_path == "/health") {
+            return admission_denied(reason, outcome);
+        }
+    }
+
     // Global bucket is charged for every request, authenticated or not, so
     // auth floods stay bounded. The per-instance bucket is charged later,
     // only after the request authenticates as that instance.
-    if let Err(retry_after) = state.rate_limiter.check_global() {
+    let limit = if let Some(control) = &state.control {
+        let (rate, burst) = control.global_limit();
+        state.rate_limiter.global_at(Instant::now(), rate, burst)
+    } else {
+        state.rate_limiter.check_global()
+    };
+    if let Err(retry_after) = limit {
+        *outcome = Outcome::GlobalLimit;
         return rate_limited(retry_after);
     }
 
@@ -279,13 +414,15 @@ async fn process_request(
         );
     }
 
+    stages.begin("鉴权与访问控制");
     let now = auth::unix_now_secs();
     let forwarded_headers = collect_forwarded_headers(req.headers());
 
     // Signed media capability path: /_signed/{exp}/{instance}/{sig}/src/{rest}
     // The instance in the path selects whose isolated src/ cache serves it
     // and whose rate-limit bucket is charged.
-    let (instance, dispatch_req) = if raw_path == "/_signed" || raw_path.starts_with("/_signed/") {
+    let signed_path = raw_path == "/_signed" || raw_path.starts_with("/_signed/");
+    let (instance, timestamp, dispatch_req) = if signed_path {
         if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
             return error_response(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -321,25 +458,21 @@ async fn process_request(
             }
         };
 
-        if let Err(retry_after) = state.rate_limiter.check_instance(&signed.instance) {
-            return rate_limited(retry_after);
+        if let Some(denied) = check_install(state, &signed.instance, key, outcome) {
+            return denied;
         }
 
         // Drain any unexpected body under the strict cap and timeout.
+        stages.begin("读取请求体");
         if let Err(status) =
             read_bounded_body(req.into_body(), MAX_REQUEST_BODY_BYTES, &state.shutdown).await
         {
-            let msg = match status {
-                StatusCode::PAYLOAD_TOO_LARGE => "request body too large",
-                StatusCode::REQUEST_TIMEOUT => "request body read timeout",
-                StatusCode::SERVICE_UNAVAILABLE => "server shutting down",
-                _ => "failed to read request body",
-            };
-            return error_response(status, msg, &[]);
+            return body_error(status, outcome);
         }
 
         (
             signed.instance,
+            None,
             DispatchRequest {
                 method,
                 path: signed.path,
@@ -373,24 +506,18 @@ async fn process_request(
             return error_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large", &[]);
         }
 
+        stages.begin("读取请求体");
         let body = match read_bounded_body(req.into_body(), MAX_REQUEST_BODY_BYTES, &state.shutdown)
             .await
         {
             Ok(b) => b,
-            Err(status) => {
-                let msg = match status {
-                    StatusCode::PAYLOAD_TOO_LARGE => "request body too large",
-                    StatusCode::REQUEST_TIMEOUT => "request body read timeout",
-                    StatusCode::SERVICE_UNAVAILABLE => "server shutting down",
-                    _ => "failed to read request body",
-                };
-                return error_response(status, msg, &[]);
-            }
+            Err(status) => return body_error(status, outcome),
         };
 
         // Re-check timestamp skew against fresh wall-clock time AFTER body
         // reading completes so a slow-body connection cannot outlive the replay
         // cache window and replay an evicted nonce.
+        stages.begin("验签与访问控制");
         let now_after_body = auth::unix_now_secs();
         if now_after_body.abs_diff(parsed.timestamp) > state.config.timestamp_skew_secs {
             return error_response(
@@ -423,8 +550,8 @@ async fn process_request(
         // binds the instance) verified: a forged X-FQ-Instance cannot burn
         // another install's bucket. Before the replay insert so a 429 does
         // not consume the nonce.
-        if let Err(retry_after) = state.rate_limiter.check_instance(&parsed.instance) {
-            return rate_limited(retry_after);
+        if let Some(denied) = check_install(state, &parsed.instance, key, outcome) {
+            return denied;
         }
 
         // Populate replay cache ONLY after signature verification succeeds,
@@ -476,6 +603,7 @@ async fn process_request(
 
         (
             parsed.instance,
+            Some(parsed.timestamp),
             DispatchRequest {
                 method,
                 path: raw_path.to_string(),
@@ -486,9 +614,69 @@ async fn process_request(
         )
     };
 
+    // Queue authenticated requests only. The nonce is already reserved, so
+    // concurrent retries cannot enqueue the same signed operation twice.
+    let permit = if let Some(control) = &state.control {
+        stages.begin("并发准入");
+        let permit = match control
+            .admission
+            .acquire(raw_path == "/health", &state.shutdown)
+            .await
+        {
+            Ok(permit) => permit,
+            Err(reason) => return admission_denied(reason, outcome),
+        };
+        // Access and validity may change while waiting. Do not charge rate
+        // limits again or let an expired capability create an instance.
+        if permit.was_queued() && state.config.is_disabled() {
+            *outcome = Outcome::Disabled;
+            return error_response(StatusCode::SERVICE_UNAVAILABLE, "server disabled", &[]);
+        }
+        if permit.was_queued()
+            && key
+                .as_deref()
+                .is_some_and(|hash| control.instance_limit(hash).is_none())
+        {
+            return error_response(StatusCode::FORBIDDEN, "instance suspended", &[]);
+        }
+        let current = auth::unix_now_secs();
+        if let Some(timestamp) = timestamp {
+            if current.abs_diff(timestamp) > state.config.timestamp_skew_secs {
+                return error_response(
+                    StatusCode::UNAUTHORIZED,
+                    "timestamp outside allowed skew",
+                    &[(HEADER_SERVER_TIME, current.to_string())],
+                );
+            }
+        } else if current != now
+            && auth::verify_signed_src_path(
+                raw_path,
+                current,
+                &state.config.hmac_secret,
+                state.config.hmac_secret_prev.as_deref().map(String::as_str),
+            )
+            .is_err()
+        {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                "signed media url expired",
+                &[(HEADER_SERVER_TIME, current.to_string())],
+            );
+        }
+        Some(permit)
+    } else {
+        None
+    };
+
     // Lazily create (or fetch) this instance's isolated core server. Only
     // authenticated, gate-passing requests reach here, so instance
     // directories/pools cannot be created by unauthenticated traffic.
+    stages.begin("获取实例与缓存");
+    let guard = if let (Some(c), Some(hash)) = (&state.control, key.as_deref()) {
+        Some(c.cache.lock(hash).await)
+    } else {
+        None
+    };
     let handle = match state.instances.get_or_create(&instance).await {
         Ok(handle) => handle,
         Err(err) => {
@@ -500,19 +688,48 @@ async fn process_request(
         }
     };
 
-    let timeout = timeout_for_path(&dispatch_req.path, state.config.request_timeout_secs);
+    let timeout = timeout_for_path(
+        &dispatch_req.path,
+        state
+            .control
+            .as_ref()
+            .map_or(state.config.request_timeout_secs, |c| c.timeout()),
+    );
     let shutdown = state.shutdown.clone();
+    *outcome = Outcome::Dispatched;
+    stages.begin("核心处理");
 
-    tokio::select! {
+    let response = tokio::select! {
         biased;
         _ = shutdown.cancelled() => {
-            error_response(StatusCode::SERVICE_UNAVAILABLE, "server shutting down", &[])
+            admission_denied(Denial::ShuttingDown, outcome)
         }
         result = tokio::time::timeout(timeout, dispatch(&handle.server, &dispatch_req)) => {
             match result {
-                Ok(resp) => stream::into_axum_response(resp, shutdown.child_token()).await,
+                Ok(resp) => {
+                    stages.begin("构建响应");
+                    stream::into_axum_response(resp, shutdown.child_token()).await
+                },
                 Err(_) => error_response(StatusCode::GATEWAY_TIMEOUT, "request deadline exceeded", &[]),
             }
         }
+    };
+    let response = if dispatch_req.path.starts_with("/src/")
+        && dispatch_req.method != "HEAD"
+        && response.status().is_success()
+    {
+        let storage = state
+            .control
+            .as_ref()
+            .zip(key.as_ref())
+            .map(|(c, k)| (c.store.clone(), k.clone()));
+        stream::measure_media(response, state.metrics.clone(), storage)
+    } else {
+        response
+    };
+    if let Some(guard) = guard {
+        stream::hold(response, (guard, permit))
+    } else {
+        response
     }
 }

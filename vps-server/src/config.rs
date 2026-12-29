@@ -315,7 +315,7 @@ fn parse_positive_u32(name: &str, raw: Option<String>, default: u32) -> Result<u
     Ok(parsed)
 }
 
-fn parse_bool(name: &str, raw: Option<String>, default: bool) -> Result<bool, String> {
+pub(crate) fn parse_bool(name: &str, raw: Option<String>, default: bool) -> Result<bool, String> {
     let Some(val) = non_empty(raw) else {
         return Ok(default);
     };

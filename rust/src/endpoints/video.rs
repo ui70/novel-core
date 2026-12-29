@@ -23,6 +23,7 @@ use crate::endpoints::book::KLINK_EGDI;
 use crate::endpoints::util::{default_val, go_query_escape, int_default, user_agent_headers};
 use crate::endpoints::{Ctx, Params, Server};
 use crate::error::{ApiError, ApiResult};
+use crate::upstream::http::observer::{Exchange, Outcome as HttpOutcome, Service as HttpService};
 use crate::upstream::UpstreamRequest;
 
 /// The spade derivation constant table from video.go.
@@ -3402,20 +3403,25 @@ pub(crate) async fn stream_download_to_file_with_cap(
     cap_bytes: u64,
 ) -> Result<u64, String> {
     let client = streaming_client().ok_or_else(|| "streaming client unavailable".to_string())?;
+    let mut exchange = Exchange::start(|| HttpService::Video)?;
     let resp = client
         .get(url)
         .timeout(crate::upstream::budget::cap_timeout(VIDEO_DOWNLOAD_TIMEOUT))
         .header(reqwest::header::USER_AGENT, user_agent)
         .send()
         .await
+        .inspect_err(|e| exchange.network_error(e))
         .map_err(|e| format!("download video: {e}"))?;
+    exchange.status(resp.status().as_u16());
     // The whole-body path rejects anything but 200; keep that contract.
     if resp.status() != reqwest::StatusCode::OK {
+        exchange.complete();
         return Err(format!("download video: HTTP {}", resp.status()));
     }
     let content_length = resp.content_length();
     if let Some(len) = content_length {
         if len > cap_bytes {
+            exchange.finish(HttpOutcome::TooLarge);
             return Err(format!(
                 "download video: content-length {len} exceeds cap {cap_bytes}"
             ));
@@ -3423,38 +3429,49 @@ pub(crate) async fn stream_download_to_file_with_cap(
     }
     let file = tokio::fs::File::create(part_path)
         .await
+        .inspect_err(|_| exchange.finish(HttpOutcome::LocalIo))
         .map_err(|e| e.to_string())?;
     if content_length.is_some() {
-        return write_download_body(resp, file, cap_bytes).await;
+        return write_download_body(resp, file, cap_bytes, exchange).await;
     }
     // Coalesce small chunks before handing them to Tokio's blocking file pool.
     let buffered = tokio::io::BufWriter::with_capacity(256 * 1024, file);
-    write_download_body(resp, buffered, cap_bytes).await
+    write_download_body(resp, buffered, cap_bytes, exchange).await
 }
 
 async fn write_download_body(
     mut resp: reqwest::Response,
     mut file: impl tokio::io::AsyncWrite + Unpin,
     cap_bytes: u64,
+    mut exchange: Exchange,
 ) -> Result<u64, String> {
     let mut total: u64 = 0;
     loop {
         match resp.chunk().await {
             Ok(Some(bytes)) => {
-                total = total
-                    .checked_add(bytes.len() as u64)
-                    .ok_or_else(|| "download video: size overflow".to_string())?;
+                total = total.checked_add(bytes.len() as u64).ok_or_else(|| {
+                    exchange.finish(HttpOutcome::TooLarge);
+                    "download video: size overflow".to_string()
+                })?;
                 if total > cap_bytes {
+                    exchange.finish(HttpOutcome::TooLarge);
                     return Err(format!(
                         "download video: streamed {total} bytes exceeds cap {cap_bytes}"
                     ));
                 }
-                file.write_all(&bytes).await.map_err(|e| e.to_string())?;
+                file.write_all(&bytes)
+                    .await
+                    .inspect_err(|_| exchange.finish(HttpOutcome::LocalIo))
+                    .map_err(|e| e.to_string())?;
             }
             Ok(None) => break,
-            Err(e) => return Err(format!("download video: {e}")),
+            Err(e) => {
+                exchange.network_error(&e);
+                return Err(format!("download video: {e}"));
+            }
         }
     }
+    exchange.complete();
     file.flush().await.map_err(|e| e.to_string())?;
     Ok(total)
 }
@@ -3597,6 +3614,49 @@ async fn download_and_save(
 
 const MAX_VIDEO_CACHE_BYTES: i64 = 512 * 1024 * 1024;
 
+static EXTERNAL_CACHE_ROOTS: Mutex<Vec<Weak<PathBuf>>> = Mutex::new(Vec::new());
+
+/// The VPS worker owns eviction under `<instances>/<id>/src` while it holds
+/// this registration. Other servers and embedded clients retain the default.
+pub fn manage_instance_caches(instances: PathBuf) -> Arc<PathBuf> {
+    let root = Arc::new(instances);
+    let mut roots = EXTERNAL_CACHE_ROOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    roots.retain(|r| r.strong_count() > 0);
+    roots.push(Arc::downgrade(&root));
+    root
+}
+
+fn externally_managed(src_dir: &Path) -> bool {
+    let Some(root) = src_dir.parent().and_then(Path::parent) else {
+        return false;
+    };
+    EXTERNAL_CACHE_ROOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(Weak::upgrade)
+        .any(|r| r.as_path() == root)
+}
+
+#[test]
+fn external_eviction_is_scoped_to_the_live_worker() {
+    let root = PathBuf::from(format!("test-cache-{}", rand::random::<u64>()));
+    let src = root.join("instance").join("src");
+    let registration = manage_instance_caches(root);
+    assert!(externally_managed(&src));
+    assert!(!externally_managed(Path::new("another/instance/src")));
+    drop(registration);
+    assert!(!externally_managed(&src));
+}
+
+/// Finalization can outlive the HTTP request after cancellation. The
+/// external worker must acquire this same lock before removing a video.
+pub fn try_cache_entry_lock(path: &Path) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    cache_entry_lock(path).try_lock_owned().ok()
+}
+
 struct CacheEntry {
     path: PathBuf,
     size: u64,
@@ -3614,6 +3674,9 @@ static PRUNE_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mute
 /// never awaited. At most one pass runs at a time; a request that arrives
 /// while a pass is in flight is skipped (the next download schedules again).
 pub(crate) fn schedule_prune_src_cache(src_dir: &str, keep: PathBuf) {
+    if externally_managed(Path::new(src_dir)) {
+        return;
+    }
     schedule_prune_src_cache_with_budget(src_dir, keep, MAX_VIDEO_CACHE_BYTES);
 }
 

@@ -43,8 +43,9 @@ use fqapi_core::endpoints::{Ctx, Server};
 use fqapi_core::filter::FilterManager;
 use fqapi_core::sign::Manager;
 use fqapi_core::upstream::UpstreamClient;
+use serde_json::{json, Value};
 
-use crate::auth::{instance_dir_key, is_valid_instance_id};
+use crate::auth::{instance_dir_key, is_valid_instance_id, unix_now_secs};
 
 /// On-disk layout for one instance. Derived only from the hashed instance
 /// ID, never from client-controlled path segments.
@@ -93,15 +94,50 @@ impl InstanceHandle {
     }
 }
 
-struct RegistryInner {
-    entries: HashMap<String, Arc<InstanceHandle>>,
-    last_used: HashMap<String, u64>,
+#[derive(Clone)]
+struct RegistryEntry {
+    handle: Arc<InstanceHandle>,
     seq: u64,
+    last_seen: i64,
+    requests: u64,
+}
+
+struct RegistryInner {
+    entries: HashMap<String, RegistryEntry>,
+    max_instances: usize,
+    seq: u64,
+}
+
+impl RegistryInner {
+    fn trim(&mut self) -> Vec<Arc<InstanceHandle>> {
+        let count = self.entries.len().saturating_sub(self.max_instances);
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut candidates: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(key, e)| (e.seq, key.clone()))
+            .collect();
+        candidates.select_nth_unstable(count);
+        candidates
+            .into_iter()
+            .take(count)
+            .filter_map(|(_, key)| self.entries.remove(&key).map(|e| e.handle))
+            .collect()
+    }
+    fn touch(&mut self, instance: &str) -> Option<Arc<InstanceHandle>> {
+        let entry = self.entries.get_mut(instance)?;
+        self.seq += 1;
+        entry.seq = self.seq;
+        entry.last_seen = unix_now_secs();
+        entry.requests += 1;
+        Some(entry.handle.clone())
+    }
 }
 
 pub struct InstanceRegistry {
     data_dir: PathBuf,
-    max_instances: usize,
     core_cfg: Arc<Config>,
     /// Test hook: redirect registration/upstream traffic to a mock origin
     /// and use the non-strict pool constructor (no provisioned pool key).
@@ -121,13 +157,12 @@ impl InstanceRegistry {
     pub fn for_runtime(data_dir: PathBuf, max_instances: usize, core_cfg: Arc<Config>) -> Self {
         InstanceRegistry {
             data_dir,
-            max_instances: max_instances.max(1),
             core_cfg,
             mock_origin: None,
             use_runtime_pool: true,
             inner: Mutex::new(RegistryInner {
+                max_instances: max_instances.max(1),
                 entries: HashMap::new(),
-                last_used: HashMap::new(),
                 seq: 0,
             }),
             create_lock: tokio::sync::Mutex::new(()),
@@ -138,13 +173,12 @@ impl InstanceRegistry {
     pub fn for_test(data_dir: PathBuf, max_instances: usize, mock_origin: Option<String>) -> Self {
         InstanceRegistry {
             data_dir,
-            max_instances: max_instances.max(1),
             core_cfg: Arc::new(Config::default()),
             mock_origin,
             use_runtime_pool: false,
             inner: Mutex::new(RegistryInner {
+                max_instances: max_instances.max(1),
                 entries: HashMap::new(),
-                last_used: HashMap::new(),
                 seq: 0,
             }),
             create_lock: tokio::sync::Mutex::new(()),
@@ -155,6 +189,18 @@ impl InstanceRegistry {
         InstancePaths::for_instance(&self.data_dir, instance)
     }
 
+    pub(crate) async fn resize(&self, limit: usize) {
+        let _create_guard = self.create_lock.lock().await;
+        let evicted = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.max_instances = limit.max(1);
+            inner.trim()
+        };
+        for old in evicted {
+            old.retire().await;
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.inner
             .lock()
@@ -163,8 +209,25 @@ impl InstanceRegistry {
             .len()
     }
 
+    pub fn limit(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_instances
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub(crate) fn loaded_keys(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .keys()
+            .map(|instance| instance_dir_key(instance))
+            .collect()
     }
 
     pub fn contains(&self, instance: &str) -> bool {
@@ -175,10 +238,27 @@ impl InstanceRegistry {
             .contains_key(instance)
     }
 
-    fn touch(inner: &mut RegistryInner, instance: &str) {
-        inner.seq += 1;
-        let seq = inner.seq;
-        inner.last_used.insert(instance.to_string(), seq);
+    /// Copy the loaded entries without refreshing LRU order or creating
+    /// instances. Never hold the registry lock across a pool operation.
+    pub async fn snapshot(&self) -> Vec<Value> {
+        let mut entries: Vec<_> = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.entries.values().cloned().collect()
+        };
+        entries.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.seq));
+        let mut rows = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let status = entry.handle.pool.status().await;
+            rows.push(json!({
+                "key": instance_dir_key(&entry.handle.instance),
+                "last_seen": entry.last_seen,
+                "requests": entry.requests,
+                "devices": status["android_count"],
+                "min_devices": status["min_pool_size"],
+                "max_devices": status["max_pool_size"],
+            }));
+        }
+        rows
     }
 
     /// Returns the live handle for `instance`, lazily creating its
@@ -193,8 +273,7 @@ impl InstanceRegistry {
         // Fast path: existing instance.
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(handle) = inner.entries.get(instance).cloned() {
-                Self::touch(&mut inner, instance);
+            if let Some(handle) = inner.touch(instance) {
                 return Ok(handle);
             }
         }
@@ -204,8 +283,7 @@ impl InstanceRegistry {
         // Re-check: another request may have created it while we waited.
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(handle) = inner.entries.get(instance).cloned() {
-                Self::touch(&mut inner, instance);
+            if let Some(handle) = inner.touch(instance) {
                 return Ok(handle);
             }
         }
@@ -214,33 +292,24 @@ impl InstanceRegistry {
 
         let evicted = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.entries.insert(instance.to_string(), handle.clone());
-            Self::touch(&mut inner, instance);
-            let mut evicted = Vec::new();
-            while inner.entries.len() > self.max_instances {
-                // Least-recently-used entry other than the one just created
-                // (which is most-recent by construction; the explicit
-                // exclusion keeps max_instances == 1 correct too).
-                let victim = inner
-                    .last_used
-                    .iter()
-                    .filter(|(id, _)| id.as_str() != instance)
-                    .min_by_key(|(_, seq)| *seq)
-                    .map(|(id, _)| id.clone());
-                let Some(victim) = victim else { break };
-                inner.last_used.remove(&victim);
-                if let Some(old) = inner.entries.remove(&victim) {
-                    evicted.push(old);
-                }
-            }
-            evicted
+            inner.seq += 1;
+            let seq = inner.seq;
+            inner.entries.insert(
+                instance.to_string(),
+                RegistryEntry {
+                    handle: handle.clone(),
+                    seq,
+                    last_seen: unix_now_secs(),
+                    requests: 1,
+                },
+            );
+            inner.trim()
         };
 
         for old in evicted {
             log::info!(
-                "evicting least-recently-used instance {} (registry cap {})",
-                instance_dir_key(&old.instance),
-                self.max_instances
+                "evicting least-recently-used instance {}",
+                instance_dir_key(&old.instance)
             );
             old.retire().await;
         }
@@ -304,8 +373,11 @@ impl InstanceRegistry {
     pub async fn retire_all(&self) {
         let handles: Vec<Arc<InstanceHandle>> = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.last_used.clear();
-            inner.entries.drain().map(|(_, h)| h).collect()
+            inner
+                .entries
+                .drain()
+                .map(|(_, entry)| entry.handle)
+                .collect()
         };
         for handle in handles {
             handle.retire().await;
@@ -406,6 +478,11 @@ mod tests {
         let b = registry.get_or_create(INST_B).await.unwrap();
         // Touch A so B becomes least-recently-used.
         let _ = registry.get_or_create(INST_A).await.unwrap();
+        let rows = registry.snapshot().await;
+        assert_eq!(rows[0]["key"], instance_dir_key(INST_A));
+        assert_eq!(rows[0]["requests"], 2);
+        assert_eq!(rows[1]["key"], instance_dir_key(INST_B));
+        assert_eq!(rows[1]["requests"], 1);
         let c = registry.get_or_create(INST_C).await.unwrap();
 
         assert_eq!(registry.len(), 2);

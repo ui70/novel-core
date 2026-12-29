@@ -4,11 +4,13 @@
 //! decompresses when the transport itself asked for gzip (or when the body
 //! carries the gzip magic), and some endpoints set `Accept-Encoding` by hand.
 //! Redirect policy and business-error handling therefore stay identical too.
-//! The only addition is an in-scope observation hook: while a playback trace
+//! In addition to optional task-scoped transport metrics, while a playback trace
 //! scope is active the redirect decision, the response shape and the inflate
 //! result are logged as lengths, booleans and enums. Outside the scope nothing
 //! is recorded, and the redirect decision itself keeps the default
 //! `Policy::limited(10)` semantics.
+
+pub mod observer;
 
 use std::io::{Cursor, Read};
 use std::ops::ControlFlow;
@@ -141,6 +143,8 @@ impl RawResponse {
 
 #[derive(Debug, Clone)]
 pub enum TransportError {
+    /// Refused by the current request's policy before reaching the network.
+    CircuitOpen(&'static str),
     /// Connection-level failure (Go: `http.Client.Do` error).
     Network(String),
     /// A *local* size limit was hit (caller cap, gunzip cap). This is not a
@@ -296,9 +300,11 @@ impl HttpTransport {
             builder = builder.body(b);
         }
 
+        let mut exchange = observer::Exchange::http(url).map_err(TransportError::CircuitOpen)?;
         let resp = match builder.send().await {
             Ok(resp) => resp,
             Err(e) => {
+                exchange.network_error(&e);
                 let mut metrics = HttpTraceMetrics::new(send_error_class(&e), request_body_len);
                 metrics.head = started.map(|s| s.elapsed());
                 log_http_trace(&trace, metrics);
@@ -307,6 +313,7 @@ impl HttpTransport {
         };
         let head = started.map(|s| s.elapsed());
         let status = resp.status().as_u16();
+        exchange.status(status);
         let http_version = resp.version();
         // The final URL after any followed redirect, compared only to the one
         // we asked for: the boolean is kept, the values are not.
@@ -340,6 +347,7 @@ impl HttpTransport {
             let chunk = match chunk {
                 Ok(chunk) => chunk,
                 Err(e) => {
+                    exchange.network_error(&e);
                     let mut metrics = HttpTraceMetrics::new("body_stream", request_body_len)
                         .with_response(response);
                     metrics.head = head;
@@ -352,6 +360,7 @@ impl HttpTransport {
             };
             if let Some(limit) = body_limit {
                 if chunk.len() > limit.saturating_sub(raw.len()) {
+                    exchange.finish(observer::Outcome::TooLarge);
                     let mut metrics = HttpTraceMetrics::new("body_too_large", request_body_len)
                         .with_response(response);
                     metrics.head = head;
@@ -370,6 +379,7 @@ impl HttpTransport {
             raw.extend_from_slice(&chunk);
         }
         let body_elapsed = body_started.map(|s| s.elapsed());
+        exchange.complete();
 
         let gzip_header = headers.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("content-encoding") && v.eq_ignore_ascii_case("gzip")
@@ -650,9 +660,8 @@ pub fn account_transport() -> Result<Arc<HttpTransport>, String> {
 
 /// reqwest is built with `rustls-no-provider` so exactly one TLS backend is
 /// linked; that means the process-wide crypto provider has to be installed
-/// before any client is constructed. Installing it here keeps the requirement
-/// with the only code that needs it.
-fn ensure_crypto_provider() {
+/// before any client is constructed, including optional VPS alerts.
+pub fn ensure_crypto_provider() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {

@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -240,22 +241,34 @@ struct ReplayCacheInner {
 /// Bounded replay cache that fails closed when full rather than evicting
 /// unexpired nonces.
 pub struct ReplayCache {
-    capacity: usize,
+    capacity: AtomicUsize,
     inner: Mutex<ReplayCacheInner>,
 }
 
 impl ReplayCache {
     pub fn for_config(global_rps: u32, skew_secs: u64) -> Self {
+        Self::with_capacity(Self::required_capacity(global_rps, skew_secs))
+    }
+
+    fn required_capacity(global_rps: u32, skew_secs: u64) -> usize {
         let computed = (global_rps as usize)
             .saturating_mul(2)
             .saturating_mul(skew_secs as usize);
-        Self::with_capacity(MIN_REPLAY_CACHE_CAPACITY.max(computed))
+        MIN_REPLAY_CACHE_CAPACITY.max(computed)
+    }
+
+    // Keep unexpired nonces across live rate changes. Never reset replay state.
+    pub(crate) fn resize(&self, global_rps: u32, skew_secs: u64) {
+        self.capacity.store(
+            Self::required_capacity(global_rps, skew_secs),
+            Ordering::Relaxed,
+        );
     }
 
     pub fn with_capacity(capacity: usize) -> Self {
         let cap = capacity.max(1);
         ReplayCache {
-            capacity: cap,
+            capacity: AtomicUsize::new(cap),
             inner: Mutex::new(ReplayCacheInner {
                 entries: HashMap::new(),
                 expiry_heap: BinaryHeap::new(),
@@ -264,7 +277,7 @@ impl ReplayCache {
     }
 
     pub fn capacity(&self) -> usize {
-        self.capacity
+        self.capacity.load(Ordering::Relaxed)
     }
 
     /// Checks whether `nonce` is already present and inserts it if not.
@@ -303,7 +316,7 @@ impl ReplayCache {
             return Err(ReplayError::Replayed);
         }
 
-        if inner.entries.len() >= self.capacity {
+        if inner.entries.len() >= self.capacity() {
             return Err(ReplayError::CacheFull);
         }
 

@@ -10,11 +10,62 @@ use ctr::Ctr128BE;
 use fqapi_core::dispatch::{Response as DispatchResponse, ResponseBody};
 use fqapi_core::endpoints::video::CencIndex;
 use futures::StreamExt;
+use http_body_util::BodyExt;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 
+use crate::metrics::Metrics;
+
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Keep a lease through streaming and client cancellation, not just response creation.
+pub(crate) fn hold<T: Send + 'static>(response: AxumResponse, guard: T) -> AxumResponse {
+    response.map(|body| {
+        Body::new(body.map_frame(move |frame| {
+            let _lease = &guard;
+            frame
+        }))
+    })
+}
+
+/// Outbound business payloads include JSON and error responses. Record
+/// bytes as they are pulled, even if the stream is later cancelled.
+pub(crate) fn measure_traffic(
+    response: AxumResponse,
+    store: Arc<crate::store::Store>,
+    key: Option<String>,
+    route: &'static str,
+) -> AxumResponse {
+    response.map(|body| {
+        Body::new(body.map_frame(move |frame| {
+            if let Some(data) = frame.data_ref().filter(|data| !data.is_empty()) {
+                store.traffic_add(key.as_deref(), route, data.len() as u64);
+            }
+            frame
+        }))
+    })
+}
+
+/// Count only data frames pulled by HTTP, never the declared size of a
+/// download the client may abandon. Forward the original frames unchanged.
+pub(crate) fn measure_media(
+    response: AxumResponse,
+    metrics: Arc<Metrics>,
+    storage: Option<(Arc<crate::store::Store>, String)>,
+) -> AxumResponse {
+    response.map(|body| {
+        Body::new(body.map_frame(move |frame| {
+            if let Some(data) = frame.data_ref() {
+                metrics.add_media_bytes(data.len());
+                if let Some((store, key)) = &storage {
+                    store.media(key, data.len() as u64);
+                }
+            }
+            frame
+        }))
+    })
+}
 
 /// Exact 128-bit big-endian counter addition matching `fqapi_core`'s CENC
 /// implementation (`rust/src/cenc.rs`).

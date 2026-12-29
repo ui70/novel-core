@@ -270,6 +270,8 @@ impl UpstreamClient {
             )
             .await
             .map_err(|e| match e {
+                // This local refusal must not enter the transient retry loop.
+                TransportError::CircuitOpen(message) => ClientError::Other(message.to_owned()),
                 // A connection reset or read timeout says nothing about the
                 // device: retry it on the same identity instead of retiring a
                 // pooled device over a network hiccup.
