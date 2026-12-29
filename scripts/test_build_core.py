@@ -1277,6 +1277,17 @@ class WorkflowContractTests(unittest.TestCase):
                         upload = self.required_upload(steps, f"source/dist/{target}/*", f"core-{target}")
                         self.assertLess(steps.index(build), steps.index(upload))
 
+    def test_macos_guest_sets_native_sdk_and_per_architecture_deployment_targets(self):
+        lines = [line.strip() for line in self.guest.splitlines()]
+        macos = lines.index("macos)")
+        loop = lines.index('for platform in "${targets[@]}"; do')
+        build = lines.index('python3 scripts/build_core.py build --platform "$platform"')
+        self.assertIn('SDKROOT=$(xcrun --sdk macosx --show-sdk-path)', lines[macos:loop])
+        self.assertIn("export SDKROOT", lines[macos:loop])
+        self.assertIn('export CFLAGS="-isysroot $SDKROOT"', lines[macos:loop])
+        for arch, minimum in (("arm64", "11.0"), ("x86_64", "10.12")):
+            self.assertIn(f"macos-{arch}) export MACOSX_DEPLOYMENT_TARGET={minimum} ;;", lines[loop:build])
+
     def test_idroid_runs_pinned_xcode_and_static_checks_offline(self):
         self.assertEqual(self.idroid["runs"]["using"], "composite")
         steps = self.idroid["runs"]["steps"]

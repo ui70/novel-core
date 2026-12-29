@@ -24,6 +24,10 @@ case "$1" in
     ;;
   macos)
     xcrun --sdk macosx --show-sdk-version
+    # Guest cc does not infer a macOS sysroot for native dependencies such as ring.
+    SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+    export SDKROOT
+    export CFLAGS="-isysroot $SDKROOT"
     targets=(macos-arm64 macos-x86_64)
     ;;
   *) echo "Unknown platform: $1" >&2; exit 1 ;;
@@ -31,6 +35,11 @@ esac
 
 for platform in "${targets[@]}"; do
   echo "Building $platform"
+  # Match the two +224 release deployment targets independently of the guest OS.
+  case "$platform" in
+    macos-arm64) export MACOSX_DEPLOYMENT_TARGET=11.0 ;;
+    macos-x86_64) export MACOSX_DEPLOYMENT_TARGET=10.12 ;;
+  esac
   start=$(date +%s)
   python3 scripts/build_core.py build --platform "$platform"
   compiled=$(date +%s)
