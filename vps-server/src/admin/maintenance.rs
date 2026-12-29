@@ -85,7 +85,7 @@ pub(super) async fn export(
         .into_response()
 }
 
-fn check(name: &str, status: &str, detail: &str) -> Value {
+pub(super) fn check(name: &str, status: &str, detail: &str) -> Value {
     json!({"name":name,"status":status,"detail":detail})
 }
 
@@ -158,6 +158,12 @@ fn disk_checks(cfg: &crate::config::ServerConfig, threshold: u64) -> Vec<Value> 
             "无法读取或解析核心配置，请在重启前检查文件",
         ),
     };
+    let mut checks = vec![startup];
+    checks.extend(storage_checks(root, threshold));
+    checks
+}
+
+pub(super) fn storage_checks(root: &std::path::Path, threshold: u64) -> Vec<Value> {
     let storage = match fs2::available_space(root) {
         Ok(bytes) => {
             let mib = bytes / 1024 / 1024;
@@ -186,7 +192,7 @@ fn disk_checks(cfg: &crate::config::ServerConfig, threshold: u64) -> Vec<Value> 
     } else {
         check("数据目录", "error", "请检查数据目录权限和磁盘空间")
     };
-    vec![startup, storage, directory]
+    vec![storage, directory]
 }
 
 fn upstream_check(rows: &Value, now: i64) -> Value {

@@ -1,5 +1,5 @@
 //! The automatic schedule and the manual cooldown survive process restarts.
-use super::{availability, write_audit, Flush, Store};
+use super::{availability, pools, write_audit, Flush, Store};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -253,7 +253,7 @@ fn render(db: &Connection, day: i64) -> rusqlite::Result<String> {
          维护 {} 秒 · 未观测 {} 秒\n\
          峰值 CPU {cpu} · 内存 {memory} · 磁盘 {disk}\n\
          新增告警 {alerts} · 服务启动 {starts} 次\n\
-         备份 {} · 校验 {}",
+         备份 {} · 校验 {}\n{}",
         &date[..10],
         bytes as f64 / 1_048_576.0,
         percentage(avail["percent"].as_f64()),
@@ -262,6 +262,7 @@ fn render(db: &Connection, day: i64) -> rusqlite::Result<String> {
         avail["unobserved_secs"],
         jobs("backup")?,
         jobs("verify")?,
+        pools::daily_summary(db, day)?,
     ))
 }
 
@@ -276,6 +277,7 @@ mod tests {
         let empty = render(&db, DAY).unwrap();
         assert!(empty.contains("可用率 无采样"));
         assert!(empty.contains("备份 无完成记录"));
+        assert!(empty.contains("设备池 无采样"));
         assert!(empty.contains("未观测 86400 秒"));
         db.execute_batch(
             "INSERT INTO hourly VALUES

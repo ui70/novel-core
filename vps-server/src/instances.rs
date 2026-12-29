@@ -33,7 +33,7 @@
 //! `rate_limit.rs` and outlive eviction briefly (idle TTL), so eviction
 //! cannot be used to reset a bucket.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -104,11 +104,38 @@ struct RegistryEntry {
 
 struct RegistryInner {
     entries: HashMap<String, RegistryEntry>,
+    changes: VecDeque<PoolChange>,
     max_instances: usize,
     seq: u64,
 }
 
+pub(crate) struct PoolChange {
+    pub key: String,
+    pub kind: &'static str,
+    pub time: i64,
+}
+
+pub(crate) struct PoolReading {
+    pub key: String,
+    pub last_seen: i64,
+    pub count: usize,
+    pub encrypted: bool,
+    pub telemetry: fqapi_core::device::PoolTelemetry,
+}
+
 impl RegistryInner {
+    // Preserve short-lived pools between samples without retaining handles.
+    fn changed(&mut self, instance: &str, kind: &'static str) {
+        if self.changes.len() == 1024 {
+            self.changes.pop_front();
+        }
+        self.changes.push_back(PoolChange {
+            key: instance_dir_key(instance),
+            kind,
+            time: unix_now_secs(),
+        });
+    }
+
     fn trim(&mut self) -> Vec<Arc<InstanceHandle>> {
         let count = self.entries.len().saturating_sub(self.max_instances);
         if count == 0 {
@@ -123,7 +150,11 @@ impl RegistryInner {
         candidates
             .into_iter()
             .take(count)
-            .filter_map(|(_, key)| self.entries.remove(&key).map(|e| e.handle))
+            .filter_map(|(_, key)| {
+                let entry = self.entries.remove(&key)?;
+                self.changed(&key, "unloaded");
+                Some(entry.handle)
+            })
             .collect()
     }
     fn touch(&mut self, instance: &str) -> Option<Arc<InstanceHandle>> {
@@ -163,6 +194,7 @@ impl InstanceRegistry {
             inner: Mutex::new(RegistryInner {
                 max_instances: max_instances.max(1),
                 entries: HashMap::new(),
+                changes: VecDeque::new(),
                 seq: 0,
             }),
             create_lock: tokio::sync::Mutex::new(()),
@@ -179,6 +211,7 @@ impl InstanceRegistry {
             inner: Mutex::new(RegistryInner {
                 max_instances: max_instances.max(1),
                 entries: HashMap::new(),
+                changes: VecDeque::new(),
                 seq: 0,
             }),
             create_lock: tokio::sync::Mutex::new(()),
@@ -238,6 +271,26 @@ impl InstanceRegistry {
             .contains_key(instance)
     }
 
+    pub(crate) async fn sample_pools(&self) -> (VecDeque<PoolChange>, Vec<PoolReading>) {
+        let (changes, entries) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let entries = inner.entries.values().cloned().collect::<Vec<_>>();
+            (std::mem::take(&mut inner.changes), entries)
+        };
+        let mut readings = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let pool = &entry.handle.pool;
+            readings.push(PoolReading {
+                key: instance_dir_key(&entry.handle.instance),
+                last_seen: entry.last_seen,
+                count: pool.count().await,
+                encrypted: pool.requires_encrypted_storage(),
+                telemetry: pool.telemetry(),
+            });
+        }
+        (changes, readings)
+    }
+
     /// Copy the loaded entries without refreshing LRU order or creating
     /// instances. Never hold the registry lock across a pool operation.
     pub async fn snapshot(&self) -> Vec<Value> {
@@ -288,12 +341,18 @@ impl InstanceRegistry {
             }
         }
 
-        let handle = Arc::new(self.create_instance(instance).await?);
+        let handle = Arc::new(self.create_instance(instance).await.inspect_err(|_| {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .changed(instance, "load_failed");
+        })?);
 
         let evicted = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.seq += 1;
             let seq = inner.seq;
+            inner.changed(instance, "loaded");
             inner.entries.insert(
                 instance.to_string(),
                 RegistryEntry {

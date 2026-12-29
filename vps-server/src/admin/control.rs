@@ -103,6 +103,7 @@ pub struct Control {
     pub(super) errors: ErrorWindow,
     pub(super) backups: Backups,
     pub(super) jobs: super::jobs::Jobs,
+    pub(super) pools: RwLock<super::pools::Snapshot>,
 }
 
 pub(crate) struct InFlight(Arc<AtomicUsize>);
@@ -154,6 +155,7 @@ impl Control {
             errors: ErrorWindow::default(),
             backups,
             jobs: Default::default(),
+            pools: Default::default(),
         });
         control.apply_version(app, settings, version).await;
         Ok(control)
@@ -270,6 +272,7 @@ impl Control {
                 let mut ticks = tokio::time::interval(Duration::from_secs(5));
                 ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut warnings = super::alerts::Warnings::default();
+                let mut pools = super::pools::Sampler::default();
                 loop {
                     tokio::select! { biased; _=shutdown.cancelled()=>break,_=ticks.tick()=>{} }
                     let flush = control.store.flush().await;
@@ -304,6 +307,7 @@ impl Control {
                         }
                     }
                     control.observe(&app, false).await;
+                    pools.sample(&app, &control).await;
                     warnings.check(&control).await;
                 }
             };

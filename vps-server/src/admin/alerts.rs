@@ -130,7 +130,8 @@ struct Condition {
     reading: Reading,
 }
 
-fn conditions(c: &Control, now: i64, cfg: &super::control::Settings) -> [Condition; 7] {
+const RULES: usize = 12;
+fn conditions(c: &Control, now: i64, cfg: &super::control::Settings) -> [Condition; RULES] {
     let t = &cfg.alerts;
     let sample = c.system.read().unwrap_or_else(|e| e.into_inner());
     let low = sample["disk_free"]
@@ -148,6 +149,8 @@ fn conditions(c: &Control, now: i64, cfg: &super::control::Settings) -> [Conditi
             u128::from(used) * 100 >= u128::from(total) * u128::from(t.memory_percent)
         });
     let errors = c.errors.count(now) >= u64::from(t.error_count);
+    let pool = c.pools.read().unwrap_or_else(|e| e.into_inner()).alarms;
+    let pool_reading = |i: usize| Reading::new(true, pool.map(|flags| flags[i]));
     [
         Condition {
             kind: "磁盘空间",
@@ -191,14 +194,43 @@ fn conditions(c: &Control, now: i64, cfg: &super::control::Settings) -> [Conditi
             resolved: "Novel Core 已解除过载保护",
             reading: Reading::new(true, Some(c.admission.overloaded())),
         },
+        Condition {
+            kind: "设备池为空",
+            firing: "Novel Core 活跃实例的设备池已连续为空至少 1 分钟",
+            resolved: "Novel Core 当前无活跃实例持续空池",
+            reading: pool_reading(0),
+        },
+        Condition {
+            kind: "设备池容量",
+            firing: "Novel Core 活跃实例的设备池容量持续低于下限至少 3 分钟",
+            resolved: "Novel Core 当前无活跃实例持续处于设备池容量偏低状态",
+            reading: pool_reading(1),
+        },
+        Condition {
+            kind: "设备池保存",
+            firing: "Novel Core 设备池保存失败超过 30 秒，请检查磁盘与权限",
+            resolved: "Novel Core 已加载设备池中无持续保存失败",
+            reading: pool_reading(2),
+        },
+        Condition {
+            kind: "设备池加载",
+            firing: "Novel Core 实例初始化或设备池文件加载异常，请查看设备池诊断",
+            resolved: "Novel Core 当前无已知设备池加载异常",
+            reading: pool_reading(3),
+        },
+        Condition {
+            kind: "多池异常",
+            firing: "Novel Core 至少 3 个设备池同时异常，请检查本机运行状态",
+            resolved: "Novel Core 异常设备池已降至 3 个以下",
+            reading: pool_reading(4),
+        },
     ]
 }
 
 fn severity(kind: &str) -> &'static str {
     match kind {
-        "磁盘空间" | "数据库写入" | "服务错误" | "备份校验" | "过载保护" => {
-            "critical"
-        }
+        "磁盘空间" | "数据库写入" | "服务错误" | "备份校验" | "过载保护" | "设备池为空"
+        | "设备池保存" | "设备池加载" | "多池异常" => "critical",
         _ => "warning",
     }
 }
@@ -345,7 +377,7 @@ impl Episode {
 
 #[derive(Default)]
 pub(super) struct Warnings {
-    slots: [Episode; 7],
+    slots: [Episode; RULES],
     initialized: bool,
     warmup: Option<Instant>,
 }

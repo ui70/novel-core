@@ -27,7 +27,7 @@ const nav = [
   { id: 'overview', name: '运行概览', icon: LayoutDashboard, keywords: '首页 卡片 趋势 安装面板' },
   { id: 'monitor', name: '监控看板', icon: Activity, keywords: '请求 流量 延迟 上游 资源 可用率 趋势' },
   { id: 'instances', name: '实例管理', icon: Layers, keywords: '访问策略 限流 封禁 备注' },
-  { id: 'devices', name: '设备池监控', icon: Smartphone, keywords: '设备状态' },
+  { id: 'devices', name: '设备池', icon: Smartphone, keywords: '设备池监控 设备状态 健康 容量 补充 趋势 事件日志 诊断' },
   { id: 'requests', name: '请求统计', icon: ChartNoAxesCombined, keywords: '历史对比 接口性能 上游调用 熔断器 错误分析 流量 资源排行' },
   { id: 'cache', name: '缓存管理', icon: HardDrive, keywords: '媒体 清理 磁盘空间' },
   { id: 'system', name: '系统监控', icon: Monitor, keywords: 'CPU 内存 磁盘 网络' },

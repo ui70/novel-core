@@ -7,6 +7,9 @@
 pub mod crypto;
 pub mod pool_crypto;
 pub mod register;
+mod telemetry;
+
+pub use telemetry::PoolTelemetry;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -46,6 +49,7 @@ static POOL_INSTANCES: AtomicU64 = AtomicU64::new(0);
 struct CommitGate {
     lock: Mutex<()>,
     retired: AtomicBool,
+    telemetry: telemetry::Counters,
     /// Per-instance counter for temp file names. Two pools in the same process
     /// share a runtime directory, so a fixed `<file>.tmp` would let one
     /// instance's temp file be renamed by the other.
@@ -54,10 +58,11 @@ struct CommitGate {
 }
 
 impl CommitGate {
-    fn new() -> Self {
+    fn new(load_warning: bool) -> Self {
         CommitGate {
             lock: Mutex::new(()),
             retired: AtomicBool::new(false),
+            telemetry: telemetry::Counters::new(load_warning),
             instance: POOL_INSTANCES.fetch_add(1, Ordering::SeqCst),
             tmp_seq: AtomicU64::new(0),
         }
@@ -111,14 +116,19 @@ impl CommitGate {
         ));
         if let Err(e) = tokio::fs::write(&tmp, data).await {
             let _ = tokio::fs::remove_file(&tmp).await;
+            self.telemetry.save_failed();
             return Err(e.to_string());
         }
         // The lock is still held, so a concurrent `retire()` is blocked here
         // rather than setting the flag between the check and the rename.
         match tokio::fs::rename(&tmp, file).await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.telemetry.saved();
+                Ok(())
+            }
             Err(e) => {
                 let _ = tokio::fs::remove_file(&tmp).await;
+                self.telemetry.save_failed();
                 Err(e.to_string())
             }
         }
@@ -279,8 +289,10 @@ impl DevicePool {
             None
         };
         let mut devices = Vec::new();
+        let read = tokio::fs::read(&file).await;
+        let mut load_warning = matches!(&read, Err(e) if e.kind() != std::io::ErrorKind::NotFound);
         if strict {
-            match tokio::fs::read(&file).await {
+            match read {
                 Ok(data) => {
                     let plain = if pool_crypto::pool_file_is_encrypted(&data) {
                         pool_crypto::decrypt_pool_file_with_key(
@@ -297,7 +309,7 @@ impl DevicePool {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e.to_string()),
             }
-        } else if let Ok(data) = tokio::fs::read(&file).await {
+        } else if let Ok(data) = read {
             if pool_crypto::pool_file_is_encrypted(&data) {
                 // P1-2: encrypted pool file. Decrypt with the provisioned
                 // key; an undecryptable file (wrong key, tampering) is
@@ -313,6 +325,7 @@ impl DevicePool {
                             devices = pf.android;
                         }
                         Err(e) => {
+                            load_warning = true;
                             Self::backup_corrupt_file(
                                 &file,
                                 &format!("decrypted pool JSON invalid: {e}"),
@@ -321,6 +334,7 @@ impl DevicePool {
                         }
                     },
                     Err(e) => {
+                        load_warning = true;
                         if pool_crypto::pool_key().is_some() {
                             Self::backup_corrupt_file(
                                 &file,
@@ -343,6 +357,7 @@ impl DevicePool {
                         devices = pf.android;
                     }
                     Err(e) => {
+                        load_warning = true;
                         // P2-14: a corrupt pool file (torn write,
                         // truncation, garbage) must never be silently
                         // discarded. Back it up next to the original with
@@ -399,7 +414,7 @@ impl DevicePool {
             },
             register_lock: Mutex::new(()),
             maintenance_lock: Arc::new(Mutex::new(())),
-            commit: Arc::new(CommitGate::new()),
+            commit: Arc::new(CommitGate::new(load_warning)),
         }))
     }
 
@@ -420,7 +435,9 @@ impl DevicePool {
                 .find(|device| device.device_id != device_id && !device.secret_key.is_empty())
                 .cloned()
         };
-        picked.ok_or_else(|| format!("no alternate device besides {device_id}"))
+        picked
+            .inspect(|_| self.commit.telemetry.used())
+            .ok_or_else(|| format!("no alternate device besides {device_id}"))
     }
 
     /// Least-recently-used device, refilling the pool when needed.
@@ -431,6 +448,13 @@ impl DevicePool {
     /// pacing delay, so a request must not queue behind it while a usable
     /// device exists.
     pub async fn get(self: &Arc<Self>) -> Result<Device, String> {
+        self.pick()
+            .await
+            .inspect(|_| self.commit.telemetry.used())
+            .inspect_err(|_| self.commit.telemetry.error())
+    }
+
+    async fn pick(self: &Arc<Self>) -> Result<Device, String> {
         let (empty, below_min) = {
             let s = self.state.lock().await;
             (s.devices.is_empty(), s.devices.len() < MIN_POOL_SIZE)
@@ -503,6 +527,7 @@ impl DevicePool {
                         }
                     };
                     self.state.lock().await.devices.push(new_dev.clone());
+                    self.commit.telemetry.removed();
                     self.save()
                         .await
                         .map_err(|error| format!("persist re-registered device: {error}"))?;
@@ -572,14 +597,19 @@ impl DevicePool {
                 if flush_usage {
                     let _ = self.save().await;
                 }
+                self.commit.telemetry.used();
                 Ok(d)
             }
-            None => Err(format!("device {device_id} not found in pool")),
+            None => {
+                self.commit.telemetry.error();
+                Err(format!("device {device_id} not found in pool"))
+            }
         }
     }
 
     /// Registers a fresh device and swaps it in for a failed one.
     pub async fn replace_failed(&self, device_id: &str) -> Result<Device, String> {
+        self.commit.telemetry.error();
         let _maintenance = self.maintenance_lock.lock().await;
         const MAX_ATTEMPTS: usize = 5;
         for attempt in 1..=MAX_ATTEMPTS {
@@ -622,6 +652,9 @@ impl DevicePool {
                             "replace device {device_id}: failed to persist replacement: {error}"
                         ));
                     }
+                    if previous.is_some() {
+                        self.commit.telemetry.removed();
+                    }
                     return Ok(nd);
                 }
                 Err(RegistrationError::CircuitOpen(reason)) => return Err(reason.to_owned()),
@@ -657,6 +690,7 @@ impl DevicePool {
         if !removed {
             return false;
         }
+        self.commit.telemetry.removed();
         if let Err(error) = self.save().await {
             log::warn!("quarantine device: failed to persist pool: {error}");
         }
@@ -677,6 +711,16 @@ impl DevicePool {
 
     pub fn is_retired(&self) -> bool {
         self.commit.is_retired()
+    }
+
+    /// Samples pool activity without waiting for pool maintenance or disk I/O.
+    pub fn telemetry(&self) -> PoolTelemetry {
+        self.commit.telemetry.snapshot()
+    }
+
+    /// Runtime policy only. This does not inspect files or key material.
+    pub fn requires_encrypted_storage(&self) -> bool {
+        self.strict_key.is_some()
     }
 
     /// Reports pool counts for the device_pool admin view and /health.
@@ -713,6 +757,10 @@ impl DevicePool {
     // Both manual and automatic refills must stop on a local refusal, while
     // preserving any devices already added for the caller to persist.
     async fn register_batch(&self, count: usize) -> Option<String> {
+        if count == 0 {
+            return None;
+        }
+        let mut refill = self.commit.telemetry.start_refill();
         let mut last_err = None;
         for _ in 0..count {
             match self.register_one().await {
@@ -730,6 +778,7 @@ impl DevicePool {
                 Err(RegistrationError::Failed(e)) => last_err = Some(e),
             }
         }
+        refill.success = last_err.is_none();
         last_err
     }
 
@@ -806,19 +855,7 @@ impl DevicePool {
                 .is_none_or(|at| at.elapsed() >= USAGE_SAVE_INTERVAL)
     }
 
-    /// Atomic write (temp file + rename), guarded by a version snapshot so an
-    /// in-flight registration cannot clobber newer state.
-    ///
-    /// Only in-memory work happens in the calling future: the snapshot is taken
-    /// here and the file commit is handed to a dedicated task. Dropping this
-    /// future - a cancelled request, an aborted dispatch - therefore detaches
-    /// the commit instead of releasing a lock while `tokio::fs` still has a
-    /// blocking write and rename queued. `retire()` synchronizes with that task
-    /// through the same gate lock.
-    async fn save(&self) -> Result<(), String> {
-        if self.is_retired() {
-            return Ok(());
-        }
+    async fn prepare_save(&self) -> Result<(u64, Vec<u8>, bool), String> {
         if let Some(key) = &self.strict_key {
             if pool_crypto::pool_key().as_ref() != Some(&**key) {
                 return Err("Linux device pool key changed; refusing save".into());
@@ -867,6 +904,19 @@ impl DevicePool {
             (json, true)
         };
 
+        Ok((version, data, plaintext_without_key))
+    }
+
+    /// The detached task records the result under the commit gate even if the
+    /// caller cancels. Stale or retired snapshots do not register as writes.
+    async fn save(&self) -> Result<(), String> {
+        if self.is_retired() {
+            return Ok(());
+        }
+        let (version, data, plaintext_without_key) = self
+            .prepare_save()
+            .await
+            .inspect_err(|_| self.commit.telemetry.save_failed())?;
         let gate = Arc::clone(&self.commit);
         let state = Arc::clone(&self.state);
         let file = self.file.clone();
@@ -879,7 +929,10 @@ impl DevicePool {
             // The commit task is never aborted, but a panic or a cancelled
             // handle must not be reported as a successful save.
             Err(join) if join.is_cancelled() => Ok(()),
-            Err(join) => Err(join.to_string()),
+            Err(join) => {
+                self.commit.telemetry.save_failed();
+                Err(join.to_string())
+            }
         }
     }
 }

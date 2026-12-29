@@ -10,6 +10,7 @@ mod host;
 mod jobs;
 mod maintenance;
 mod operations;
+mod pools;
 mod recovery;
 mod reports;
 mod stability;
@@ -122,6 +123,10 @@ pub fn router(app: AppState, config: AdminConfig) -> Result<Router, String> {
         .route("/api/availability", get(stability::availability))
         .route("/api/rankings", get(stability::rankings))
         .route("/api/resources", get(host::history))
+        .route("/api/pools", get(pools::list))
+        .route("/api/pools/history", get(pools::history))
+        .route("/api/pools/events", get(pools::events))
+        .route("/api/pools/diagnostics", post(pools::diagnostics))
         .route("/api/jobs", get(jobs::history))
         .route("/api/jobs/run", post(jobs::run))
         .route("/api/diagnostics/report", post(maintenance::report))
