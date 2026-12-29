@@ -247,6 +247,108 @@ async fn muted_firing_survives_restart_without_consuming_cooldown() {
 }
 
 #[tokio::test]
+async fn enabling_telegram_sends_open_incident_once_and_remembers_success() {
+    let mock = Mock::start(&[200, 200]).await;
+    let state = app();
+    let mut c = Control::open(&state).await.unwrap();
+    Arc::get_mut(&mut c).unwrap().alerts = None;
+    *c.system.write().unwrap() = json!({"disk_free":0});
+    Warnings::default().check(&c).await;
+    assert_eq!(
+        c.store.alert_history().await.unwrap()["items"][0]["state"],
+        "firing"
+    );
+    assert!(c.store.delivery_history().await.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    drop(c);
+
+    let c = mock.open(&state).await;
+    *c.system.write().unwrap() = json!({"disk_free":0});
+    Warnings::default().check(&c).await;
+    let records = history(&c, 1).await;
+    assert_eq!(records["items"][0]["status"], "sent");
+    assert!(records["items"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("低于设定值"));
+    drop(c);
+
+    let c = mock.open(&state).await;
+    let mut warnings = Warnings::default();
+    *c.system.write().unwrap() = json!({"disk_free":0});
+    warnings.check(&c).await;
+    *c.system.write().unwrap() = json!({"disk_free":10_000_000_000u64});
+    warnings.check(&c).await;
+    let records = history(&c, 2).await;
+    assert!(records["items"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("已恢复"));
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 2);
+    drop(c);
+    std::fs::remove_dir_all(&state.config.data_dir).unwrap();
+}
+
+#[tokio::test]
+async fn failed_alert_is_retried_after_restart_and_never_sends_a_lone_recovery() {
+    let mock = Mock::start(&[403, 403, 200]).await;
+    let state = app();
+    let c = mock.open(&state).await;
+    *c.system.write().unwrap() = json!({"disk_free":0});
+    Warnings::default().check(&c).await;
+    assert_eq!(history(&c, 1).await["items"][0]["status"], "failed");
+    drop(c);
+
+    let c = mock.open(&state).await;
+    let mut warnings = Warnings::default();
+    *c.system.write().unwrap() = json!({"disk_free":0});
+    warnings.check(&c).await;
+    *c.system.write().unwrap() = json!({"disk_free":10_000_000_000u64});
+    warnings.check(&c).await;
+    // The test notice is a FIFO barrier. The previous attempts must both
+    // have finished before we check that no recovery was sent.
+    test_notification(&c).await.unwrap();
+    let records = history(&c, 3).await;
+    assert_eq!(records["items"][0]["kind"], "测试通知");
+    assert_eq!(records["items"][1]["status"], "failed");
+    assert!(records["items"][1]["message"]
+        .as_str()
+        .unwrap()
+        .contains("低于设定值"));
+    assert_eq!(
+        c.store.alert_history().await.unwrap()["items"][0]["state"],
+        "resolved"
+    );
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 3);
+    drop(c);
+    std::fs::remove_dir_all(&state.config.data_dir).unwrap();
+}
+
+#[tokio::test]
+async fn recovery_waits_for_the_outcome_of_a_queued_firing() {
+    let mock = Mock::start(&[503, 200, 200]).await;
+    let state = app();
+    let c = mock.open(&state).await;
+    let mut warnings = Warnings::default();
+    *c.system.write().unwrap() = json!({"disk_free":0});
+    warnings.check(&c).await;
+    *c.system.write().unwrap() = json!({"disk_free":10_000_000_000u64});
+    warnings.check(&c).await;
+    let records = history(&c, 3).await;
+    assert_eq!(records["items"][2]["status"], "retrying");
+    assert_eq!(records["items"][1]["status"], "sent");
+    assert_eq!(records["items"][0]["status"], "sent");
+    assert!(records["items"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("已恢复"));
+    drop(c);
+    std::fs::remove_dir_all(&state.config.data_dir).unwrap();
+}
+
+#[tokio::test]
 async fn simultaneous_faults_share_transport_but_preserve_per_rule_history() {
     let mock = Mock::start(&[200, 200]).await;
     let state = app();

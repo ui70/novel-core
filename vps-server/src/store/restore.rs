@@ -100,6 +100,7 @@ fn traffic(row: &Row<'_>) -> Result<()> {
 struct Projection {
     table: &'static str,
     columns: &'static str,
+    primary_key: &'static str,
     validate: fn(&Row<'_>) -> Result<()>,
 }
 
@@ -107,21 +108,40 @@ const TABLES: [Projection; 3] = [
     Projection {
         table: "instances",
         columns: "key,note,banned,rps,burst,first_seen,last_seen,requests,errors,media_bytes",
+        primary_key: "key COLLATE BINARY",
         validate: instances,
     },
     Projection {
         table: "hourly",
         columns: "key,hour,requests,errors,elapsed_ms,media_bytes",
+        primary_key: "key COLLATE BINARY,hour",
         validate: hourly,
     },
     Projection {
         table: "traffic",
         columns: "day,key,route,bytes",
+        primary_key: "day,key COLLATE BINARY,route COLLATE BINARY",
         validate: traffic,
     },
 ];
 
 impl Projection {
+    // quick_check only checks the source schema. Legacy tables may lack the
+    // target's unique constraint. Use the target's key and text collation so
+    // previews and rotation cannot count a snapshot that would fail on insert.
+    fn preflight(&self, db: &Connection) -> Result<u64> {
+        let count = self.scan(db, None)?;
+        if count > 1 {
+            let sql = format!(
+                "SELECT EXISTS(SELECT 1 FROM {} NOT INDEXED GROUP BY {} HAVING count(*) > 1)",
+                self.table, self.primary_key
+            );
+            let duplicate: bool = db.query_row(&sql, [], |row| row.get(0))?;
+            require(!duplicate)?;
+        }
+        Ok(count)
+    }
+
     fn scan(&self, db: &Connection, target: Option<&Connection>) -> Result<u64> {
         let table = self.table;
         let columns = self.columns;
@@ -218,7 +238,7 @@ impl Source {
         let mut counts = [0; 3];
         for (i, projection) in TABLES.iter().enumerate() {
             if table(&db, projection.table)? {
-                counts[i] = projection.scan(&db, None)?;
+                counts[i] = projection.preflight(&db)?;
             } else {
                 // Legacy snapshots predate the traffic table.
                 require(projection.table == "traffic")?;

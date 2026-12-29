@@ -616,6 +616,16 @@ async fn process_request(
 
     // Queue authenticated requests only. The nonce is already reserved, so
     // concurrent retries cannot enqueue the same signed operation twice.
+    // Protect the instance while waiting, not only during dispatch. Record
+    // activity before the next cancellation point so an abandoned request
+    // cannot make an old cleanup preview valid again after releasing the guard.
+    let guard = if let (Some(c), Some(hash)) = (&state.control, key.as_deref()) {
+        let guard = c.cache.lock(hash).await;
+        c.store.touch_instance(hash);
+        Some(guard)
+    } else {
+        None
+    };
     let permit = if let Some(control) = &state.control {
         stages.begin("并发准入");
         let permit = match control
@@ -672,11 +682,6 @@ async fn process_request(
     // authenticated, gate-passing requests reach here, so instance
     // directories/pools cannot be created by unauthenticated traffic.
     stages.begin("获取实例与缓存");
-    let guard = if let (Some(c), Some(hash)) = (&state.control, key.as_deref()) {
-        Some(c.cache.lock(hash).await)
-    } else {
-        None
-    };
     let handle = match state.instances.get_or_create(&instance).await {
         Ok(handle) => handle,
         Err(err) => {

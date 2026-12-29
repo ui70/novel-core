@@ -83,7 +83,7 @@ async function save() {
       在远端执行保留策略
     </label>
     <p v-if="!configured">请先配置异地存储，再开启远端选项。</p>
-    <p v-if="draft.remote_prune">上传并验证成功后，自动删除本机确认上传且超出保留范围的远端快照。</p>
+    <p v-if="draft.remote_prune">上传并验证成功后，仅清理本机确认上传的同类远端快照。原生快照按上述策略轮转，导入快照单独保留最近 2 份。</p>
     <p v-if="invalid || stale" role="alert" class="alert">{{ invalid ? '异地存储不可用，请先关闭远端选项再保存。' : '策略已变化，请重新加载后再编辑。' }}</p>
     <p v-else-if="saved" role="status" class="success">保留策略已保存</p>
     <footer>
@@ -98,7 +98,7 @@ async function save() {
       <div><dt>远端清理</dt><dd>{{ draft.remote_prune ? '开启' : '关闭' }}</dd></div>
     </dl>
     <p v-if="reduced" class="alert">保留范围缩小。下次创建本地备份时可能删除现有快照，删除后无法撤销。</p>
-    <p v-if="draft.remote_prune" class="alert">上传并验证成功后，将永久删除本机确认上传且超出保留范围的远端快照。请确认仍有可恢复的副本。</p>
+    <p v-if="draft.remote_prune" class="alert">每次上传验证成功后，将永久删除本机确认上传且超出保留范围的同类远端快照。导入快照单独保留最近 2 份。请确认仍有可恢复的副本。</p>
     <p v-if="draft.auto_upload && !initial.auto_upload">每天将最新原生快照中的管理数据加密上传到已配置的远端存储。</p>
     <p v-if="error || stale || invalid" class="alert" role="alert">{{ error || '策略或存储状态已变化，请重新加载。' }}</p>
     <footer>

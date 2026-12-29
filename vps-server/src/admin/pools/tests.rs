@@ -74,6 +74,34 @@ fn unknown_is_not_empty_and_only_sustained_active_shortages_alert() {
 }
 
 #[test]
+fn empty_pool_remains_abnormal_during_refill_and_is_counted_once() {
+    let mut sampler = Sampler::default();
+    let running = PoolTelemetry {
+        refill_started: 1,
+        refilling: true,
+        ..Default::default()
+    };
+    sampler.collect(1000, VecDeque::new(), vec![reading(0, running)]);
+    let (s, counts) = sampler.collect(1060, VecDeque::new(), vec![reading(0, running)]);
+    assert_eq!(s.alarms, Some([true, false, false, false, false]));
+    assert_eq!(s.rows[0].state, "refilling");
+    assert!(s.rows[0].empty && s.rows[0].refilling);
+    assert_eq!((counts.abnormal, counts.refilling), (1, 1));
+    let report = json!(s.checks(1060)).to_string();
+    assert!(report.contains("空池 1 个") && report.contains("补充中 1 个"));
+    let failed = PoolTelemetry {
+        saving_failed: true,
+        ..running
+    };
+    let (s, counts) = sampler.collect(1065, VecDeque::new(), vec![reading(0, failed)]);
+    assert!(s.rows[0].empty && s.rows[0].saving_failed);
+    assert_eq!(counts.abnormal, 1);
+    let (s, counts) = sampler.collect(1070, VecDeque::new(), vec![reading(2, running)]);
+    assert!(!s.rows[0].empty && s.rows[0].low);
+    assert_eq!(counts.abnormal, 0);
+}
+
+#[test]
 fn simultaneous_faults_and_write_recovery_are_observed_without_exposing_keys() {
     let mut sampler = Sampler::default();
     let failed = PoolTelemetry {

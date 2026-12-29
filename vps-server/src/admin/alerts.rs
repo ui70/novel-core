@@ -23,6 +23,7 @@ pub(super) async fn test_notification(c: &Control) -> Result<(), String> {
         message: "Novel Core 管理面板 Telegram 测试通知",
         muted: false,
         pending: None,
+        delivered: Arc::default(),
     };
     alerts
         .enqueue(c, vec![notice], true)
@@ -290,7 +291,9 @@ pub(super) fn active(c: &Control) -> Vec<String> {
 struct Episode {
     started: Option<i64>,
     last_notice: Option<Instant>,
-    announced: bool,
+    // Only the Telegram consumer can confirm an actual delivery. The
+    // corresponding recovery may be queued while the alert is still retrying.
+    delivered: Arc<AtomicBool>,
     // A queued message (or its retry) can also enter quiet hours. Reset the
     // flag on recovery so a delayed job never affects the next episode.
     pending: Arc<AtomicBool>,
@@ -301,6 +304,7 @@ struct Notice {
     message: &'static str,
     muted: bool,
     pending: Option<Arc<AtomicBool>>,
+    delivered: Arc<AtomicBool>,
 }
 
 impl Episode {
@@ -328,13 +332,13 @@ impl Episode {
                     self.pending.store(quiet, Ordering::Relaxed);
                     if !quiet {
                         self.last_notice = Some(Instant::now());
-                        self.announced = true;
                     }
                     notify(Notice {
                         kind: cond.kind,
                         message: cond.firing,
                         muted: quiet,
                         pending: Some(self.pending.clone()),
+                        delivered: self.delivered.clone(),
                     });
                 }
                 // Repeated notifications do not start another episode.
@@ -348,19 +352,18 @@ impl Episode {
                 let start = self.started.take()?;
                 self.pending = Arc::default();
                 let duration = Some(now.saturating_sub(start).max(0) as u64);
-                let announced = std::mem::take(&mut self.announced);
+                let delivered = std::mem::take(&mut self.delivered);
                 if cond.reading == Reading::Disabled {
                     self.last_notice = None;
                     ("disabled", "告警阈值已关闭", duration)
                 } else {
-                    if announced {
-                        notify(Notice {
-                            kind: cond.kind,
-                            message: cond.resolved,
-                            muted: quiet,
-                            pending: None,
-                        });
-                    }
+                    notify(Notice {
+                        kind: cond.kind,
+                        message: cond.resolved,
+                        muted: quiet,
+                        pending: None,
+                        delivered,
+                    });
                     ("resolved", cond.resolved, duration)
                 }
             }
@@ -402,22 +405,23 @@ impl Warnings {
             if !self.initialized {
                 if let Some(since) = c.store.firing_at_start(cond.kind) {
                     slot.started = Some(since);
-                    let mut last = (since, cfg.alerts.quiet(since));
                     if c.alerts.is_some() {
-                        match c.store.last_delivery(cond.kind, cond.firing, since).await {
-                            Ok(Some(value)) => last = value,
-                            Ok(None) => {}
+                        match c.store.alert_delivery(cond.kind, cond.firing, since).await {
+                            Ok((sent, muted)) => {
+                                slot.pending.store(muted, Ordering::Relaxed);
+                                if let Some(time) = sent {
+                                    slot.delivered.store(true, Ordering::Relaxed);
+                                    let age =
+                                        Duration::from_secs(now.saturating_sub(time).max(0) as u64);
+                                    slot.last_notice = Instant::now().checked_sub(age);
+                                }
+                            }
                             Err(e) => {
                                 c.storage_error.store(true, Ordering::Relaxed);
                                 log::error!("reading alert delivery history failed: {e}");
                             }
                         }
                     }
-                    let (time, muted) = last;
-                    slot.announced = !muted;
-                    slot.pending.store(muted, Ordering::Relaxed);
-                    let age = Duration::from_secs(now.saturating_sub(time).max(0) as u64);
-                    slot.last_notice = Instant::now().checked_sub(age);
                     if cond.kind == "服务错误" {
                         self.warmup = Some(Instant::now());
                     }

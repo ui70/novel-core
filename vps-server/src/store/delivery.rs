@@ -1,5 +1,5 @@
 use super::{unix_now_secs, Flush, Store};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
 const KEEP_SECS: i64 = 30 * 86_400;
@@ -54,20 +54,26 @@ impl Store {
         .await
     }
 
-    pub(crate) async fn last_delivery(
+    /// Only a confirmed send starts a cooldown across restarts. A later
+    /// muted reminder must not erase an earlier send in the same incident.
+    pub(crate) async fn alert_delivery(
         &self,
         kind: &'static str,
         message: &'static str,
         since: i64,
-    ) -> Result<Option<(i64, bool)>, String> {
+    ) -> Result<(Option<i64>, bool), String> {
         self.run(Flush::None, move |db| {
             db.query_row(
-                "SELECT time,status='muted' FROM alert_deliveries
-                 WHERE kind=?1 AND message=?2 AND time>=?3 ORDER BY id DESC LIMIT 1",
+                "SELECT
+                    (SELECT time FROM alert_deliveries
+                     WHERE kind=?1 AND message=?2 AND time>=?3 AND status='sent'
+                     ORDER BY id DESC LIMIT 1),
+                    coalesce((SELECT status='muted' FROM alert_deliveries
+                     WHERE kind=?1 AND message=?2 AND time>=?3
+                     ORDER BY id DESC LIMIT 1),0)",
                 params![kind, message, since],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .optional()
         })
         .await
     }
@@ -100,6 +106,46 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_attempts_are_not_receipts_and_muted_reminders_preserve_receipts() {
+        let dir = std::env::temp_dir().join(format!("receipts-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let store = Store::open(&dir).unwrap();
+        for status in ["retrying", "failed", "muted"] {
+            store
+                .record_delivery("磁盘空间", "告警", status, 1, "测试")
+                .await
+                .unwrap();
+            assert_eq!(
+                store.alert_delivery("磁盘空间", "告警", 0).await.unwrap(),
+                (None, status == "muted")
+            );
+        }
+        store
+            .record_delivery("磁盘空间", "告警", "sent", 1, "测试")
+            .await
+            .unwrap();
+        let (sent, muted) = store.alert_delivery("磁盘空间", "告警", 0).await.unwrap();
+        assert!(sent.is_some() && !muted);
+        store
+            .record_delivery("磁盘空间", "告警", "muted", 0, "测试")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.alert_delivery("磁盘空间", "告警", 0).await.unwrap(),
+            (sent, true)
+        );
+        assert_eq!(
+            store
+                .alert_delivery("磁盘空间", "告警", unix_now_secs() + 1)
+                .await
+                .unwrap(),
+            (None, false)
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn history_prunes_after_thirty_days_and_returns_latest_hundred() {

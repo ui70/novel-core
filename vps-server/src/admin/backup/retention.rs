@@ -39,6 +39,14 @@ fn week(day: i64) -> i64 {
 }
 
 impl Policy {
+    // The import time says nothing about the age of the original data.
+    pub(super) fn imports() -> Self {
+        Self {
+            recent: 2,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn valid(self) -> bool {
         (2..=30).contains(&self.recent)
             && self.daily <= 31

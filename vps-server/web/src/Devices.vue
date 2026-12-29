@@ -19,7 +19,7 @@ type State = keyof typeof states
 interface Pool {
   key:string; note:string; last_seen:number; devices:number | null; min_devices:number; max_devices:number
   state:State; since:number; last_upstream_at:number; last_error_at:number; last_saved_at:number
-  refilling:boolean; saving_failed:boolean; low:boolean
+  refilling:boolean; saving_failed:boolean; low:boolean; empty:boolean
 }
 const { data } = defineProps<{data:Dashboard}>()
 const tab = ref('概览')
@@ -29,7 +29,7 @@ const { data: snapshot, error, reload } = useResource<{time:number; rows:Pool[]}
   () => tab.value === '概览' || tab.value === '设备池列表' ? 'pools' : '', () => data.now
 )
 const pools = computed(() => snapshot.value?.rows ?? [])
-const abnormal = (row:Pool) => ['empty','load_failed','save_failed'].includes(row.state)
+const abnormal = (row:Pool) => row.empty || row.saving_failed || row.state === 'load_failed'
 const loaded = computed(() => pools.value.filter(row => row.devices !== null))
 const devices = computed(() => loaded.value.reduce((sum,row) => sum + (row.devices ?? 0), 0))
 const issues = computed(() => pools.value.filter(abnormal).length)
@@ -38,15 +38,18 @@ const query = ref('')
 const page = ref(1)
 const size = 12
 const priority = Object.keys(states)
+const rank = (row:Pool) => priority.indexOf(row.empty && row.state === 'refilling' ? 'empty' : row.state)
 const rows = computed(() => {
   const term = query.value.trim().toLowerCase()
   return pools.value.filter(row => {
     if (term && !row.key.includes(term) && !row.note.toLowerCase().includes(term)) return false
     if (filter.value === 'abnormal') return abnormal(row)
+    if (filter.value === 'empty') return row.empty
+    if (filter.value === 'save_failed') return row.saving_failed
     if (filter.value === 'low') return row.low
     if (filter.value === 'refilling') return row.refilling
     return !filter.value || row.state === filter.value
-  }).sort((a,b) => priority.indexOf(a.state) - priority.indexOf(b.state) || b.last_seen - a.last_seen)
+  }).sort((a,b) => rank(a) - rank(b) || b.last_seen - a.last_seen)
 })
 const pages = computed(() => Math.ceil(rows.value.length / size))
 watch([query,filter], () => page.value = 1)
@@ -124,7 +127,11 @@ async function diagnose() {
       <article v-for="row in rows.slice((page-1)*size,page*size)" :key="row.key" class="panel pool">
         <header>
           <div class="identity"><b v-if="row.note">{{ row.note }}</b><code :title="row.key">{{ shortKey(row.key) }}</code></div>
-          <span class="badge" :class="{issue:abnormal(row),warn:row.state === 'low',idle:row.state === 'unknown',active:row.state === 'refilling'}">{{ states[row.state] }}</span>
+          <div class="flags">
+            <span v-if="row.empty && row.state !== 'empty'" class="badge issue">{{ states.empty }}</span>
+            <span v-if="row.saving_failed && row.state !== 'save_failed'" class="badge issue">{{ states.save_failed }}</span>
+            <span class="badge" :class="{issue:['empty','load_failed','save_failed'].includes(row.state),warn:row.state === 'low',idle:row.state === 'unknown',active:row.state === 'refilling'}">{{ states[row.state] }}</span>
+          </div>
         </header>
         <div class="capacity">
           <b>{{ row.devices === null ? '未加载' : fmt(row.devices) + ' 台' }}</b>
@@ -178,6 +185,7 @@ async function diagnose() {
 .summary { justify-content:space-between }
 .link { min-height:40px }
 .issue { color:var(--red) }
+.flags { display:flex; justify-content:flex-end; gap:5px; flex-wrap:wrap }
 .active { color:var(--accent) }
 .pool-grid { display:grid; gap:var(--gap); grid-template-columns:repeat(auto-fit, minmax(min(100%,320px),1fr)) }
 .pool { min-width:0 }

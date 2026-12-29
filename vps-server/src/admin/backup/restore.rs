@@ -133,12 +133,29 @@ fn backup_error(err: io::Error) -> rusqlite::Error {
 }
 
 impl Backups {
-    pub(in crate::admin) async fn verify(&self, app: &AppState) -> Result<String, String> {
+    pub(in crate::admin) async fn verify(
+        &self,
+        app: &AppState,
+        manual: bool,
+    ) -> Result<String, String> {
+        // Match backup creation's lock order. A busy snapshot store means no
+        // verification took place, so it must not create a failed job.
+        let control = app.control.as_ref().ok_or("管理服务未启用")?;
         let guard = self
             .job
             .clone()
             .try_lock_owned()
             .map_err(|_| crate::admin::jobs::BUSY)?;
+        control
+            .track_job("verify", manual, self.verify_locked(app, guard))
+            .await
+    }
+
+    async fn verify_locked(
+        &self,
+        app: &AppState,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<String, String> {
         // Explicit checks may detect latent corruption without an mtime
         // change. The next daily poll must not reuse a previous success.
         *self.daily.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -230,7 +247,7 @@ impl Backups {
             };
             Ok(
                 json!({"name":name,"token":snapshot.token,"instances":instances,"hours":hours,
-                "traffic":traffic,"settings":target,"use_defaults":snapshot.use_defaults,
+                "traffic":traffic,"current":current.as_ref(),"settings":target,"use_defaults":snapshot.use_defaults,
                 "has_config":snapshot.has_config}),
             )
         })

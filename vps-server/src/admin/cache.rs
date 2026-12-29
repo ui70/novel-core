@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -110,7 +110,7 @@ struct Plan {
     skipped: u64,
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Stamp {
     bytes: u64,
     modified: SystemTime,
@@ -146,7 +146,7 @@ impl Stamp {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Item {
     key: String,
     name: String,
@@ -291,8 +291,9 @@ impl Cache {
                 preview.plan
             }
             Task::Preview(key) => {
-                let mut plan = Plan::default();
-                self.scan(&root, key.as_deref(), Some(&mut plan))?;
+                let mut planner = Planner::new(None);
+                self.scan(&root, key.as_deref(), Some(&mut planner))?;
+                let (plan, _) = planner.finish();
                 let token = hex::encode(rand::random::<[u8; 16]>());
                 let result = json!({
                     "token": token,
@@ -314,9 +315,10 @@ impl Cache {
                 return Ok(result);
             }
             Task::Maintain => {
-                let mut plan = Plan::default();
-                self.scan(&root, None, Some(&mut plan))?;
-                pressure = select_expired(&mut plan.items, &policy, SystemTime::now());
+                let mut planner = Planner::new(Some(&policy));
+                self.scan(&root, None, Some(&mut planner))?;
+                let (plan, extra) = planner.finish();
+                pressure = extra;
                 plan
             }
         };
@@ -362,7 +364,7 @@ impl Cache {
         &self,
         root: &Path,
         scope: Option<&str>,
-        mut plan: Option<&mut Plan>,
+        mut plan: Option<&mut Planner<'_>>,
     ) -> Result<(), String> {
         let instances = root.join("instances");
         if !directory(root) || !directory(&instances) {
@@ -416,7 +418,7 @@ impl Cache {
         &self,
         instances: &Path,
         key: &str,
-        mut plan: Option<&mut Plan>,
+        plan: Option<&mut Planner<'_>>,
     ) -> std::io::Result<Entry> {
         let dir = instances.join(key);
         let src = dir.join("src");
@@ -428,10 +430,10 @@ impl Cache {
             bytes: 0,
             files: 0,
         };
-        // A busy instance remains visible but is not eligible for eviction.
-        let idle = plan.is_some() && self.gate(key).try_write_owned().is_ok();
-        let mut eligible = 0;
-        let mut candidates = Vec::new();
+        // A busy instance still contributes to the global quota.
+        let idle = plan.is_some() && self.try_exclusive(key).is_some();
+        let mut managed_bytes = 0u64;
+        let mut candidates = BinaryHeap::new();
         for file in fs::read_dir(&src)? {
             let file = file?;
             let meta = match file.metadata() {
@@ -444,23 +446,21 @@ impl Cache {
             }
             entry.files += 1;
             entry.bytes = entry.bytes.saturating_add(meta.len());
-            let Some(plan) = plan.as_deref_mut() else {
+            let Some(plan) = plan.as_deref() else {
                 continue;
             };
-            if !idle || plan.items.len() + candidates.len() >= MAX_PLAN_ENTRIES {
-                continue;
-            }
             let Ok(name) = file.file_name().into_string() else {
                 continue;
             };
             if let Some(item) = candidate(&src, key, &name, meta) {
-                eligible += item.files();
-                candidates.push(item);
+                managed_bytes = managed_bytes.saturating_add(item.bytes());
+                if idle {
+                    plan.consider(&mut candidates, item);
+                }
             }
         }
         if let Some(plan) = plan {
-            plan.skipped += entry.files.saturating_sub(eligible);
-            plan.items.extend(candidates);
+            plan.add_directory(entry.files, managed_bytes, candidates);
         }
         Ok(entry)
     }
@@ -582,50 +582,130 @@ fn candidate(src: &Path, key: &str, name: &str, meta: fs::Metadata) -> Option<It
     })
 }
 
-fn select_expired(items: &mut Vec<Item>, policy: &CachePolicy, now: SystemTime) -> Vec<Item> {
-    let mut sizes = HashMap::new();
-    let mut total = 0u64;
-    for item in items.iter() {
-        let size = sizes.entry(item.key.clone()).or_insert(0u64);
-        *size = size.saturating_add(item.bytes());
-        total = total.saturating_add(item.bytes());
-    }
-    items.sort_unstable_by_key(Item::last_use);
-    // Reclaim expired entries and meet individual quotas *first*, so a large
-    // instance cannot unnecessarily force another instance out of the cache.
-    let mut selected = Vec::new();
-    let mut others = Vec::new();
-    for item in items.drain(..) {
-        let age = now.duration_since(item.last_use()).unwrap_or_default();
-        if age < RECENT_GRACE {
-            continue;
-        }
-        let size = sizes.get_mut(&item.key).expect("size tracked");
-        if (policy.idle_days != 0 && age.as_secs() >= u64::from(policy.idle_days) * 86400)
-            || *size > policy.instance_mib.saturating_mul(MIB)
-        {
-            *size = size.saturating_sub(item.bytes());
-            total = total.saturating_sub(item.bytes());
-            selected.push(item);
-        } else {
-            others.push(item);
-        }
-    }
-    let mut pressure = Vec::new();
-    for item in others {
-        if policy.global_mib > 0 && total > policy.global_mib.saturating_mul(MIB) {
-            total = total.saturating_sub(item.bytes());
-            selected.push(item);
-        } else if policy.pressure_cleanup
-            && policy.min_free_mib > 0
-            && item.bytes() > 0
-            && now.duration_since(item.last_use()).unwrap_or_default() >= PRESSURE_IDLE
-        {
-            pressure.push(item);
+// Lower values are evicted first. Order by last use within each class, with
+// stable tie-breakers so results are independent of read_dir traversal order.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Priority {
+    ExpiredOrOverQuota,
+    Global,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Ranked {
+    priority: Priority,
+    used: SystemTime,
+    item: Item,
+}
+
+// Count every managed byte. Bound only the deletion plan: one heap for the
+// current directory and one for the entire scan, regardless of directory count.
+struct Planner<'a> {
+    policy: Option<&'a CachePolicy>, // None for an explicit manual preview.
+    now: SystemTime,
+    limit: usize,
+    total: u64,
+    files: u64,
+    candidates: BinaryHeap<Ranked>,
+}
+
+impl<'a> Planner<'a> {
+    fn new(policy: Option<&'a CachePolicy>) -> Self {
+        Self {
+            policy,
+            now: SystemTime::now(),
+            limit: MAX_PLAN_ENTRIES,
+            total: 0,
+            files: 0,
+            candidates: BinaryHeap::new(),
         }
     }
-    *items = selected;
-    pressure
+
+    fn consider(&self, local: &mut BinaryHeap<Ranked>, item: Item) {
+        let used = item.last_use();
+        if let Some(policy) = self.policy {
+            let age = self.now.duration_since(used).unwrap_or_default();
+            // Empty entries cannot relieve pressure or reduce quota usage.
+            // They should only take a slot when idle expiry explicitly applies.
+            if age < RECENT_GRACE
+                || (item.bytes() == 0
+                    && (policy.idle_days == 0
+                        || age.as_secs() < u64::from(policy.idle_days) * 86400))
+            {
+                return;
+            }
+        }
+        keep_best(
+            local,
+            Ranked {
+                priority: Priority::Global,
+                used,
+                item,
+            },
+            self.limit,
+        );
+    }
+
+    fn add_directory(&mut self, files: u64, mut bytes: u64, local: BinaryHeap<Ranked>) {
+        self.files = self.files.saturating_add(files);
+        self.total = self.total.saturating_add(bytes);
+        // The oldest eligible prefix suffices: no single directory can
+        // contribute more than the overall plan limit. Even if the global
+        // quota is disabled, a later over-budget directory must get a turn.
+        for mut row in local.into_sorted_vec() {
+            if let Some(policy) = self.policy {
+                let age = self.now.duration_since(row.used).unwrap_or_default();
+                if (policy.idle_days != 0 && age.as_secs() >= u64::from(policy.idle_days) * 86400)
+                    || bytes > policy.instance_mib.saturating_mul(MIB)
+                {
+                    bytes = bytes.saturating_sub(row.item.bytes());
+                    row.priority = Priority::ExpiredOrOverQuota;
+                } else if policy.global_mib == 0 && !policy.pressure_cleanup {
+                    self.files = self.files.saturating_sub(row.item.files());
+                    continue;
+                }
+            }
+            keep_best(&mut self.candidates, row, self.limit);
+        }
+    }
+
+    fn finish(mut self) -> (Plan, Vec<Item>) {
+        let mut plan = Plan {
+            items: Vec::new(),
+            skipped: self.files,
+        };
+        let mut pressure = Vec::new();
+        for row in self.candidates.into_sorted_vec() {
+            let item = row.item;
+            plan.skipped = plan.skipped.saturating_sub(item.files());
+            let Some(policy) = self.policy else {
+                plan.items.push(item);
+                continue;
+            };
+            if row.priority == Priority::ExpiredOrOverQuota
+                || (policy.global_mib > 0 && self.total > policy.global_mib.saturating_mul(MIB))
+            {
+                self.total = self.total.saturating_sub(item.bytes());
+                plan.items.push(item);
+            } else if policy.pressure_cleanup
+                && policy.min_free_mib > 0
+                && item.bytes() > 0
+                && self.now.duration_since(row.used).unwrap_or_default() >= PRESSURE_IDLE
+            {
+                pressure.push(item);
+            }
+        }
+        (plan, pressure)
+    }
+}
+
+fn keep_best(heap: &mut BinaryHeap<Ranked>, row: Ranked, limit: usize) {
+    if heap.len() < limit {
+        heap.push(row);
+    } else if let Some(mut last) = heap.peek_mut() {
+        if row < *last {
+            *last = row;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -764,6 +844,85 @@ mod tests {
         assert!(a.join("fresh.mp4").exists());
         assert!(a.join("private.json").exists());
         assert!(b.join("playing.mp4").exists());
+    }
+
+    #[tokio::test]
+    async fn busy_and_recent_media_consume_the_global_budget_without_being_removed() {
+        let root = Fixture::new();
+        let a = root.src(A);
+        let b = root.src(B);
+        let cache = Cache::default();
+        let _stream = cache.lock(A).await;
+        cache.configure(CachePolicy {
+            global_mib: 2,
+            ..CachePolicy::default()
+        });
+        let playing = a.join("playing.mp4");
+        let idle = b.join("idle.ts");
+        let fresh = b.join("recent.ts");
+        let old = SystemTime::now() - Duration::from_secs(600);
+        for path in [&playing, &idle] {
+            let file = fs::File::create(path).unwrap();
+            file.set_len(MIB).unwrap();
+            file.set_times(fs::FileTimes::new().set_modified(old).set_accessed(old))
+                .unwrap();
+        }
+        // Unknown files aren't managed. At exactly 2 MiB nothing should be evicted.
+        fs::write(b.join("keep.json"), b"keep").unwrap();
+        assert_eq!(cache.maintain(&root.0).await.unwrap()["files"], 0);
+        fs::write(&fresh, b"new").unwrap();
+        let result = cache.maintain(&root.0).await.unwrap();
+        assert_eq!(result["files"], 1);
+        assert_eq!(result["bytes"], MIB);
+        assert!(playing.exists());
+        assert!(fresh.exists());
+        assert!(!idle.exists());
+        assert!(b.join("keep.json").exists());
+    }
+
+    #[test]
+    fn bounded_plan_counts_the_tail_and_prioritizes_late_over_budget_directories() {
+        let root = Fixture::new();
+        let cache = Cache::default();
+        let instances = root.0.join("instances");
+        let now = SystemTime::now();
+        for (key, name, minutes, size) in [
+            (A, "first.ts", 60, MIB),
+            (B, "empty.ts", 90, 0),
+            (B, "newer.ts", 10, MIB),
+            (B, "older.ts", 30, MIB),
+        ] {
+            let time = now - Duration::from_secs(minutes * 60);
+            let file = fs::File::create(root.src(key).join(name)).unwrap();
+            file.set_len(size).unwrap();
+            file.set_times(fs::FileTimes::new().set_modified(time).set_accessed(time))
+                .unwrap();
+        }
+        let selected = |instance_mib, global_mib, order: [&str; 2]| {
+            let policy = CachePolicy {
+                instance_mib,
+                global_mib,
+                ..CachePolicy::default()
+            };
+            let mut planner = Planner::new(Some(&policy));
+            planner.limit = 1;
+            for key in order {
+                cache.scan_dir(&instances, key, Some(&mut planner)).unwrap();
+                assert!(planner.candidates.len() <= 1);
+            }
+            assert_eq!(planner.total, 3 * MIB);
+            let (mut plan, _) = planner.finish();
+            assert_eq!(plan.items.len(), 1);
+            plan.items.pop().unwrap().name
+        };
+        for order in [[A, B], [B, A]] {
+            // B exceeds its own quota despite only one item fitting in the plan.
+            // Its eviction satisfies the global budget without touching A.
+            assert_eq!(selected(1, 2, order), "older.ts");
+            assert_eq!(selected(1, 0, order), "older.ts");
+            // Without per-instance pressure, choose the globally oldest entry.
+            assert_eq!(selected(2, 2, order), "first.ts");
+        }
     }
 
     #[tokio::test]

@@ -90,6 +90,66 @@ async fn stale_retention_update_preserves_saved_policy() {
 }
 
 #[tokio::test]
+async fn imported_copies_rotate_separately_from_native_remote_snapshots() {
+    let files = Objects::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = Router::new().fallback(dav).with_state(files.clone());
+    let task = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let dir = Temp::new();
+    let mut app = dir.app().await;
+    configure(&mut app, &endpoint);
+    let c = app.control.as_ref().unwrap();
+    let b = &c.backups;
+    *b.policy.lock().unwrap() = Policy {
+        recent: 2,
+        remote_prune: true,
+        ..Default::default()
+    };
+    let dest = b.destination().unwrap();
+    let mut native = Vec::new();
+    for _ in 0..2 {
+        let name = b.run(&app, true).await.unwrap()["items"][0]["name"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        b.send(&app, name.clone(), true).await.unwrap();
+        native.push(name);
+    }
+    // Simulate downloading and re-uploading the same old data under fresh
+    // imported names. None of these copies can replace a native restore point.
+    let mut imports = Vec::new();
+    for _ in 0..3 {
+        let bytes = dest.remote.get(&native[0]).await.unwrap();
+        let name = b
+            .unpack(
+                &app,
+                bytes,
+                Some(native[0].clone()),
+                dest.passphrase.clone(),
+            )
+            .await
+            .unwrap();
+        b.send(&app, name.clone(), true).await.unwrap();
+        imports.push(name);
+        let stored = files.lock().await;
+        assert!(native.iter().all(|n| stored.contains_key(n)));
+    }
+    let newer = b.run(&app, true).await.unwrap()["items"][0]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    b.send(&app, newer.clone(), true).await.unwrap();
+    let remaining = files.lock().await;
+    assert_eq!(remaining.len(), 4);
+    assert!(remaining.contains_key(&native[1]));
+    assert!(remaining.contains_key(&newer));
+    assert!(remaining.contains_key(&imports[1]));
+    assert!(remaining.contains_key(&imports[2]));
+    task.abort();
+}
+
+#[tokio::test]
 async fn offsite_round_trip_and_conditional_retention() {
     let files = Objects::default();
     files.lock().await.insert(OTHER.to_owned(), vec![1]);

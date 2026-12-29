@@ -21,7 +21,18 @@ fn classify(url: &str) -> Service {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return Service::Other;
     };
-    match parsed.host_str().unwrap_or_default() {
+    let host = parsed.host_str().unwrap_or_default();
+    // The last two registration steps share hosts with normal business calls.
+    if matches!(
+        (host, parsed.path()),
+        (
+            "api5-normal-sinfonlinea.fqnovel.com",
+            "/reading/user/privilege/add/v/"
+        ) | ("reading.snssdk.com", "/reading/crypt/registerkey")
+    ) {
+        return Service::Registration;
+    }
+    match host {
         "reading.snssdk.com" | "novel.snssdk.com" => Service::Reading,
         "novelfm-hl.snssdk.com" | "api5-sinfonlineb.novelfm.com" => Service::Playback,
         "log.snssdk.com"
@@ -54,10 +65,20 @@ fn playback_and_identity_routes_have_separate_circuits_from_novels() {
     for url in [
         "https://log5-applog-lq.fqnovel.com/service/2/device_register/",
         "https://log5-applog-lf.fqnovel.com/service/2/app_alert_check/",
+        "https://api5-normal-sinfonlinea.fqnovel.com/reading/user/privilege/add/v/?aid=1",
+        "https://reading.snssdk.com/reading/crypt/registerkey?aid=1",
     ] {
         assert_eq!(classify(url), Service::Registration);
     }
     let host = "https://api5-normal-sinfonlineb.fqnovel.com";
+    assert_eq!(
+        classify("https://reading.snssdk.com/reading/book"),
+        Service::Reading
+    );
+    assert_eq!(
+        classify("https://api5-normal-sinfonlinea.fqnovel.com/reading/book"),
+        Service::Novel
+    );
     for path in [
         "/novel/player/multi_video_model/v1/",
         "/reading/bookapi/video_tab/multi_video_model/v1/?id=1",

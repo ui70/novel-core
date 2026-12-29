@@ -134,7 +134,9 @@ impl Alerts {
         let mut batches: Vec<Vec<Notice>> = Vec::new();
         for notice in notices {
             if notice.muted {
-                notice.mute(&c.store, 0).await;
+                if notice.ready() {
+                    notice.mute(&c.store, 0).await;
+                }
             } else if let Some(batch) = batches.iter_mut().find(|b| {
                 super::severity(b[0].kind) == super::severity(notice.kind)
                     && b[0].pending.is_some() == notice.pending.is_some()
@@ -147,7 +149,9 @@ impl Alerts {
         for batch in batches {
             if let Err(rejected) = self.enqueue(c, batch, false) {
                 for notice in rejected {
-                    notice.record(&c.store, "failed", 0, "发送队列繁忙").await;
+                    if notice.ready() {
+                        notice.record(&c.store, "failed", 0, "发送队列繁忙").await;
+                    }
                 }
             }
         }
@@ -204,6 +208,10 @@ impl Job {
 }
 
 impl Notice {
+    fn ready(&self) -> bool {
+        self.pending.is_some() || self.delivered.load(Ordering::Relaxed)
+    }
+
     async fn mute(&self, store: &Store, attempts: u8) {
         if let Some(pending) = &self.pending {
             pending.store(true, Ordering::Relaxed);
@@ -229,7 +237,15 @@ enum Outcome {
 }
 
 impl Telegram {
-    async fn deliver(&self, job: Job, current: &watch::Receiver<Thresholds>) {
+    async fn deliver(&self, mut job: Job, current: &watch::Receiver<Thresholds>) {
+        // FIFO gives an earlier alert all its attempts before deciding
+        // which recoveries in this batch the recipient should see.
+        if !job.manual {
+            job.notices.retain(Notice::ready);
+            if job.notices.is_empty() {
+                return;
+            }
+        }
         let text = job.text();
         for attempt in 1..=ATTEMPTS {
             let quiet = !job.manual && current.borrow().quiet(unix_now_secs());
@@ -241,6 +257,11 @@ impl Telegram {
             }
             match self.send(&text).await {
                 Outcome::Sent => {
+                    for notice in &job.notices {
+                        if notice.pending.is_some() {
+                            notice.delivered.store(true, Ordering::Relaxed);
+                        }
+                    }
                     job.record("sent", attempt, "Telegram 已接收").await;
                     return;
                 }

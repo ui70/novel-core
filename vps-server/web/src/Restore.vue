@@ -10,6 +10,7 @@ interface Preview {
   instances: number
   hours: number
   traffic: number
+  current: Settings
   settings: Settings
   use_defaults: boolean
   has_config: boolean
@@ -18,14 +19,13 @@ const { name, current } = defineProps<{name:string; current:Settings}>()
 const emit = defineEmits<{close: []; restored:[backup:string]}>()
 const api = useApi()
 const preview = shallowRef<Preview>()
-const checkedSettings = ref('')
 const confirming = ref(false)
 const busy = ref(false)
 const error = ref('')
 const confirmation = ref('')
 const password = ref('')
 const code = ref('')
-const stale = computed(() => !!preview.value && checkedSettings.value !== JSON.stringify(current))
+const stale = computed(() => !!preview.value && JSON.stringify(preview.value.current) !== JSON.stringify(current))
 const valid = computed(() => !busy.value && !stale.value && confirmation.value === '恢复' && !!password.value)
 let timer: number | undefined
 function clearInputs() {
@@ -43,10 +43,9 @@ async function check() {
   reset()
   busy.value = true
   error.value = ''
-  checkedSettings.value = JSON.stringify(current)
   try {
     const data = await api.request<Preview>('backups/preview', {name})
-    if (data.name !== name || !data.token) throw new Error('预检结果与所选备份不符')
+    if (data.name !== name || !data.token || !data.current) throw new Error('预检结果与所选备份不符，请刷新页面后重试。')
     preview.value = data
     timer = window.setTimeout(() => {
       if (busy.value) return
@@ -83,7 +82,7 @@ onUnmounted(reset)
     <code>{{ name }}</code>
     <p v-if="busy" role="status">{{ confirming ? '正在备份现有数据并恢复，请勿关闭页面。' : '正在核对备份内容，请稍候。' }}</p>
     <div v-if="error" role="alert" class="alert">{{ error }}</div>
-    <div v-if="stale && !busy" role="alert" class="alert">预检后运行配置已变化，请重新预检。</div>
+    <div v-if="stale && !busy" role="alert" class="alert">面板配置与预检时的配置不一致，请刷新后重新预检。</div>
     <template v-if="!busy && (stale || !preview)">
       <footer>
         <button class="secondary" @click="emit('close')">取消</button>
@@ -101,7 +100,7 @@ onUnmounted(reset)
       <p>{{ preview.has_config ? '备份含核心配置，如需应用请手动合并。' : '备份未包含核心配置。' }}本次恢复不会改写核心配置文件。</p>
       <h2>管理配置变更</h2>
       <p v-if="preview.use_defaults" role="alert" class="alert">源服务器的启动参数超出面板允许范围。恢复时将使用本机启动配置，清除当前面板配置覆盖。实例和统计仍按快照恢复。</p>
-      <SettingsDiff :current="current" :target="preview.settings" />
+      <SettingsDiff :current="preview.current" :target="preview.settings" />
       <p>系统会先自动备份当前数据。恢复失败时自动回滚。预检结果 5 分钟内有效。</p>
       <footer>
         <button class="secondary" @click="emit('close')">取消</button>

@@ -278,6 +278,81 @@ async fn preview_requires_current_session_password_and_unchanged_idle_file() {
 }
 
 #[tokio::test]
+async fn queued_request_protects_the_pool_even_after_cancellation() {
+    use crate::auth::{canonical_request_string, compute_hmac_hex, sha256_hex};
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+
+    let panel = Panel::new().await;
+    let key = instance_dir_key(A);
+    let file = panel.add(&key, 91, 91, b"private");
+    let cookie = &panel.cookie;
+    let selection = json!({"key":key,"days":30});
+    let preview = value(panel.post("preview", selection.clone(), cookie).await).await;
+    let control = panel.app.control.as_ref().unwrap();
+    control.admission.configure(1, 2, 30_000);
+    let permit = control
+        .admission
+        .acquire(false, &panel.app.shutdown)
+        .await
+        .unwrap();
+    let ts = unix_now_secs().to_string();
+    let nonce = "queued-instance-test";
+    let path = "/src/small.jpg";
+    let canonical = canonical_request_string("GET", path, "", &ts, nonce, &sha256_hex(b""), A);
+    let req = Request::get(path)
+        .extension(ConnectInfo(
+            "127.0.0.1:12001".parse::<SocketAddr>().unwrap(),
+        ))
+        .header("x-fq-timestamp", ts)
+        .header("x-fq-nonce", nonce)
+        .header("x-fq-instance", A)
+        .header("x-fq-signature", compute_hmac_hex("test-only", &canonical))
+        .body(Body::empty())
+        .unwrap();
+    let business = crate::app::build_router_with_state(panel.app.clone());
+    let waiting = tokio::spawn(business.oneshot(req));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while control.admission.snapshot()["queued"] != 1 {
+            assert!(!waiting.is_finished());
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(control.cache.try_exclusive(&key).is_none());
+    assert_eq!(
+        value(panel.get("?filter=eligible", cookie).await).await["total"],
+        0
+    );
+    assert_eq!(
+        panel
+            .post("preview", selection.clone(), cookie)
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let body = json!({"key":key,"token":preview["token"],"password":"password for tests"});
+    assert_eq!(
+        panel.post("clean", body, cookie).await.status(),
+        StatusCode::CONFLICT
+    );
+    waiting.abort();
+    assert!(waiting.await.unwrap_err().is_cancelled());
+    drop(permit);
+    assert_eq!(control.admission.snapshot()["queued"], 0);
+    assert!(control.cache.try_exclusive(&key).is_some());
+    assert_eq!(
+        panel.post("preview", selection, cookie).await.status(),
+        StatusCode::CONFLICT
+    );
+    let rows = control.store.instances(&key, false, 1).await.unwrap();
+    assert_eq!(rows["items"][0]["requests"], 100);
+    assert_eq!(fs::read(file).unwrap(), b"private");
+    panel.close();
+}
+
+#[tokio::test]
 async fn activity_or_replacement_after_preview_prevents_deletion() {
     let panel = Panel::new().await;
     let file = panel.add(A, 91, 91, b"old");

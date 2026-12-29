@@ -63,13 +63,17 @@ impl Destination {
         let scope = self.remote.scope();
         let records = store.backup_receipts(scope.clone(), true).await?;
         let mut names = self.remote.list().await?;
-        names.retain(|s| records.contains_key(s));
+        // A freshly downloaded copy of an old snapshot must never evict a
+        // native recovery point. Only rotate the class just uploaded.
+        let imports = super::imported(current);
+        names.retain(|s| records.contains_key(s) && super::imported(s) == imports);
         names.sort_unstable_by(|a, b| b.cmp(a));
         names.dedup();
         if !names.iter().any(|s| s == current) {
             return Err("远端列表尚未显示新备份，未清理".into());
         }
         let refs: Vec<_> = names.iter().map(String::as_str).collect();
+        let policy = if imports { Policy::imports() } else { policy };
         let expired = policy.expired(&refs, unix_now_secs());
         if !expired.iter().any(|name| *name != current) {
             return Ok(0);
@@ -228,17 +232,8 @@ impl Backups {
             let new = archive::unpack(&root, &body, name.as_deref(), &defaults, &key)?;
             let mut items = snapshots(&root).map_err(|_| FAILED)?;
             items.sort_by_key(|s| s.name != new);
-            prune(
-                &root,
-                &items,
-                Policy {
-                    recent: 2,
-                    ..Default::default()
-                },
-                true,
-                &defaults,
-            )
-            .map_err(|_| "快照已导入，但旧导入文件清理失败，请检查本地列表")?;
+            prune(&root, &items, Policy::imports(), true, &defaults)
+                .map_err(|_| "快照已导入，但旧导入文件清理失败，请检查本地列表")?;
             Ok(new)
         })
         .await

@@ -648,21 +648,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn busy_verification_does_not_count_as_a_failed_job() {
+        let dir = Temp::new();
+        let app = dir.app().await;
+        let c = app.control.as_ref().unwrap();
+        let guard = c.backups.job.lock().await;
+        for manual in [false, true] {
+            assert_eq!(
+                c.backups.verify(&app, manual).await.unwrap_err(),
+                crate::admin::jobs::BUSY
+            );
+        }
+        assert_eq!(
+            c.store.jobs().await.unwrap()["items"],
+            serde_json::json!([])
+        );
+        drop(guard);
+        assert!(c.backups.verify(&app, false).await.is_err());
+        assert_eq!(
+            c.store.jobs().await.unwrap()["items"][0]["status"],
+            "failed"
+        );
+        c.backups.run(&app, true).await.unwrap();
+        c.backups.verify(&app, false).await.unwrap();
+        let jobs = c.store.jobs().await.unwrap();
+        assert_eq!(jobs["items"][0]["status"], "ok");
+        assert_eq!(jobs["items"][0]["kind"], "verify");
+    }
+
+    #[tokio::test]
     async fn verification_checks_invalid_markers_and_corrupt_sqlite_without_mutating_sources() {
         let dir = Temp::new();
         let app = dir.app().await;
         let c = app.control.as_ref().unwrap();
-        assert!(c.backups.verify(&app).await.is_err());
+        assert!(c.backups.verify(&app, true).await.is_err());
         let first = c.backups.run(&app, true).await.unwrap();
         let name = first["items"][0]["name"].as_str().unwrap();
         c.backups.run(&app, true).await.unwrap();
-        assert!(c.backups.verify(&app).await.unwrap().starts_with("2 "));
+        assert!(c
+            .backups
+            .verify(&app, true)
+            .await
+            .unwrap()
+            .starts_with("2 "));
         let path = dir.0.join("backups").join(name);
         fs::write(path.join(MARKER), b"broken marker").unwrap();
-        assert!(c.backups.verify(&app).await.unwrap_err().contains(name));
+        assert!(c
+            .backups
+            .verify(&app, true)
+            .await
+            .unwrap_err()
+            .contains(name));
         fs::write(path.join(MARKER), marker(name)).unwrap();
         fs::write(path.join(DATABASE), b"broken sqlite").unwrap();
-        assert!(c.backups.verify(&app).await.unwrap_err().contains(name));
+        assert!(c
+            .backups
+            .verify(&app, true)
+            .await
+            .unwrap_err()
+            .contains(name));
         assert_eq!(fs::read(path.join(DATABASE)).unwrap(), b"broken sqlite");
         assert_eq!(fs::read_dir(dir.0.join("backups")).unwrap().count(), 2);
         c.store.quick_check().await.unwrap();
@@ -684,7 +728,7 @@ mod tests {
         let new = repaired["items"][0]["name"].as_str().unwrap();
         assert_ne!(new, name);
         b.preview_restore(&app, new.to_owned()).await.unwrap();
-        assert!(b.verify(&app).await.unwrap_err().contains(name));
+        assert!(b.verify(&app, true).await.unwrap_err().contains(name));
         assert_eq!(b.run(&app, false).await.unwrap(), repaired);
         assert_eq!(fs::read(path).unwrap(), b"broken sqlite");
     }

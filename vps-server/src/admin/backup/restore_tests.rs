@@ -40,6 +40,66 @@ async fn change_settings(app: &AppState) {
 }
 
 #[tokio::test]
+async fn preview_uses_the_same_current_settings_as_confirmation() {
+    let dir = Temp::new();
+    let app = dir.app().await;
+    let c = app.control.as_ref().unwrap();
+    let target = c.settings();
+    let name = snapshot(&app).await;
+    change_settings(&app).await;
+    let preview = c.backups.preview_restore(&app, name.clone()).await.unwrap();
+    assert_eq!(preview["current"], json!(c.settings().as_ref()));
+    assert_eq!(preview["settings"], json!(target.as_ref()));
+    assert_ne!(preview["current"], preview["settings"]);
+    change_settings(&app).await;
+    let token = preview["token"].as_str().unwrap().to_owned();
+    assert!(c.backups.restore(&app, name, token).await.is_err());
+    assert_eq!(snapshots(&dir.0).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn duplicate_business_keys_fail_preview_verification_and_daily_selection() {
+    let dir = Temp::new();
+    let app = dir.app().await;
+    let c = app.control.as_ref().unwrap();
+    c.store.record(Some(KEY), false, 10);
+    c.store.traffic_add(Some(KEY), "media", 12);
+    for table in ["instances", "hourly", "traffic"] {
+        let name = snapshot(&app).await;
+        let path = dir.0.join("backups").join(&name).join(DATABASE);
+        let db = Connection::open(path).unwrap();
+        // Reproduce a legacy table without the destination's primary key.
+        db.execute_batch(&format!(
+            "ALTER TABLE {table} RENAME TO old_rows;
+             CREATE TABLE {table} AS SELECT * FROM old_rows;
+             INSERT INTO {table} SELECT * FROM old_rows;
+             DROP TABLE old_rows;"
+        ))
+        .unwrap();
+        let check: String = db
+            .query_row("PRAGMA quick_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(check, "ok");
+        drop(db);
+        assert!(
+            c.backups.preview_restore(&app, name.clone()).await.is_err(),
+            "{table}"
+        );
+        assert!(c
+            .backups
+            .verify(&app, true)
+            .await
+            .unwrap_err()
+            .contains(&name));
+    }
+    c.backups.run(&app, false).await.unwrap();
+    let items = snapshots(&dir.0).unwrap();
+    assert_eq!(items.len(), 4);
+    assert!(items[0].name.contains("-auto-"));
+    token(&app, &items[0].name).await;
+}
+
+#[tokio::test]
 async fn oversized_startup_defaults_are_previewed_and_restored_with_target_defaults() {
     let dir = Temp::new();
     let app = dir.app().await;

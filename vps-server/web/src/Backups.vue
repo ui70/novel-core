@@ -201,7 +201,7 @@ function restored(backup:string) {
         <code>{{ confirm.name }}</code>
         <template v-if="confirm.upload">
           <p>将运行设置、实例策略、统计和流量加密上传至 {{ provider }}。请妥善保存服务器配置的加密口令。</p>
-          <p v-if="transfer.policy.remote_prune" class="alert">上传验证成功后，将永久删除本机确认上传且超出保留范围的远端快照。</p>
+          <p v-if="transfer.policy.remote_prune" class="alert">上传验证成功后，仅清理本机确认上传的同类远端快照。{{ confirm.name.includes('-imported-') ? '导入快照单独保留最近 2 份。' : '原生快照按保留策略轮转。' }}删除后无法撤销。</p>
         </template>
         <p v-else>下载并校验后新增本地快照，随后打开预检。下载和导入的快照共保留最近 2 份，更早的会被删除。只有确认恢复才会覆盖当前数据。</p>
         <p v-if="failure" role="alert" class="alert">{{ failure }}</p>

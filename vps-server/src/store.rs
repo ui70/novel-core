@@ -222,6 +222,18 @@ impl Store {
         self.observe(key, true, failed, elapsed_ms, 0);
     }
 
+    // Update last_seen without counting a request until a response is created.
+    pub(crate) fn touch_instance(&self, key: &str) {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).add(
+            unix_now_secs(),
+            key,
+            false,
+            false,
+            0,
+            0,
+        );
+    }
+
     pub fn media(&self, key: &str, bytes: u64) {
         self.observe(Some(key), false, false, 0, bytes);
     }

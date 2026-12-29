@@ -78,38 +78,39 @@ pub(super) struct Run {
 
 async fn execute(app: &AppState, kind: Kind, manual: bool) -> Result<(), String> {
     let control = app.control.as_ref().ok_or("管理服务未启用")?;
-    let (key, action) = match (kind, manual) {
-        (Kind::Cache, true) => ("cache", "手动缓存维护"),
-        (Kind::Cache, false) => ("cache", "自动清理"),
-        (Kind::Verify, true) => ("verify", "手动备份校验"),
-        (Kind::Verify, false) => ("verify", "自动备份校验"),
+    let action = match (kind, manual) {
+        (Kind::Cache, true) => "手动缓存维护",
+        (Kind::Cache, false) => "自动清理",
+        (Kind::Verify, true) => "手动备份校验",
+        (Kind::Verify, false) => "自动备份校验",
     };
     let mut changed = false;
-    let result = control
-        .track_job(key, manual, async {
-            match kind {
-                Kind::Cache => {
+    let result = match kind {
+        Kind::Cache => {
+            control
+                .track_job("cache", manual, async {
                     let data = control.cache.maintain(&app.config.data_dir).await?;
                     changed = data["files"].as_u64().unwrap_or_default() > 0;
                     Ok(format!(
                         "清理 {} 个文件，{} 字节，其中低空间清理 {} 个，跳过 {} 个",
                         data["files"], data["bytes"], data["pressure_files"], data["skipped"]
                     ))
-                }
-                Kind::Verify => {
-                    let result = control.backups.verify(app).await;
-                    if !matches!(&result, Err(e) if e == BUSY) {
-                        *control
-                            .jobs
-                            .verification
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(result.is_err());
-                    }
-                    result
-                }
+                })
+                .await
+        }
+        Kind::Verify => {
+            let result = control.backups.verify(app, manual).await;
+            if matches!(&result, Err(e) if e == BUSY) {
+                return result.map(|_| ());
             }
-        })
-        .await;
+            *control
+                .jobs
+                .verification
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(result.is_err());
+            result
+        }
+    };
     if manual || changed || matches!(kind, Kind::Verify) {
         match &result {
             Ok(detail) => control.audit(action, detail).await,

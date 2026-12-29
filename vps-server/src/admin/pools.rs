@@ -39,6 +39,7 @@ struct Row {
     last_seen: i64,
     devices: Option<usize>,
     low: bool,
+    empty: bool,
     min_devices: usize,
     max_devices: usize,
     state: &'static str,
@@ -214,8 +215,9 @@ impl Sampler {
             active_faults += usize::from(load_error || failed || unavailable);
             sample.devices += count;
             sample.low += usize::from(low);
-            sample.abnormal +=
-                usize::from(matches!(state, "empty" | "load_failed" | "save_failed"));
+            // Capacity is independent of the current operation. An empty
+            // pool remains unavailable while registration is in progress.
+            sample.abnormal += usize::from(empty || load_error || t.saving_failed);
             sample.refilling += usize::from(t.refilling);
             snapshot.encrypted += usize::from(encrypted);
             if state != old.state {
@@ -227,6 +229,7 @@ impl Sampler {
                 last_seen,
                 devices: Some(count),
                 low,
+                empty,
                 min_devices: MIN_POOL_SIZE,
                 max_devices: MAX_POOL_SIZE,
                 state,
@@ -262,6 +265,7 @@ impl Sampler {
                 last_seen,
                 devices: None,
                 low: false,
+                empty: false,
                 min_devices: MIN_POOL_SIZE,
                 max_devices: MAX_POOL_SIZE,
                 state: "load_failed",
@@ -383,8 +387,8 @@ impl Snapshot {
         let unknown = count("unknown");
         let saved = self.rows.iter().filter(|r| r.last_saved_at != 0).count();
         let failed = self.rows.iter().filter(|r| r.saving_failed).count();
-        let low = count("low");
-        let empty = count("empty");
+        let low = self.rows.iter().filter(|r| r.low && !r.empty).count();
+        let empty = self.rows.iter().filter(|r| r.empty).count();
         let refilling = self.rows.iter().filter(|r| r.refilling).count();
         let level = |error: bool, warn: bool| {
             if error {
