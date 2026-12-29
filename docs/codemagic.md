@@ -2,7 +2,7 @@
 
 九平台预检和发版默认走 GitHub Actions 的 [Build core](../.github/workflows/build-core.yml)。
 手动勾选 `validate_release` 可预检，推送匹配当前版本的 `core-v*` 标签会触发正式发版和
-`novel-sound` 同步 PR。三份 iOS 静态库默认在 iDroid 中编译，模拟器验证见
+`novel-sound` 同步 PR。三份 iOS 静态库和两份 macOS 动态库默认在 iDroid 中编译，本地模拟器验证见
 [iOS 核心构建与验证](ios-core-report.md)。
 
 [codemagic.yaml](../codemagic.yaml) 保留两条独立的手动工作流。仅需备用验证时选

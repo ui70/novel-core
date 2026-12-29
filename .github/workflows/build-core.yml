@@ -14,6 +14,7 @@ on:
       - 'scripts/**'
       - '.github/workflows/build-core.yml'
       - '.github/workflows/build-ios.yml'
+      - '.github/actions/build-idroid/**'
   push:
     branches: [main]
     tags: ['core-v*']
@@ -28,20 +29,11 @@ on:
       - 'scripts/**'
       - '.github/workflows/build-core.yml'
       - '.github/workflows/build-ios.yml'
+      - '.github/actions/build-idroid/**'
   workflow_dispatch:
     inputs:
       validate_release:
         description: Build all nine libraries and run static iOS SDK/link validation without publishing
-        required: false
-        type: boolean
-        default: false
-      intel_preflight:
-        description: Use Intel hosts for both macOS libraries in static branch preflights
-        required: false
-        type: boolean
-        default: false
-      verify_ios_runtime:
-        description: With validate_release, also run Flutter iOS simulator runtime handshakes for bridge or binding changes
         required: false
         type: boolean
         default: false
@@ -51,8 +43,7 @@ permissions:
   actions: read
 
 concurrency:
-  # A full manual validation can wait on macOS runners. Keep main's
-  # checks-only pushes independent, without changing PR or tag groups.
+  # Keep main checks independent of a full manual validation on the same ref.
   group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'core-checks' || 'core' }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -124,12 +115,7 @@ jobs:
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.validate_release)
-    # Only change the host for desktop cross-compilation. Leave the separate
-    # iDroid build and simulator runtime hosts under build-ios.yml.
-    runs-on: >-
-      ${{ github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' &&
-          inputs.validate_release && inputs.intel_preflight && !inputs.verify_ios_runtime &&
-          startsWith(matrix.platform, 'macos-') && 'macos-15-intel' || matrix.runner }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -144,10 +130,6 @@ jobs:
             python: python
           - platform: linux-x86_64
             runner: ubuntu-24.04
-          - platform: macos-arm64
-            runner: macos-15
-          - platform: macos-x86_64
-            runner: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -172,12 +154,39 @@ jobs:
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.validate_release)
     uses: ./.github/workflows/build-ios.yml
-    with:
-      verify_ios_runtime: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_ios_runtime }}
+
+  macos:
+    name: Build both macOS libraries with iDroid
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.validate_release)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: source
+          persist-credentials: false
+      - uses: ./source/.github/actions/build-idroid
+        with:
+          platform: macos
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: core-macos-arm64
+          path: source/dist/macos-arm64/*
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: core-macos-x86_64
+          path: source/dist/macos-x86_64/*
+          if-no-files-found: error
+          retention-days: 14
 
   assemble:
     name: Validate iOS static checks and Release assembly
-    needs: [checks, build, ios]
+    needs: [checks, build, ios, macos]
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.validate_release)
@@ -193,14 +202,7 @@ jobs:
       - name: Download libraries and their validation records from this run
         run: gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'core-*' --dir incoming
       - name: Assemble and validate all nine libraries
-        env:
-          REQUIRE_IOS_RUNTIME: ${{ github.event_name == 'workflow_dispatch' && inputs.verify_ios_runtime }}
-        run: |
-          args=()
-          if [ "$REQUIRE_IOS_RUNTIME" = "true" ]; then
-            args+=(--require-ios-runtime)
-          fi
-          python3 scripts/build_core.py assemble "${args[@]}"
+        run: python3 scripts/build_core.py assemble
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: assembly-verification
@@ -211,7 +213,7 @@ jobs:
   release:
     name: Private Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/core-v')
-    needs: [checks, build, ios, assemble]
+    needs: [checks, build, ios, macos, assemble]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

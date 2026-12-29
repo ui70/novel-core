@@ -202,18 +202,20 @@ class GitHubFallbackContractTests(unittest.TestCase):
             "android-armv7",
             "windows-x64",
             "linux-x86_64",
-            "macos-arm64",
-            "macos-x86_64",
         ):
             with self.subTest(platform=platform):
                 self.assertIn(f"platform: {platform}", workflow)
+        for platform in ("macos-arm64", "macos-x86_64"):
+            with self.subTest(platform=platform):
+                self.assertIn(f"core-{platform}", workflow)
         for platform in ("ios-arm64", "ios-sim-arm64", "ios-sim-x86_64"):
             with self.subTest(platform=platform):
                 self.assertIn(f"core-{platform}", ios)
         self.assertIn("python3 scripts/test_codemagic.py", workflow)
         self.assertGreaterEqual(workflow.count("- 'codemagic.yaml'"), 2)
         self.assertIn("validate_release:", workflow)
-        self.assertIn("verify_ios_runtime:", workflow)
+        self.assertNotIn("verify_ios_runtime:", workflow)
+        self.assertNotIn("intel_preflight:", workflow)
 
 
 class CrossBuildContractTests(unittest.TestCase):
