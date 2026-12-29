@@ -98,14 +98,11 @@ impl Backups {
                 disk(move || {
                     let items = snapshots(&root)?;
                     let today = unix_now_secs() / DAY;
-                    // Any successful snapshot satisfies today's automatic run.
-                    if items
+                    // Only locally created snapshots satisfy today's automatic run.
+                    let already_backed_up = items
                         .iter()
-                        .any(|i| !imported(&i.name) && i.time / DAY == today)
-                    {
-                        return Ok(false);
-                    }
-                    Ok(true)
+                        .any(|i| !imported(&i.name) && i.time / DAY == today);
+                    Ok(!already_backed_up)
                 })
                 .await
             };
