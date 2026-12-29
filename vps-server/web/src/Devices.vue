@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { CircleGauge, Download, Layers, RefreshCw, Search, Stethoscope, TriangleAlert } from '@lucide/vue'
 import { dateTime, downloadJson, duration, fmt, message, shortKey, useApi, useResource, type Dashboard } from './dashboard'
 import DevicePoolEvents from './DevicePoolEvents.vue'
+import DevicePoolStorage from './DevicePoolStorage.vue'
 import DevicePoolTrend from './DevicePoolTrend.vue'
 import Empty from './Empty.vue'
 import InstanceDetail from './InstanceDetail.vue'
@@ -83,7 +84,7 @@ async function diagnose() {
 </script>
 
 <template>
-  <Tabs v-model="tab" label="设备池视图" :options="['概览','设备池列表','事件日志','诊断']"
+  <Tabs v-model="tab" label="设备池视图" :options="['概览','设备池列表','存储','事件日志','诊断']"
     :compact="{'设备池列表':'列表','事件日志':'事件'}" />
   <p v-if="error" class="alert" role="alert">{{ error }} <button class="link" @click="reload">重试</button></p>
   <template v-if="tab === '概览'">
@@ -148,6 +149,7 @@ async function diagnose() {
     <InstanceDetail v-if="selected" :instance="selected" :data="data" @saved="reload" @close="selected = ''" />
   </template>
 
+  <DevicePoolStorage v-else-if="tab === '存储'" :now="data.now" />
   <DevicePoolEvents v-else-if="tab === '事件日志'" :instance="logKey" :now="data.now" />
 
   <section v-else class="panel">

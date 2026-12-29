@@ -198,6 +198,13 @@ impl Cache {
         self.gate(key).read_owned().await
     }
 
+    pub(super) fn try_exclusive(
+        &self,
+        key: &str,
+    ) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+        self.gate(key).try_write_owned().ok()
+    }
+
     pub fn configure(&self, policy: CachePolicy) {
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         state.policy = policy;

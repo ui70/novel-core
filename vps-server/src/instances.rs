@@ -265,6 +265,22 @@ impl InstanceRegistry {
             .collect()
     }
 
+    pub(crate) fn loaded_activity(&self) -> HashMap<String, i64> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .iter()
+            .map(|(instance, entry)| (instance_dir_key(instance), entry.last_seen))
+            .collect()
+    }
+
+    /// Prevent creation or retirement during the final on-disk check.
+    pub(crate) fn try_hold_unloaded(&self, key: &str) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let guard = self.create_lock.try_lock().ok()?;
+        (!self.loaded_keys().iter().any(|loaded| loaded == key)).then_some(guard)
+    }
+
     pub fn contains(&self, instance: &str) -> bool {
         self.inner
             .lock()

@@ -10,6 +10,8 @@ mod host;
 mod jobs;
 mod maintenance;
 mod operations;
+mod pool_files;
+mod pool_storage;
 mod pools;
 mod recovery;
 mod reports;
@@ -91,6 +93,7 @@ struct AdminState {
     update_check: updates::UpdateCheck,
     diagnostic: tokio::sync::Mutex<()>,
     recovery: recovery::Previews,
+    storage: pool_storage::Storage,
 }
 
 pub fn router(app: AppState, config: AdminConfig) -> Result<Router, String> {
@@ -109,6 +112,7 @@ pub fn router(app: AppState, config: AdminConfig) -> Result<Router, String> {
         update_check: updates::UpdateCheck::from_env(),
         diagnostic: tokio::sync::Mutex::new(()),
         recovery: Default::default(),
+        storage: Default::default(),
         started: Instant::now(),
         switch: tokio::sync::Mutex::new(()),
     });
@@ -124,6 +128,10 @@ pub fn router(app: AppState, config: AdminConfig) -> Result<Router, String> {
         .route("/api/rankings", get(stability::rankings))
         .route("/api/resources", get(host::history))
         .route("/api/pools", get(pools::list))
+        .route("/api/pools/storage", get(pool_storage::list))
+        .route("/api/pools/storage/protect", post(pool_storage::protect))
+        .route("/api/pools/storage/preview", post(pool_storage::preview))
+        .route("/api/pools/storage/clean", post(pool_storage::clean))
         .route("/api/pools/history", get(pools::history))
         .route("/api/pools/events", get(pools::events))
         .route("/api/pools/diagnostics", post(pools::diagnostics))
