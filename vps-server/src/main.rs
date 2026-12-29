@@ -163,6 +163,7 @@ async fn run() -> Result<(), String> {
     let mut state = app::AppState::new(instances.clone(), server_cfg, shutdown.clone());
     // Turning off the HTTP panel must not remove previously enforced policies.
     if admin_cfg.is_some()
+        || std::env::var("NOVEL_CORE_CLUSTER_BACKENDS").is_ok_and(|s| !s.is_empty())
         || std::env::var("NOVEL_CORE_HUB_URL").is_ok_and(|s| !s.is_empty())
         || state
             .config

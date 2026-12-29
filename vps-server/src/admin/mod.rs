@@ -7,12 +7,14 @@ mod backup;
 pub(crate) mod cache;
 mod control;
 mod fleet;
+pub(crate) mod gateway;
 mod host;
 mod jobs;
 mod maintenance;
 mod operations;
 mod recovery;
 mod reports;
+mod rollout;
 mod stability;
 mod updates;
 pub(crate) mod upstream;
@@ -115,6 +117,16 @@ pub fn router(app: AppState, config: AdminConfig) -> Result<Router, String> {
     let router = Router::new()
         .route("/api/dashboard", get(dashboard))
         .route("/api/fleet", get(fleet::list).post(fleet::manage))
+        .route(
+            "/api/fleet/batch",
+            post(fleet::batch).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/fleet/rollout",
+            get(rollout::status)
+                .post(rollout::manage)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route(
             "/api/reports/daily",
             get(reports::preview).post(reports::configure),
