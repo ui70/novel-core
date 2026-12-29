@@ -70,8 +70,11 @@ jobs:
           cargo test --manifest-path vps-server/Cargo.toml --locked
           wait "$lint"
           wait "$fmt"
-      - name: Validate deploy script syntax
-        run: bash -n deploy/vps/deploy.sh
+      - name: Validate deploy script and exercise rollback
+        run: |
+          bash -n deploy/vps/deploy.sh
+          bash -n deploy/vps/test_rollback.sh
+          bash deploy/vps/test_rollback.sh
 
   # Public PRs upload only a checksum, so the build can run alongside checks.
   build-linux:

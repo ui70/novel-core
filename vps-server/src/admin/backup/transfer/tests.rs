@@ -60,6 +60,36 @@ fn configure(app: &mut AppState, endpoint: &str) {
 }
 
 #[tokio::test]
+async fn stale_retention_update_preserves_saved_policy() {
+    let dir = Temp::new();
+    let app = dir.app().await;
+    let c = app.control.as_ref().unwrap();
+    let panel = router(app.clone(), admin()).unwrap();
+    let cookie = login(&panel).await;
+    let expected = Policy::default();
+    let save = |policy: Policy| {
+        panel.clone().oneshot(post_request(
+            "/api/backups/retention",
+            &json!({"expected":expected,"policy":policy}).to_string(),
+            &cookie,
+        ))
+    };
+    let saved = Policy {
+        recent: 30,
+        ..expected
+    };
+    assert_eq!(save(saved).await.unwrap().status(), StatusCode::NO_CONTENT);
+    let stale = Policy {
+        daily: 3,
+        ..expected
+    };
+    assert_eq!(save(stale).await.unwrap().status(), StatusCode::CONFLICT);
+    assert_eq!(c.backups.policy(), saved);
+    let stored = c.store.backup_policy().await.unwrap().unwrap();
+    assert_eq!(serde_json::from_str::<Policy>(&stored).unwrap(), saved);
+}
+
+#[tokio::test]
 async fn offsite_round_trip_and_conditional_retention() {
     let files = Objects::default();
     files.lock().await.insert(OTHER.to_owned(), vec![1]);
@@ -100,7 +130,13 @@ async fn offsite_round_trip_and_conditional_retention() {
         ..Default::default()
     };
     assert_eq!(
-        post("retention", json!(policy)).await.unwrap().status(),
+        post(
+            "retention",
+            json!({"expected":Policy::default(),"policy":policy})
+        )
+        .await
+        .unwrap()
+        .status(),
         204
     );
     let mut names = vec![];
@@ -126,12 +162,16 @@ async fn offsite_round_trip_and_conditional_retention() {
     let latest = &names[2];
     let listed = value(post("remote/list", json!({})).await.unwrap()).await;
     assert_eq!(listed["items"][0]["name"], *latest);
+    let expected = policy;
     let policy = Policy {
         remote_prune: true,
         ..policy
     };
     assert_eq!(
-        post("retention", json!(policy)).await.unwrap().status(),
+        post("retention", json!({"expected":expected,"policy":policy}))
+            .await
+            .unwrap()
+            .status(),
         204
     );
     // A partially uploaded object must not displace a known-good one.

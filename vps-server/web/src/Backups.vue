@@ -175,7 +175,7 @@ function restored(backup:string) {
         <p v-if="!backups.items.length">没有可导出的快照，请先在「本地备份」创建备份。</p>
       </template>
       <div v-show="tab === '保留策略'">
-        <Retention :policy="transfer.policy" :configured="!!provider" :busy="busy" @saved="policySaved" />
+        <Retention :policy="transfer.policy" :configured="!!provider" :busy="busy" @saved="policySaved" @reload="reload" />
       </div>
       <template v-if="(local || remote) && rows.length">
         <article v-for="item in rows.slice((page-1)*size,page*size)" :key="item.name">

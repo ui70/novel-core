@@ -7,8 +7,25 @@ use serde_json::{json, Value};
 const DAY: i64 = 86_400;
 
 pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
+    // The panel retains only 100 starts and 30 runs per backup job type.
+    // Fold evicted rows into UTC counters in the same transaction as deletion.
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS daily_report (
+        "CREATE TABLE IF NOT EXISTS report_evictions (
+            day INTEGER NOT NULL, kind TEXT NOT NULL, total INTEGER NOT NULL,
+            succeeded INTEGER NOT NULL, PRIMARY KEY(day,kind)
+        ) WITHOUT ROWID;
+        CREATE TRIGGER IF NOT EXISTS report_evicted_start AFTER DELETE ON service_runs
+        BEGIN
+            INSERT INTO report_evictions VALUES (OLD.started_at/86400,'start',1,0)
+            ON CONFLICT(day,kind) DO UPDATE SET total=total+1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS report_evicted_job AFTER DELETE ON maintenance_runs
+        WHEN OLD.kind IN ('backup','verify') AND OLD.finished_at IS NOT NULL
+        BEGIN
+            INSERT INTO report_evictions VALUES (OLD.finished_at/86400,OLD.kind,1,OLD.status='ok')
+            ON CONFLICT(day,kind) DO UPDATE SET total=total+1,succeeded=succeeded+excluded.succeeded;
+        END;
+        CREATE TABLE IF NOT EXISTS daily_report (
             id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0,
             minute INTEGER NOT NULL DEFAULT 5 CHECK(minute BETWEEN 0 AND 1439),
             revision INTEGER NOT NULL DEFAULT 1, active_from INTEGER NOT NULL DEFAULT 0,
@@ -184,7 +201,15 @@ fn render(db: &Connection, day: i64) -> rusqlite::Result<String> {
     let active = count("SELECT count(DISTINCT key) FROM hourly WHERE key<>'' AND requests>0 AND hour>=?1 AND hour<?2")?;
     let alerts =
         count("SELECT count(*) FROM alert_events WHERE state='firing' AND time>=?1 AND time<?2")?;
-    let starts = count("SELECT count(*) FROM service_runs WHERE started_at>=?1 AND started_at<?2")?;
+    let evicted = |kind: &str| -> rusqlite::Result<(i64, i64)> {
+        db.query_row(
+            "SELECT coalesce(sum(total),0),coalesce(sum(succeeded),0) FROM report_evictions WHERE day=?1 AND kind=?2",
+            params![day / DAY, kind],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    };
+    let starts = count("SELECT count(*) FROM service_runs WHERE started_at>=?1 AND started_at<?2")?
+        + evicted("start")?.0;
     let bytes: i64 = db.query_row(
         "SELECT coalesce(sum(bytes),0) FROM traffic WHERE day=?1",
         [day / DAY],
@@ -203,13 +228,14 @@ fn render(db: &Connection, day: i64) -> rusqlite::Result<String> {
         },
     )?;
     let jobs = |kind: &str| {
+        let (older, successful) = evicted(kind)?;
         db.query_row(
             "SELECT count(*),count(*) FILTER (WHERE status='ok') FROM maintenance_runs
          WHERE kind=?1 AND finished_at>=?2 AND finished_at<?3",
             params![kind, day, day + DAY],
             |r| {
-                let total: i64 = r.get(0)?;
-                let ok: i64 = r.get(1)?;
+                let total = r.get::<_, i64>(0)? + older;
+                let ok = r.get::<_, i64>(1)? + successful;
                 Ok(if total == 0 {
                     "无完成记录".to_owned()
                 } else {
@@ -277,6 +303,39 @@ mod tests {
             assert!(text.contains(part), "{text}");
         }
         assert!(!text.contains("private"));
+    }
+
+    #[tokio::test]
+    async fn daily_report_counts_runs_after_panel_history_rolls_over() {
+        let dir = std::env::temp_dir().join(format!("report-rollover-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let store = Store::open(&dir).unwrap();
+        let now = crate::auth::unix_now_secs();
+        let day = yesterday(now);
+        store
+            .run(Flush::None, move |db| {
+                db.execute_batch(&format!(
+                    "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<100)
+                 INSERT INTO service_runs(started_at,last_seen,status,version)
+                   SELECT {day},{day},'clean','test' FROM seq;
+                 WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<30)
+                 INSERT INTO maintenance_runs(kind,manual,started_at,finished_at,status,detail)
+                   SELECT 'backup',0,{day},{day},iif(n=1,'ok','failed'),'' FROM seq;"
+                ))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store.begin_run("test").await.unwrap();
+        store.begin_job("backup", false, now).await.unwrap();
+        drop(store);
+        let store = Store::open(&dir).unwrap();
+        let preview = store.daily_preview(now).await.unwrap();
+        let text = preview["text"].as_str().unwrap();
+        assert!(text.contains("服务启动 100 次"), "{text}");
+        assert!(text.contains("备份 1/30 成功"), "{text}");
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

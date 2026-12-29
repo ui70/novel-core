@@ -322,7 +322,7 @@ sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile &&
 
 ## 升级与自动回滚
 
-`upgrade` 会先记录当前版本到 `/opt/novel-core/previous`，再原子切换 `/opt/novel-core/current` 并重启服务。若 15 秒内 `/healthz` 未返回 200，脚本会**自动原子回滚**到上一版本并恢复服务：
+`upgrade` 会先记录当前版本到 `/opt/novel-core/previous`，再原子切换 `/opt/novel-core/current` 并重启服务。若启动失败或健康检查超时，脚本会自动切回上一版本。自动和手动回滚都会在切回后重置该服务的 systemd 启动次数限制，再重启并检查 `/healthz`。即使旧版恢复正常，升级命令仍返回失败。若旧版也无法启动，请检查 `journalctl -u novel-core-server`。
 
 ```bash
 # 本地二进制升级

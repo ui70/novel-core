@@ -215,6 +215,24 @@ export function downloadJson(data: unknown, filename: string) {
   download(new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'}), filename)
 }
 
+function requestSignal(ms: number, parent?: AbortSignal): AbortSignal {
+  if (parent?.aborted) return parent
+  if (typeof AbortSignal.timeout === 'function') {
+    if (!parent) return AbortSignal.timeout(ms)
+    if (typeof AbortSignal.any === 'function') return AbortSignal.any([parent, AbortSignal.timeout(ms)])
+  }
+  // Older browsers need both the deadline and navigation cancellation during body reads.
+  const controller = new AbortController()
+  const cancel = () => {
+    clearTimeout(timer)
+    parent?.removeEventListener('abort', cancel)
+    controller.abort()
+  }
+  const timer = window.setTimeout(cancel, ms)
+  parent?.addEventListener('abort', cancel, {once: true})
+  return controller.signal
+}
+
 export function useDashboard() {
   const dashboard = shallowRef<Dashboard>()
   const busy = ref(false)
@@ -235,13 +253,13 @@ export function useDashboard() {
 
   async function fetchAdmin(path: string, body?: object, signal?: AbortSignal) {
     const longTask = path.startsWith('backups') || path === 'jobs/run'
-    const timeout = AbortSignal.timeout(body && longTask ? 300000 : body ? 45000 : 12000)
+    const timeout = body && longTask ? 300000 : body ? 45000 : 12000
     const binary = body instanceof Blob
     const response = await fetch('/api/' + path, {
       method: body ? 'POST' : 'GET',
       headers: body ? { 'Content-Type': binary ? 'application/octet-stream' : 'application/json', 'X-Admin-Request': '1' } : {},
       body: binary ? body : JSON.stringify(body),
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      signal: requestSignal(timeout, signal),
       cache: 'no-store',
     }).catch(() => {
       throw new Error(body ? '无法确认操作结果，请刷新查看' : '暂时无法获取数据，请检查网络')
@@ -285,7 +303,7 @@ export function useDashboard() {
     const controller = pending = new AbortController()
     try {
       const response = await fetch('/api/dashboard', {
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]),
+        signal: requestSignal(12000, controller.signal),
         cache: 'no-store',
       })
       if (controller.signal.aborted) return
@@ -321,7 +339,7 @@ export function useDashboard() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-Admin-Request': '1' },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(15000),
+        signal: requestSignal(15000),
       })
       if (!response.ok) {
         if (response.status === 401) dashboard.value = undefined

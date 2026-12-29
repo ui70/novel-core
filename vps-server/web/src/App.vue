@@ -49,10 +49,18 @@ window.addEventListener('hashchange', () => {
   window.scrollTo(0, 0)
 })
 
-const dark = ref(localStorage.getItem('theme') ? localStorage.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches)
+function initialDarkMode() {
+  try {
+    const theme = localStorage.getItem('theme')
+    if (theme === 'dark' || theme === 'light') return theme === 'dark'
+  } catch { /* The browser may block local storage. */ }
+  return matchMedia('(prefers-color-scheme: dark)').matches
+}
+const dark = ref(initialDarkMode())
 watch(dark, value => {
   document.documentElement.classList.toggle('dark', value)
-  localStorage.theme = value ? 'dark' : 'light'
+  try { localStorage.setItem('theme', value ? 'dark' : 'light') }
+  catch { /* Keep the selected theme for this page. */ }
 }, {immediate: true})
 
 const {dashboard: data, starting, refresh, refreshing, busy, submit, error, loginNotice} = useDashboard()
@@ -187,7 +195,7 @@ function confirmToggle() {
               </button>
             </header>
             <p v-if="data.env_disabled">环境变量 NOVEL_CORE_DISABLED 已启用。请先修改服务器配置并重启进程。</p>
-            <p v-else>停用后，业务接口和健康检查将返回 503，客户端将切回本地核心。管理面板仍可访问。</p>
+            <p v-else>停用后，业务接口和健康检查将返回 503。能否回退到本地核心取决于客户端的路由模式。管理面板仍可访问。</p>
             <dl>
               <div><dt>服务版本</dt><dd>{{ data.version }}</dd></div>
               <div><dt>文件停用开关</dt><dd>{{ data.file_disabled ? '已启用' : '未启用' }}</dd></div>

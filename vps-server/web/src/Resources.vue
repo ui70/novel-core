@@ -30,9 +30,11 @@ const invalid = computed(() => {
 })
 function applyRange() {
   if (invalid.value) return
-  applied.value = 'resources?start=' + Date.parse(from.value) / 1000 + '&end=' + Date.parse(until.value) / 1000
+  const url = 'resources?start=' + Date.parse(from.value) / 1000 + '&end=' + Date.parse(until.value) / 1000
+  if (applied.value === url) reload()
+  else applied.value = url
 }
-const { data, error } = useResource<History>(() => query.value, () => hours.value ? Math.floor(now / 60) : 0)
+const { data, error, reload } = useResource<History>(() => query.value, () => hours.value ? Math.floor(now / 60) : 0)
 watch([from, until], () => applied.value = '')
 watch(query, () => cursor.value = undefined)
 const series = computed(() => data.value?.series ?? [])

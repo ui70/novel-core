@@ -24,7 +24,6 @@ cleanup_work_dir() {
         rm -rf "${WORK_DIR}"
     fi
 }
-trap cleanup_work_dir EXIT
 
 log() {
     printf '[deploy] %s\n' "$*" >&2
@@ -420,6 +419,13 @@ cmd_install() {
     log "Install complete (active release: ${release_dir})"
 }
 
+restart_rollback() {
+    # A crash loop in the failed release can exhaust StartLimitBurst before
+    # the health check expires. Reset only after switching to the old binary.
+    systemctl reset-failed "${SERVICE_NAME}" || die "Rollback could not reset the service start limit"
+    systemctl restart "${SERVICE_NAME}" || die "Rollback could not restart ${SERVICE_NAME}; check journalctl -u ${SERVICE_NAME}"
+}
+
 cmd_upgrade() {
     require_root
     local binary_arg="$1"
@@ -458,7 +464,7 @@ cmd_upgrade() {
         else
             rm -f "${PREVIOUS_LINK}"
         fi
-        systemctl restart "${SERVICE_NAME}" || true
+        restart_rollback
         if wait_for_healthz "${active_port}"; then
             err "Automatic rollback succeeded; previous release is healthy"
         else
@@ -493,7 +499,7 @@ cmd_rollback() {
         atomic_swap_symlink "${current_before}" "${PREVIOUS_LINK}"
     fi
 
-    systemctl restart "${SERVICE_NAME}"
+    restart_rollback
     local active_port
     active_port="$(read_configured_port "${port_arg}")"
     wait_for_healthz "${active_port}"
@@ -640,4 +646,7 @@ main() {
     esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    trap cleanup_work_dir EXIT
+    main "$@"
+fi

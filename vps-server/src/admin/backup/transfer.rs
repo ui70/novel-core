@@ -311,9 +311,16 @@ pub(in crate::admin) struct Export {
     credentials: auth::Credentials,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::admin) struct RetentionUpdate {
+    expected: Policy,
+    policy: Policy,
+}
+
 pub(in crate::admin) async fn retention(
     State(state): State<Arc<AdminState>>,
-    Json(policy): Json<Policy>,
+    Json(RetentionUpdate { expected, policy }): Json<RetentionUpdate>,
 ) -> Response {
     let c = &state.control;
     if !policy.valid() {
@@ -329,6 +336,9 @@ pub(in crate::admin) async fn retention(
     match tokio::spawn(async move {
         let _permit = permit;
         let _guard = c.backups.job.try_lock().map_err(|_| BUSY)?;
+        if c.backups.policy() != expected {
+            return Err("保留策略已变化，请重新加载后再编辑".into());
+        }
         c.store
             .save_backup_policy(json!(policy).to_string())
             .await?;

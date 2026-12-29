@@ -98,20 +98,20 @@ async function save(toggle: boolean) {
       </div>
       <form @submit.prevent="save(false)">
         <label>实例备注
-          <div class="search"><input v-model="note" aria-label="实例备注" maxlength="128" placeholder="添加便于识别的名称"></div>
+          <div class="search"><input v-model="note" :disabled="busy" aria-label="实例备注" maxlength="128" placeholder="添加便于识别的名称"></div>
         </label>
         <div class="fields">
           <label>限流方式
-            <select v-model="inherit">
+            <select v-model="inherit" :disabled="busy">
               <option :value="true">使用默认限流</option><option :value="false">自定义限流</option>
             </select>
           </label>
           <template v-if="!inherit">
             <label>每秒请求上限
-              <div class="search"><input v-model.number="rps" type="number" min="1" max="1000000" required></div>
+              <div class="search"><input v-model.number="rps" :disabled="busy" type="number" min="1" max="1000000" required></div>
             </label>
             <label>突发容量
-              <div class="search"><input v-model.number="burst" type="number" min="1" max="1000000" required></div>
+              <div class="search"><input v-model.number="burst" :disabled="busy" type="number" min="1" max="1000000" required></div>
             </label>
           </template>
           <small v-else>默认每秒 {{ fmt(data.settings.rate_limit_rps) }} 次，突发 {{ fmt(data.settings.rate_limit_burst) }} 次</small>

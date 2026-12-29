@@ -157,6 +157,10 @@ impl Writer {
                 "DELETE FROM traffic WHERE day < ?1",
                 [now.div_euclid(86400) - 29],
             )?;
+            tx.execute(
+                "DELETE FROM report_evictions WHERE day < ?1",
+                [now.div_euclid(86400) - 1],
+            )?;
         }
         tx.commit()?;
         if self.retry.dropped != 0 {

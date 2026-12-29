@@ -34,8 +34,9 @@ const checking = ref(false)
 const updateError = ref('')
 const releaseLink = computed(() => {
   const url = update.value?.url
-  if (!url || !URL.canParse(url)) return
-  const link = new URL(url)
+  if (!url) return
+  let link: URL
+  try { link = new URL(url) } catch { return }
   if (link.origin === 'https://github.com' && !link.username && !link.password) return link.href
 })
 

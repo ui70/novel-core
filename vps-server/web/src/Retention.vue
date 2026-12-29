@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import Modal from './Modal.vue'
-import { message, useApi } from './dashboard'
+import { AdminError, message, useApi } from './dashboard'
 
 export interface RetentionPolicy {
   recent:number
@@ -13,7 +13,7 @@ export interface RetentionPolicy {
 }
 
 const { policy, configured, busy } = defineProps<{policy:RetentionPolicy; configured:boolean; busy:boolean}>()
-const emit = defineEmits<{saved:[policy:RetentionPolicy]}>()
+const emit = defineEmits<{saved:[policy:RetentionPolicy]; reload:[]}>()
 const api = useApi()
 const fields = [
   ['recent', '最近快照', '份', 2, 30],
@@ -47,12 +47,15 @@ async function save() {
   error.value = ''
   saving.value = true
   try {
-    await api.request('backups/retention', draft.value)
+    await api.request('backups/retention', {expected:initial.value, policy:draft.value})
     reset(draft.value)
     saved.value = true
     confirming.value = false
     emit('saved', {...draft.value})
-  } catch (e) { error.value = message(e) }
+  } catch (e) {
+    error.value = message(e)
+    if (e instanceof AdminError && e.status === 409) emit('reload')
+  }
   finally { saving.value = false }
 }
 </script>

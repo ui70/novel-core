@@ -289,6 +289,7 @@ impl Backups {
             )
             .await?;
         control.apply_version(app, snapshot.settings, version).await;
+        control.observe(app, false).await;
         Ok(json!({"backup":backup}))
     }
 }
