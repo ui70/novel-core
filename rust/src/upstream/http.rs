@@ -379,7 +379,6 @@ impl HttpTransport {
             raw.extend_from_slice(&chunk);
         }
         let body_elapsed = body_started.map(|s| s.elapsed());
-        exchange.complete();
 
         let gzip_header = headers.iter().any(|(k, v)| {
             k.eq_ignore_ascii_case("content-encoding") && v.eq_ignore_ascii_case("gzip")
@@ -400,8 +399,10 @@ impl HttpTransport {
                 }
                 Err(error) => {
                     let result = if matches!(error, TransportError::TooLarge(_)) {
+                        exchange.finish(observer::Outcome::TooLarge);
                         "gunzip_over_limit"
                     } else {
+                        exchange.finish(observer::Outcome::LocalIo);
                         "gunzip_task"
                     };
                     let mut metrics =
@@ -424,6 +425,8 @@ impl HttpTransport {
         } else {
             raw
         };
+        // The decoded body can still exceed its limit even after an HTTP 200.
+        exchange.complete();
 
         if tracing {
             let mut metrics = HttpTraceMetrics::new("ok", request_body_len).with_response(response);
@@ -788,6 +791,37 @@ mod body_cap_tests {
             run(inflate_response(body, plain.len() - 1)),
             Err(TransportError::TooLarge(_))
         ));
+    }
+
+    #[test]
+    fn gzip_limit_is_reported_once_to_the_observer_and_gate() {
+        use observer::{Gate, Outcome, Sample, Service};
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct Probe(Mutex<Vec<Outcome>>);
+        impl Gate for Probe {
+            fn admit(&self, _: Service) -> Option<u64> {
+                Some(1)
+            }
+            fn finish(&self, _: u64, sample: Sample) {
+                self.0.lock().unwrap().push(sample.outcome);
+            }
+        }
+        let body = crate::crypto::gzip(&vec![b'x'; 4096]);
+        assert!(body.len() < 1024);
+        let url = serve_once(body);
+        let transport = HttpTransport::new(5).unwrap();
+        let gate = Arc::new(Probe::default());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let samples = observed.clone();
+        let result = run(observer::with_gate(
+            move |s| samples.lock().unwrap().push((s.status, s.outcome)),
+            Some(gate.clone()),
+            transport.request_with_limit("GET", &url, &[], None, None, Some(1024)),
+        ));
+        assert!(matches!(result, Err(TransportError::TooLarge(_))));
+        assert_eq!(*gate.0.lock().unwrap(), [Outcome::TooLarge]);
+        assert_eq!(*observed.lock().unwrap(), [(Some(200), Outcome::TooLarge)]);
     }
 
     #[test]

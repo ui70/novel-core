@@ -24,11 +24,19 @@ fn classify(url: &str) -> Service {
     match parsed.host_str().unwrap_or_default() {
         "reading.snssdk.com" | "novel.snssdk.com" => Service::Reading,
         "novelfm-hl.snssdk.com" | "api5-sinfonlineb.novelfm.com" => Service::Playback,
-        "log.snssdk.com" | "ichannel.snssdk.com" => Service::Registration,
+        "log.snssdk.com"
+        | "ichannel.snssdk.com"
+        | "log5-applog-lq.fqnovel.com"
+        | "log5-applog-lf.fqnovel.com" => Service::Registration,
         "www.shuqi.com" | "ocean.shuqireader.com" => Service::Shuqi,
         host if host.ends_with(".byteimg.com") => Service::Images,
         host if host.ends_with(".fqnovelvod.com") => Service::Video,
-        host if host.ends_with(".fqnovel.com") && parsed.path().starts_with("/novel/player/") => {
+        host if host.ends_with(".fqnovel.com")
+            && (parsed.path().starts_with("/novel/player/")
+                || parsed
+                    .path()
+                    .starts_with("/reading/bookapi/video_tab/multi_video_model/")) =>
+        {
             Service::Playback
         }
         host if host == "fanqienovel.com"
@@ -39,6 +47,27 @@ fn classify(url: &str) -> Service {
         }
         _ => Service::Other,
     }
+}
+
+#[test]
+fn playback_and_identity_routes_have_separate_circuits_from_novels() {
+    for url in [
+        "https://log5-applog-lq.fqnovel.com/service/2/device_register/",
+        "https://log5-applog-lf.fqnovel.com/service/2/app_alert_check/",
+    ] {
+        assert_eq!(classify(url), Service::Registration);
+    }
+    let host = "https://api5-normal-sinfonlineb.fqnovel.com";
+    for path in [
+        "/novel/player/multi_video_model/v1/",
+        "/reading/bookapi/video_tab/multi_video_model/v1/?id=1",
+    ] {
+        assert_eq!(classify(&format!("{host}{path}")), Service::Playback);
+    }
+    assert_eq!(
+        classify(&format!("{host}/reading/bookapi/directory/all_items/v")),
+        Service::Novel
+    );
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

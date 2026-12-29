@@ -275,18 +275,44 @@ async fn signed_media_policy_and_cache_lease_survive_until_body_drop() {
         1
     );
     let cookie = login(&panel).await;
-    let policy = json!({"key":key,"note":"设备","banned":true,"rps":null,"burst":null});
-    let save = post_request("/api/policy", &policy.to_string(), &cookie);
+    let initial = json!({"key":key,"note":"","banned":false,"rps":null,"burst":null});
+    let mut ban = initial.clone();
+    ban["banned"] = json!(true);
+    let save = |data: serde_json::Value| {
+        panel
+            .clone()
+            .oneshot(post_request("/api/policy", &data.to_string(), &cookie))
+    };
     assert_eq!(
-        panel.oneshot(save).await.unwrap().status(),
+        save(json!({"policy":ban})).await.unwrap().status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        save(json!({"expected":initial,"policy":ban}))
+            .await
+            .unwrap()
+            .status(),
         StatusCode::NO_CONTENT
     );
+    let mut edit = initial.clone();
+    edit["note"] = json!("设备");
+    assert_eq!(
+        save(json!({"expected":initial,"policy":edit}))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let rows = control.store.instances(&key, false, 1).await.unwrap();
+    assert_eq!(rows["items"][0]["banned"], true);
+    assert_eq!(rows["items"][0]["note"], "");
     assert_eq!(
         business.oneshot(req()).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
     assert_eq!(registry.snapshot().await[0]["requests"], 1);
     registry.retire_all().await;
+    drop(panel);
     drop(control);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -545,17 +571,49 @@ async fn versioned_recovery_requires_a_fresh_session_bound_preview() {
             StatusCode::UNAUTHORIZED
         );
     }
-    let initial = value(overview(&panel, &one).await).await["settings"].clone();
+    let dashboard = value(overview(&panel, &one).await).await;
+    let initial = dashboard["settings"].clone();
+    let expected = &dashboard["settings_version"];
     let mut changed = initial.clone();
     changed["request_timeout_secs"] = json!(53);
     assert_eq!(
-        send("/api/settings", changed.clone(), &one)
+        send("/api/settings", json!({"settings":changed}), &one)
             .await
             .unwrap()
             .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        send(
+            "/api/settings",
+            json!({"expected":expected,"settings":changed}),
+            &one
+        )
+        .await
+        .unwrap()
+        .status(),
         StatusCode::NO_CONTENT
     );
+    // A second tab saves an older form or asks to restore defaults.
+    let mut other = initial.clone();
+    other["max_instances"] = json!(23);
+    for stale in [&other, &initial] {
+        assert_eq!(
+            send(
+                "/api/settings",
+                json!({"expected":expected,"settings":stale}),
+                &two
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::CONFLICT
+        );
+    }
     let revisions = value(get("/api/settings/versions", &one).await.unwrap()).await;
+    let dashboard = value(overview(&panel, &two).await).await;
+    assert_eq!(dashboard["settings"], changed);
+    assert_eq!(dashboard["settings_version"], revisions["items"][0]["id"]);
     assert_eq!(revisions["items"][1]["settings"], initial);
     assert_eq!(revisions["items"][0]["settings"], changed);
     assert_eq!(
@@ -634,6 +692,10 @@ async fn versioned_recovery_requires_a_fresh_session_bound_preview() {
         changed
     );
     let items = value(get("/api/settings/versions", &one).await.unwrap()).await;
+    assert_eq!(
+        value(overview(&panel, &one).await).await["settings_version"],
+        items["items"][0]["id"]
+    );
     assert_eq!(items["items"].as_array().unwrap().len(), 4);
     assert_eq!(items["items"][0]["settings"], changed);
     drop(panel);

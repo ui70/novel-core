@@ -122,6 +122,7 @@ impl Reading {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Condition {
     kind: &'static str,
     firing: &'static str,
@@ -236,11 +237,20 @@ pub(super) fn grouped(mut history: serde_json::Value) -> serde_json::Value {
     history
 }
 
+fn summary(cond: Condition, pending: bool) -> String {
+    let suffix = if pending { "（待确认）" } else { "" };
+    format!("【{}】{}{suffix}", label(cond.kind), cond.firing)
+}
+
 pub(super) fn active(c: &Control) -> Vec<String> {
+    if let Some(snapshot) = &*c.active_alerts.read().unwrap_or_else(|e| e.into_inner()) {
+        return snapshot.clone();
+    }
+    // Before the first assessment, keep the last known open incidents visible.
     conditions(c, unix_now_secs(), &c.settings())
         .into_iter()
-        .filter(|cond| cond.reading == Reading::Firing)
-        .map(|cond| format!("【{}】{}", label(cond.kind), cond.firing))
+        .filter(|cond| c.store.firing_at_start(cond.kind).is_some())
+        .map(|cond| summary(cond, true))
         .collect()
 }
 
@@ -355,6 +365,7 @@ impl Warnings {
         let cooldown = Duration::from_secs(u64::from(cfg.alerts.cooldown_minutes) * 60);
         let quiet = cfg.alerts.quiet(now);
         let mut events = Vec::new();
+        let mut active = Vec::new();
         for (slot, cond) in self.slots.iter_mut().zip(conditions(c, now, &cfg)) {
             if !self.initialized {
                 if let Some(since) = c.store.firing_at_start(cond.kind) {
@@ -388,12 +399,19 @@ impl Warnings {
                     .warmup
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
             {
+                if slot.started.is_some() {
+                    active.push(summary(cond, true));
+                }
                 continue;
             }
             if let Some(event) = slot.sample(cond, now, cooldown, quiet, &mut notify) {
                 events.push(event);
             }
+            if slot.started.is_some() {
+                active.push(summary(cond, cond.reading == Reading::Unknown));
+            }
         }
+        *c.active_alerts.write().unwrap_or_else(|e| e.into_inner()) = Some(active);
         self.initialized = true;
         if !events.is_empty() {
             if let Err(e) = c.store.save_alerts(events).await {
@@ -481,8 +499,13 @@ mod tests {
         c.apply(&state, settings).await;
         *c.system.write().unwrap() = json!({"cpu_percent":70,"memory_used":8,"memory_total":10});
         c.storage_error.store(false, Ordering::Relaxed);
-        assert_eq!(active(&c).len(), 2);
         warnings.evaluate(&c, |m| messages.push(m.message)).await;
+        let visible = active(&c);
+        assert_eq!(visible.iter().filter(|m| !m.contains("待确认")).count(), 2);
+        assert_eq!(visible.len(), 3);
+        assert!(visible
+            .iter()
+            .any(|m| m.contains("数据分区") && m.contains("待确认")));
         assert_eq!(messages.len(), 6);
         assert_eq!(messages[3], "Novel Core 管理数据库写入已恢复");
         warnings.slots[3].last_notice = Some(Instant::now() - Duration::from_secs(121));
@@ -507,8 +530,11 @@ mod tests {
             .evaluate(&c, |_| panic!("missing sample produced notice"))
             .await;
         assert_eq!(c.store.alert_history().await.unwrap(), history);
+        assert_eq!(active(&c).len(), 3);
+        assert!(active(&c).iter().all(|m| m.contains("待确认")));
         drop(c);
         let c = Control::open(&state).await.unwrap();
+        assert_eq!(active(&c).len(), 3);
         let mut restored = Warnings::default();
         let mut settings = (*c.settings()).clone();
         settings.alerts.cpu_percent = 70;
@@ -517,11 +543,14 @@ mod tests {
         restored
             .evaluate(&c, |_| panic!("missing sample produced notice"))
             .await;
+        assert_eq!(active(&c).len(), 3);
+        assert!(active(&c).iter().all(|m| m.contains("待确认")));
         *c.system.write().unwrap() = json!({"cpu_percent":65,"memory_used":1,"memory_total":10});
         let mut recoveries = Vec::new();
         restored.evaluate(&c, |m| recoveries.push(m.message)).await;
         restored.evaluate(&c, |m| recoveries.push(m.message)).await;
         assert_eq!(recoveries.len(), 2);
+        assert_eq!(active(&c).len(), 1);
         assert!(recoveries.iter().all(|m| m.contains("已恢复")));
         assert_eq!(
             c.store.alert_history().await.unwrap()["items"]

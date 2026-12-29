@@ -282,7 +282,7 @@ async fn require_login(State(state): State<Arc<AdminState>>, req: Request, next:
 async fn dashboard(State(state): State<Arc<AdminState>>) -> Response {
     let app = &state.app;
     let control = &state.control;
-    let cfg = control.settings();
+    let (cfg, settings_version) = control.versioned_settings();
     let cache = control.cache.read(&app.config.data_dir);
     let mut instances = app.instances.snapshot().await;
     for row in &mut instances {
@@ -314,6 +314,7 @@ async fn dashboard(State(state): State<Arc<AdminState>>) -> Response {
         "telegram":control.alerts.is_some(),
         "storage_error":control.storage_error.load(Ordering::Relaxed),
         "settings":cfg.as_ref(),
+        "settings_version":settings_version,
         "defaults":control::Settings::from(app.config.as_ref()),
         "config": {
             "max_instances":cfg.max_instances,

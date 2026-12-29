@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use register::Registrar;
+use register::{Registrar, RegistrationError};
 
 pub const MIN_POOL_SIZE: usize = 5;
 pub const MAX_POOL_SIZE: usize = 20;
@@ -624,6 +624,7 @@ impl DevicePool {
                     }
                     return Ok(nd);
                 }
+                Err(RegistrationError::CircuitOpen(reason)) => return Err(reason.to_owned()),
                 _ => {
                     let backoff = attempt.min(5);
                     tokio::time::sleep(std::time::Duration::from_secs(backoff as u64)).await;
@@ -699,8 +700,21 @@ impl DevicePool {
             let s = self.state.lock().await;
             MAX_POOL_SIZE.saturating_sub(s.devices.len()).min(count)
         };
+        let last_err = self.register_batch(room).await;
+        if !self.state.lock().await.devices.is_empty() {
+            self.save().await?;
+        }
+        match last_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    // Both manual and automatic refills must stop on a local refusal, while
+    // preserving any devices already added for the caller to persist.
+    async fn register_batch(&self, count: usize) -> Option<String> {
         let mut last_err = None;
-        for _ in 0..room {
+        for _ in 0..count {
             match self.register_one().await {
                 // Registration can "succeed" with an empty `secret_key` when
                 // `registerKey` fails (register.rs). Such a device still takes
@@ -712,16 +726,11 @@ impl DevicePool {
                     s.devices.push(dev);
                 }
                 Ok(_) => last_err = Some("registered device has no secret key".to_string()),
-                Err(e) => last_err = Some(e),
+                Err(RegistrationError::CircuitOpen(reason)) => return Some(reason.to_owned()),
+                Err(RegistrationError::Failed(e)) => last_err = Some(e),
             }
         }
-        if !self.state.lock().await.devices.is_empty() {
-            self.save().await?;
-        }
-        match last_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        last_err
     }
 
     /// Number of registrations needed to bring the pool back to
@@ -770,22 +779,7 @@ impl DevicePool {
         if need == 0 {
             return Ok(());
         }
-        let mut last_err = None;
-        for _ in 0..need {
-            match self.register_one().await {
-                // Registration can "succeed" with an empty `secret_key` when
-                // `registerKey` fails (register.rs). Such a device still takes
-                // a pool slot under MAX_POOL_SIZE and counts as healthy in
-                // `status()`, while every decrypting request against it fails,
-                // so it is reported as an error instead of admitted.
-                Ok(dev) if !dev.secret_key.is_empty() => {
-                    let mut s = self.state.lock().await;
-                    s.devices.push(dev);
-                }
-                Ok(_) => last_err = Some("registered device has no secret key".to_string()),
-                Err(e) => last_err = Some(e),
-            }
-        }
+        let last_err = self.register_batch(need).await;
         let has_any = {
             let s = self.state.lock().await;
             !s.devices.is_empty()
@@ -800,9 +794,9 @@ impl DevicePool {
         }
     }
 
-    async fn register_one(&self) -> Result<Device, String> {
+    async fn register_one(&self) -> Result<Device, RegistrationError> {
         let _guard = self.register_lock.lock().await;
-        self.registrar.register().await
+        self.registrar.try_register().await
     }
 
     /// Whether usage-only updates are due to be written back.

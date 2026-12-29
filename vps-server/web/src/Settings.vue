@@ -3,14 +3,15 @@ import { computed, ref, watch } from 'vue'
 import SettingsDiff from './SettingsDiff.vue'
 import SettingsVersions from './SettingsVersions.vue'
 import { fields, stabilityFields, cacheFields, alertFields, quietFields, clock } from './settingsFields'
-import { message, useApi, type Dashboard, type Settings } from './dashboard'
+import { AdminError, message, useApi, type Dashboard, type Settings } from './dashboard'
 import Modal from './Modal.vue'
 
 const { data } = defineProps<{data: Dashboard}>()
 const api = useApi()
 const form = ref(structuredClone(data.settings))
 const initial = ref(JSON.stringify(data.settings))
-const stale = computed(() => initial.value !== JSON.stringify(data.settings))
+const expected = ref(data.settings_version)
+const stale = computed(() => expected.value !== data.settings_version || initial.value !== JSON.stringify(data.settings))
 const dirty = computed(() => initial.value !== JSON.stringify(form.value))
 const busy = ref(false)
 const error = ref('')
@@ -44,6 +45,7 @@ async function test() {
 }
 
 function load(values: Settings) {
+  expected.value = data.settings_version
   initial.value = JSON.stringify(values)
   form.value = structuredClone(values)
   notice.value = ''
@@ -61,13 +63,16 @@ async function save() {
   busy.value = true
   error.value = ''
   try {
-    await api.request('settings', values)
+    await api.request('settings', { expected: expected.value, settings: values })
     await api.refresh()
     load(values)
     revision.value++
     notice.value = reset ? '已恢复启动配置' : '已保存配置'
     review.value = undefined
-  } catch (e) { error.value = message(e) }
+  } catch (e) {
+    error.value = message(e)
+    if (e instanceof AdminError && e.status === 409) await api.refresh()
+  }
   finally { busy.value = false }
 }
 </script>

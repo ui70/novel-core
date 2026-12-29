@@ -65,9 +65,16 @@ pub(super) async fn history(
     result(state.control.store.history(f.key.as_deref(), f.days).await)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PolicyUpdate {
+    expected: Policy,
+    policy: Policy,
+}
+
 pub(super) async fn policy(
     State(state): State<Arc<AdminState>>,
-    Json(policy): Json<Policy>,
+    Json(PolicyUpdate { expected, policy }): Json<PolicyUpdate>,
 ) -> Response {
     if !matches!(
         (policy.rps, policy.burst),
@@ -76,16 +83,33 @@ pub(super) async fn policy(
         return error(StatusCode::BAD_REQUEST, "请同时设置有效的限流和突发上限");
     }
     let _guard = state.control.updates.lock().await;
-    match state.control.store.save_policy(policy).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+    match state
+        .control
+        .store
+        .write_policy(policy, Some(expected))
+        .await
+    {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => error(
+            StatusCode::CONFLICT,
+            "实例策略已变化，请载入最新策略后重新编辑",
+        ),
         Err(e) => error(StatusCode::BAD_REQUEST, &e),
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SettingsUpdate {
+    expected: i64,
+    settings: Settings,
+}
+
 pub(super) async fn settings(
     State(state): State<Arc<AdminState>>,
-    Json(next): Json<Settings>,
+    Json(req): Json<SettingsUpdate>,
 ) -> Response {
+    let next = req.settings;
     let reset = next == Settings::from(state.app.config.as_ref());
     if !reset && !next.valid() {
         return error(StatusCode::BAD_REQUEST, "运行配置超出允许范围");
@@ -94,15 +118,20 @@ pub(super) async fn settings(
     let update = tokio::spawn(async move {
         let c = &state.control;
         let _guard = c.updates.lock().await;
-        c.store
-            .write_version(json!(&next), !reset, None, None)
-            .await?;
-        c.apply(&state.app, next).await;
+        let Some(version) = c
+            .store
+            .write_version(json!(&next), !reset, None, Some(req.expected))
+            .await?
+        else {
+            return Ok(false);
+        };
+        c.apply_version(&state.app, next, version).await;
         c.observe(&state.app, false).await;
-        Ok::<(), String>(())
+        Ok::<bool, String>(true)
     });
     match update.await {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(true)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(false)) => error(StatusCode::CONFLICT, "配置已变化，请载入最新配置后重新编辑"),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, &e),
         Err(e) => {
             log::error!("settings worker: {e}");
@@ -203,12 +232,12 @@ pub(super) async fn rollback(
             .write_version(json!(&next), enabled, Some(req.id), Some(req.expected))
             .await
         {
-            Ok(true) => {
-                c.apply(&state.app, next).await;
+            Ok(Some(version)) => {
+                c.apply_version(&state.app, next, version).await;
                 c.observe(&state.app, false).await;
                 StatusCode::NO_CONTENT.into_response()
             }
-            Ok(false) => error(StatusCode::CONFLICT, "配置已变化，请刷新后重新比较"),
+            Ok(None) => error(StatusCode::CONFLICT, "配置已变化，请刷新后重新比较"),
             Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e),
         }
     });

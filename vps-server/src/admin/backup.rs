@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::admin::control::Settings;
 use crate::app::AppState;
 use crate::auth::unix_now_secs;
 
@@ -34,6 +35,7 @@ pub(super) struct Backups {
     transfer: Arc<transfer::Transfer>,
     last_error: Arc<Mutex<Option<String>>>,
     policy: Arc<Mutex<retention::Policy>>,
+    daily: Arc<Mutex<Option<Verified>>>,
 }
 
 #[derive(Serialize)]
@@ -95,16 +97,9 @@ impl Backups {
                 Ok(true)
             } else {
                 let root = app.config.data_dir.clone();
-                disk(move || {
-                    let items = snapshots(&root)?;
-                    let today = unix_now_secs() / DAY;
-                    // Only locally created snapshots satisfy today's automatic run.
-                    let already_backed_up = items
-                        .iter()
-                        .any(|i| !imported(&i.name) && i.time / DAY == today);
-                    Ok(!already_backed_up)
-                })
-                .await
+                let defaults = Settings::from(app.config.as_ref());
+                let daily = state.daily.clone();
+                disk(move || Ok(today(&root, &defaults, Some(&daily))?.is_none())).await
             };
             // A scheduler poll is not a backup attempt. Do not fill the
             // history with idle ticks or clear an earlier manual failure.
@@ -149,7 +144,8 @@ async fn create(app: &AppState, manual: bool) -> Result<String, String> {
     control.store.backup_to(stage.path.join(DATABASE)).await?;
     let root = app.config.data_dir.clone();
     let policy = control.backups.policy();
-    disk(move || stage.publish(&root, &settings, None, policy)).await
+    let defaults = Settings::from(app.config.as_ref());
+    disk(move || stage.publish(&root, &settings, None, policy, &defaults)).await
 }
 
 struct Staging {
@@ -190,6 +186,7 @@ impl Staging {
         settings: &[u8],
         protect: Option<&str>,
         policy: retention::Policy,
+        defaults: &Settings,
     ) -> io::Result<String> {
         let dir = root.join("backups");
         check_dir(root, false)?;
@@ -197,7 +194,11 @@ impl Staging {
         check_dir(&self.path, true)?;
         write_private(&self.path.join(SETTINGS), settings)?;
         write_private(&self.path.join(MARKER), &marker(&self.name))?;
-        inspect(&self.path, &self.name)?;
+        // Never publish an unusable replacement that would trigger another
+        // automatic backup on every subsequent scheduler tick.
+        let item = inspect(&self.path, &self.name)?;
+        require_space(&dir, &item)?;
+        restore::load_dir(root, &self.path, &self.name, defaults, defaults)?;
         sync_dir(&self.path)?;
         let destination = dir.join(&self.name);
         if !missing(&destination)? {
@@ -210,7 +211,7 @@ impl Staging {
         // Keep the selected restore source as well as the new rollback point,
         // even when restoring the oldest retained snapshot.
         items.sort_by_key(|item| item.name != self.name && Some(item.name.as_str()) != protect);
-        prune(root, &items, policy, false)?;
+        prune(root, &items, policy, false, defaults)?;
         Ok(self.name.clone())
     }
 }
@@ -482,12 +483,117 @@ fn imported(name: &str) -> bool {
     name.contains("-imported-")
 }
 
-fn prune(root: &Path, items: &[Item], policy: retention::Policy, imports: bool) -> io::Result<()> {
-    let names: Vec<_> = items
+// A successful daily preflight is reusable only for an unchanged snapshot.
+// Rotation and explicit verification always read the contents again.
+#[derive(PartialEq)]
+struct Verified {
+    name: String,
+    files: Vec<(u64, SystemTime)>,
+}
+
+impl Verified {
+    fn stamp(root: &Path, item: &Item) -> io::Result<Self> {
+        let path = root.join("backups").join(&item.name);
+        let mut files = Vec::new();
+        for file in [DATABASE, SETTINGS]
+            .into_iter()
+            .chain(item.has_config.then_some(CONFIG))
+        {
+            let meta = path.join(file).symlink_metadata()?;
+            files.push((meta.len(), meta.modified()?));
+        }
+        Ok(Self {
+            name: item.name.clone(),
+            files,
+        })
+    }
+}
+
+fn require_space(dir: &Path, item: &Item) -> io::Result<()> {
+    if fs2::available_space(dir)? < item.bytes.saturating_add(64 * 1024 * 1024) {
+        return Err(io::ErrorKind::StorageFull.into());
+    }
+    Ok(())
+}
+
+fn recoverable(root: &Path, item: &Item, defaults: &Settings) -> io::Result<bool> {
+    use rusqlite::ErrorCode;
+    require_space(&root.join("backups"), item)?;
+    match restore::load(root, &item.name, defaults, defaults) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(false),
+        Err(e) => {
+            // Malformed rows, schema and SQLite corruption are properties of
+            // the snapshot. Transient disk/lock failures must stop rotation.
+            if let Some(sql) = e
+                .get_ref()
+                .and_then(|err| err.downcast_ref::<rusqlite::Error>())
+            {
+                if matches!(
+                    sql.sqlite_error_code(),
+                    None | Some(
+                        ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase | ErrorCode::Unknown
+                    )
+                ) {
+                    return Ok(false);
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+fn today(
+    root: &Path,
+    defaults: &Settings,
+    cache: Option<&Mutex<Option<Verified>>>,
+) -> io::Result<Option<String>> {
+    let day = unix_now_secs() / DAY;
+    let items = snapshots(root)?;
+    let local = items
         .iter()
-        .filter(|item| imported(&item.name) == imports)
-        .map(|item| item.name.as_str())
-        .collect();
+        .filter(|item| !imported(&item.name) && item.time / DAY == day);
+    if let Some(cache) = cache {
+        let verified = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = verified.as_ref() {
+            if let Some(item) = local.clone().find(|item| item.name == previous.name) {
+                if Verified::stamp(root, item)? == *previous {
+                    return Ok(Some(item.name.clone()));
+                }
+            }
+        }
+    }
+    for item in local {
+        let stamp = Verified::stamp(root, item)?;
+        if recoverable(root, item, defaults)? {
+            if let Some(cache) = cache {
+                *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(stamp);
+            }
+            return Ok(Some(item.name.clone()));
+        }
+    }
+    Ok(None)
+}
+
+fn prune(
+    root: &Path,
+    items: &[Item],
+    policy: retention::Policy,
+    imports: bool,
+    defaults: &Settings,
+) -> io::Result<()> {
+    let candidates = items.iter().filter(|item| imported(&item.name) == imports);
+    if candidates.clone().count() <= policy.recent {
+        return Ok(());
+    }
+    // Keep damaged files available for inspection but never let them consume
+    // recent or calendar slots. Finish preflight before removing any files.
+    let mut names = Vec::new();
+    for item in candidates {
+        if recoverable(root, item, defaults)? {
+            names.push(item.name.as_str());
+        }
+    }
     for name in policy.expired(&names, unix_now_secs()) {
         let dir = root.join("backups");
         check_dir(root, false)?;
@@ -560,6 +666,48 @@ mod tests {
         assert_eq!(fs::read(path.join(DATABASE)).unwrap(), b"broken sqlite");
         assert_eq!(fs::read_dir(dir.0.join("backups")).unwrap().count(), 2);
         c.store.quick_check().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn daily_backup_replaces_corrupt_snapshot_once_and_keeps_evidence() {
+        let dir = Temp::new();
+        let app = dir.app().await;
+        let b = &app.control.as_ref().unwrap().backups;
+        let original = b.run(&app, false).await.unwrap();
+        let name = original["items"][0]["name"].as_str().unwrap();
+        // Populate the fast path before damaging the on-disk SQLite file.
+        assert_eq!(b.run(&app, false).await.unwrap(), original);
+        let path = dir.0.join("backups").join(name).join(DATABASE);
+        fs::write(&path, b"broken sqlite").unwrap();
+        let repaired = b.run(&app, false).await.unwrap();
+        assert_eq!(repaired["items"].as_array().unwrap().len(), 2);
+        let new = repaired["items"][0]["name"].as_str().unwrap();
+        assert_ne!(new, name);
+        b.preview_restore(&app, new.to_owned()).await.unwrap();
+        assert!(b.verify(&app).await.unwrap_err().contains(name));
+        assert_eq!(b.run(&app, false).await.unwrap(), repaired);
+        assert_eq!(fs::read(path).unwrap(), b"broken sqlite");
+    }
+
+    #[tokio::test]
+    async fn corrupt_survivor_does_not_displace_a_healthy_rollback_point() {
+        let dir = Temp::new();
+        let app = dir.app().await;
+        let b = &app.control.as_ref().unwrap().backups;
+        b.policy.lock().unwrap().recent = 2;
+        let first = b.run(&app, true).await.unwrap();
+        let healthy = first["items"][0]["name"].as_str().unwrap();
+        let second = b.run(&app, true).await.unwrap();
+        let bad = second["items"][0]["name"].as_str().unwrap();
+        let path = dir.0.join("backups").join(bad).join(DATABASE);
+        fs::write(&path, b"broken sqlite").unwrap();
+        let third = b.run(&app, true).await.unwrap();
+        assert_eq!(third["items"].as_array().unwrap().len(), 3);
+        b.preview_restore(&app, healthy.to_owned()).await.unwrap();
+        let fourth = b.run(&app, true).await.unwrap();
+        assert_eq!(fourth["items"].as_array().unwrap().len(), 3);
+        assert!(!dir.0.join("backups").join(healthy).exists());
+        assert_eq!(fs::read(path).unwrap(), b"broken sqlite");
     }
 
     #[tokio::test]

@@ -98,6 +98,7 @@ export interface Dashboard {
   telegram: boolean
   storage_error: boolean
   settings: Settings
+  settings_version: number
   defaults: Settings
   version: string
   now: number
@@ -160,11 +161,20 @@ export function useResource<T>(path: () => string, tick: () => number) {
   const revision = ref(0)
   function reload() { revision.value++ }
 
-  watch([path, tick, revision], async ([url], previous, onCleanup) => {
-    if (url !== previous?.[0]) data.value = undefined
+  let pending: AbortController | undefined
+  onUnmounted(() => pending?.abort())
+  watch([path, tick, revision], async ([url, , rev], previous) => {
+    // A poll must not cancel a slow request for the same resource. A changed
+    // query or an explicit reload after a write supersedes the pending read.
+    if (pending && url === previous?.[0] && rev === previous?.[2]) return
+    pending?.abort()
+    pending = undefined
+    if (url !== previous?.[0]) {
+      data.value = undefined
+      error.value = ''
+    }
     if (!url) return
-    const controller = new AbortController()
-    onCleanup(() => controller.abort())
+    const controller = pending = new AbortController()
     try {
       const result = await request<T>(url, undefined, controller.signal)
       if (!controller.signal.aborted) {
@@ -173,6 +183,8 @@ export function useResource<T>(path: () => string, tick: () => number) {
       }
     } catch (e) {
       if (!controller.signal.aborted) error.value = message(e)
+    } finally {
+      if (pending === controller) pending = undefined
     }
   }, {immediate: true})
   return { data, error, reload }

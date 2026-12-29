@@ -1,8 +1,7 @@
 //! Portable transfers are serialized, but a slow remote must never hold the
 //! local backup, SQLite, or settings lock while it waits for the network.
 use super::{
-    archive, disk, imported, prune, remote::Remote, retention::Policy, snapshots, timestamp,
-    Backups, DAY,
+    archive, disk, prune, remote::Remote, retention::Policy, snapshots, timestamp, today, Backups,
 };
 use crate::admin::{auth, control::Settings, error, AdminState, Control};
 use crate::app::AppState;
@@ -72,6 +71,17 @@ impl Destination {
         }
         let refs: Vec<_> = names.iter().map(String::as_str).collect();
         let expired = policy.expired(&refs, unix_now_secs());
+        if !expired.iter().any(|name| *name != current) {
+            return Ok(0);
+        }
+        // A receipt attests to the original upload, not the current contents.
+        // Check the complete survivor set before the first destructive request.
+        for name in refs {
+            if !expired.contains(&name) {
+                self.verify(name, self.remote.get(name).await?, records[name].clone())
+                    .await?;
+            }
+        }
         let mut count = 0;
         for name in expired.into_iter().filter(|n| *n != current).take(8) {
             let (bytes, etag) = self.remote.get_tagged(name).await?;
@@ -226,6 +236,7 @@ impl Backups {
                     ..Default::default()
                 },
                 true,
+                &defaults,
             )
             .map_err(|_| "快照已导入，但旧导入文件清理失败，请检查本地列表")?;
             Ok(new)
@@ -266,17 +277,19 @@ impl Backups {
             return Ok(false);
         }
         let root = app.config.data_dir.clone();
-        let today = unix_now_secs() / DAY;
-        let candidate = disk(move || {
-            Ok(snapshots(&root)?
-                .into_iter()
-                .find(|s| !imported(&s.name) && s.time / DAY == today))
-        })
-        .await?;
-        let Some(item) = candidate else {
+        let defaults = Settings::from(app.config.as_ref());
+        let Ok(guard) = self.job.clone().try_lock_owned() else {
             return Ok(false);
         };
-        self.send(app, item.name, false).await?;
+        let candidate = disk(move || {
+            let _guard = guard;
+            today(&root, &defaults, None)
+        })
+        .await?;
+        let Some(name) = candidate else {
+            return Ok(false);
+        };
+        self.send(app, name, false).await?;
         Ok(true)
     }
 }

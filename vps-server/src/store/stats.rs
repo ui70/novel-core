@@ -81,8 +81,8 @@ impl Pending {
                 media_bytes=media_bytes+excluded.media_bytes",
         )?;
         let mut lifetime = tx.prepare_cached(
-            "INSERT INTO instances (key,first_seen,last_seen,requests,errors,media_bytes)
-             VALUES (?1,?2,?3,?4,?5,?6)
+            "INSERT INTO instances (key,first_seen,last_seen,requests,errors,media_bytes,note,banned)
+             VALUES (?1,?2,?3,?4,?5,?6,'',0)
              ON CONFLICT(key) DO UPDATE SET
                 first_seen=min(first_seen,excluded.first_seen),
                 last_seen=max(last_seen,excluded.last_seen),

@@ -20,7 +20,7 @@ pub(crate) fn record(
     settings: &Value,
     override_enabled: bool,
     action: &str,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<i64> {
     tx.execute(
         "INSERT INTO settings_versions(time,action,settings,override_enabled) VALUES (?1,?2,?3,?4)",
         params![
@@ -31,7 +31,7 @@ pub(crate) fn record(
         ],
     )?;
     tx.execute("DELETE FROM settings_versions WHERE id <= (SELECT id FROM settings_versions ORDER BY id DESC LIMIT 1 OFFSET 100)",[])?;
-    Ok(())
+    Ok(tx.last_insert_rowid())
 }
 
 impl Store {
@@ -41,24 +41,20 @@ impl Store {
         &self,
         settings: Value,
         enabled: bool,
-    ) -> Result<(), String> {
+    ) -> Result<i64, String> {
         self.run(Flush::None, move |db| {
             let tx = db.transaction()?;
-            let previous:Option<(String,bool)>=tx.query_row(
-                "SELECT settings,override_enabled FROM settings_versions ORDER BY id DESC LIMIT 1",
-                [],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-            if previous.as_ref().is_none_or(|(value, flag)| {
-                *flag != enabled
-                    || serde_json::from_str::<Value>(value).ok().as_ref() != Some(&settings)
-            }) {
-                let action = if previous.is_none() {
-                    "初始配置"
-                } else {
-                    "启动配置变化"
-                };
-                record(&tx, &settings, enabled, action)?;
-            }
-            tx.commit()
+            let previous: Option<(i64, String, bool)> = tx.query_row(
+                "SELECT id,settings,override_enabled FROM settings_versions ORDER BY id DESC LIMIT 1",
+                [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+            let id = match previous {
+                Some((id, value, flag)) if flag == enabled &&
+                    serde_json::from_str::<Value>(&value).ok().as_ref() == Some(&settings) => id,
+                Some(_) => record(&tx, &settings, enabled, "启动配置变化")?,
+                None => record(&tx, &settings, enabled, "初始配置")?,
+            };
+            tx.commit()?;
+            Ok(id)
         })
         .await
     }
@@ -103,14 +99,14 @@ impl Store {
         enabled: bool,
         source: Option<i64>,
         expected: Option<i64>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<i64>, String> {
         self.run(Flush::None, move |db| {
             let tx = db.transaction()?;
             if let Some(expected) = expected {
                 let latest: Option<i64> =
                     tx.query_row("SELECT max(id) FROM settings_versions", [], |r| r.get(0))?;
                 if latest != Some(expected) {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             if enabled {
@@ -127,10 +123,10 @@ impl Store {
                 None if enabled => "已更新运行配置".into(),
                 None => "已恢复环境默认配置".into(),
             };
-            record(&tx, &settings, enabled, &action)?;
+            let id = record(&tx, &settings, enabled, &action)?;
             write_audit(&tx, "服务配置", &action)?;
             tx.commit()?;
-            Ok(true)
+            Ok(Some(id))
         })
         .await
     }

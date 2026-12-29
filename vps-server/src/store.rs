@@ -59,12 +59,8 @@ enum Flush {
     All,
 }
 
-fn init(db: &mut Connection) -> rusqlite::Result<()> {
-    db.busy_timeout(Duration::from_secs(3))?;
-    db.pragma_update(None, "journal_mode", "WAL")?;
-    db.pragma_update(None, "synchronous", "NORMAL")?;
-    let tx = db.transaction()?;
-    tx.execute_batch(
+fn init_instances(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
         "CREATE TABLE IF NOT EXISTS instances (
             key TEXT PRIMARY KEY CHECK(length(key)=32),
             note TEXT NOT NULL DEFAULT '',
@@ -76,8 +72,24 @@ fn init(db: &mut Connection) -> rusqlite::Result<()> {
             requests INTEGER NOT NULL,
             errors INTEGER NOT NULL,
             media_bytes INTEGER NOT NULL
-         ) WITHOUT ROWID;
-         CREATE INDEX IF NOT EXISTS instances_recent ON instances(last_seen DESC,key);
+         ) WITHOUT ROWID;",
+    )
+}
+
+fn init(db: &mut Connection) -> rusqlite::Result<()> {
+    db.busy_timeout(Duration::from_secs(3))?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    db.pragma_update(None, "synchronous", "NORMAL")?;
+    let tx = db.transaction()?;
+    init_instances(&tx)?;
+    // Old imported snapshots copied offline had no instance defaults.
+    // Only new counters written by that schema can have both fields NULL.
+    tx.execute(
+        "UPDATE instances SET note='',banned=0 WHERE note IS NULL AND banned IS NULL",
+        [],
+    )?;
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS instances_recent ON instances(last_seen DESC,key);
          CREATE INDEX IF NOT EXISTS instances_banned ON instances(last_seen DESC,key) WHERE banned=1;
          CREATE INDEX IF NOT EXISTS instances_custom ON instances(key)
             WHERE banned=1 OR rps IS NOT NULL OR note<>'';
@@ -278,6 +290,14 @@ impl Store {
     }
 
     pub async fn save_policy(&self, policy: Policy) -> Result<(), String> {
+        self.write_policy(policy, None).await.map(|_| ())
+    }
+
+    pub(crate) async fn write_policy(
+        &self,
+        policy: Policy,
+        expected: Option<Policy>,
+    ) -> Result<bool, String> {
         if !is_valid_instance_id(&policy.key)
             || policy.note.chars().count() > 128
             || policy.note.chars().any(char::is_control)
@@ -291,6 +311,19 @@ impl Store {
         let cache = self.policies.clone();
         self.run(Flush::Counters, move |db| {
             let tx = db.transaction()?;
+            // Compare only editable fields. Request counters and timestamps can
+            // advance while the form is open. IS also compares nullable limits.
+            if let Some(old) = expected {
+                let unchanged: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM instances WHERE key=?1 AND note=?2
+                     AND banned=?3 AND rps IS ?4 AND burst IS ?5)",
+                    params![old.key, old.note, old.banned, old.rps, old.burst],
+                    |row| row.get(0),
+                )?;
+                if old.key != policy.key || !unchanged {
+                    return Ok(false);
+                }
+            }
             if tx.execute(
                 "UPDATE instances SET note=?1,banned=?2,rps=?3,burst=?4 WHERE key=?5",
                 params![
@@ -321,7 +354,7 @@ impl Store {
             } else {
                 policies.remove(&policy.key);
             }
-            Ok(())
+            Ok(true)
         })
         .await
     }

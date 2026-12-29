@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { bytes, dateTime, fmt, message, useApi, useResource, type Dashboard, type InstanceList, type Policy } from './dashboard'
+import { AdminError, bytes, dateTime, fmt, message, useApi, useResource, type Dashboard, type InstanceList, type Policy } from './dashboard'
 import History from './History.vue'
 import Traffic from './Traffic.vue'
 import Modal from './Modal.vue'
@@ -62,7 +62,7 @@ async function save(toggle: boolean) {
   error.value = ''
   notice.value = ''
   try {
-    await api.request('policy', next)
+    await api.request('policy', { expected: current, policy: next })
     initial.value = JSON.stringify(next)
     if (!toggle) note.value = next.note
     if (record.value) Object.assign(record.value, next)
@@ -70,7 +70,10 @@ async function save(toggle: boolean) {
     reload()
     await api.refresh()
     notice.value = toggle ? (next.banned ? '实例已封禁' : '已解除封禁') : '实例策略已保存'
-  } catch (e) { error.value = message(e) }
+  } catch (e) {
+    error.value = message(e)
+    if (e instanceof AdminError && e.status === 409) reload()
+  }
   finally {
     confirming.value = false
     busy.value = false

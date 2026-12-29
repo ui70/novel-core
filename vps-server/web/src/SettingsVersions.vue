@@ -24,7 +24,7 @@ const pageSize = 8
 const selected = shallowRef<Version>()
 const expected = ref(0)
 const current = computed(() => entries.value[0]?.id)
-const stale = computed(() => expected.value !== current.value)
+const stale = computed(() => expected.value !== current.value || expected.value !== data.settings_version)
 const busy = ref(false)
 const failure = ref('')
 const notice = ref('')

@@ -86,7 +86,9 @@ fn empty_sample() -> Value {
 pub struct Control {
     pub store: Arc<Store>,
     pub(crate) cache: Cache,
-    current: RwLock<Arc<Settings>>,
+    // Publish the version and its settings together. A dashboard request must
+    // never associate a pre-update form with a post-update revision.
+    current: RwLock<(Arc<Settings>, i64)>,
     pub(super) system: RwLock<Value>,
     pub(super) concurrent: Arc<AtomicUsize>,
     pub(super) storage_error: AtomicBool,
@@ -97,6 +99,7 @@ pub struct Control {
     pub(crate) upstream: super::upstream::Monitor,
     pub(super) updates: tokio::sync::Mutex<()>,
     pub(super) alerts: Option<Alerts>,
+    pub(super) active_alerts: RwLock<Option<Vec<String>>>,
     pub(super) errors: ErrorWindow,
     pub(super) backups: Backups,
     pub(super) jobs: super::jobs::Jobs,
@@ -131,12 +134,12 @@ impl Control {
             }
             None => defaults.clone(),
         };
-        store.ensure_baseline(json!(&settings), enabled).await?;
+        let version = store.ensure_baseline(json!(&settings), enabled).await?;
         let backups = Backups::open(&store).await?;
         let control = Arc::new(Self {
             store,
             cache: Cache::for_runtime(&app.config.data_dir),
-            current: RwLock::new(Arc::new(defaults)),
+            current: RwLock::new((Arc::new(defaults), version)),
             concurrent: Arc::default(),
             storage_error: AtomicBool::new(false),
             system: RwLock::new(empty_sample()),
@@ -147,15 +150,22 @@ impl Control {
             upstream: Default::default(),
             updates: tokio::sync::Mutex::new(()),
             alerts: Alerts::from_env()?,
+            active_alerts: RwLock::default(),
             errors: ErrorWindow::default(),
             backups,
             jobs: Default::default(),
         });
-        control.apply(app, settings).await;
+        control.apply_version(app, settings, version).await;
         Ok(control)
     }
 
+    #[cfg(test)]
     pub(super) async fn apply(&self, app: &AppState, settings: Settings) {
+        self.apply_version(app, settings, self.versioned_settings().1)
+            .await;
+    }
+
+    pub(super) async fn apply_version(&self, app: &AppState, settings: Settings, version: i64) {
         app.instances.resize(settings.max_instances).await;
         app.replay_cache.resize(
             settings.global_rate_limit_rps,
@@ -169,10 +179,14 @@ impl Control {
         if let Ok(level) = settings.log_level.parse() {
             log::set_max_level(level);
         }
-        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(settings);
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = (Arc::new(settings), version);
     }
 
     pub(super) fn settings(&self) -> Arc<Settings> {
+        self.versioned_settings().0
+    }
+
+    pub(super) fn versioned_settings(&self) -> (Arc<Settings>, i64) {
         self.current
             .read()
             .unwrap_or_else(|e| e.into_inner())

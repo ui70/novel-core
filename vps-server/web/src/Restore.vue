@@ -11,6 +11,7 @@ interface Preview {
   hours: number
   traffic: number
   settings: Settings
+  use_defaults: boolean
   has_config: boolean
 }
 const { name, current } = defineProps<{name:string; current:Settings}>()
@@ -99,6 +100,7 @@ onUnmounted(reset)
       <p v-if="preview.traffic === 0" class="alert">此备份没有流量记录，恢复后将清空当前历史流量。</p>
       <p>{{ preview.has_config ? '备份含核心配置，如需应用请手动合并。' : '备份未包含核心配置。' }}本次恢复不会改写核心配置文件。</p>
       <h2>管理配置变更</h2>
+      <p v-if="preview.use_defaults" role="alert" class="alert">源服务器的启动参数超出面板允许范围。恢复时将使用本机启动配置，清除当前面板配置覆盖。实例和统计仍按快照恢复。</p>
       <SettingsDiff :current="current" :target="preview.settings" />
       <p>系统会先自动备份当前数据。恢复失败时自动回滚。预检结果 5 分钟内有效。</p>
       <footer>

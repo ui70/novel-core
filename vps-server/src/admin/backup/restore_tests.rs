@@ -40,6 +40,109 @@ async fn change_settings(app: &AppState) {
 }
 
 #[tokio::test]
+async fn oversized_startup_defaults_are_previewed_and_restored_with_target_defaults() {
+    let dir = Temp::new();
+    let app = dir.app().await;
+    let c = app.control.as_ref().unwrap();
+    let defaults = c.settings();
+    c.store.record(Some(KEY), false, 10);
+    let name = snapshot(&app).await;
+    let path = dir.0.join("backups").join(&name);
+    let mut source = (*defaults).clone();
+    source.request_timeout_secs = 900;
+    fs::write(path.join(SETTINGS), serde_json::to_vec(&source).unwrap()).unwrap();
+    change_settings(&app).await;
+    let b = &c.backups;
+    let preview = b.preview_restore(&app, name.clone()).await.unwrap();
+    assert_eq!(preview["use_defaults"], true);
+    assert_eq!(preview["settings"], json!(&*defaults));
+    b.restore(
+        &app,
+        name.clone(),
+        preview["token"].as_str().unwrap().into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(c.settings(), defaults);
+    assert!(c.store.settings().await.unwrap().is_none());
+    assert_eq!(c.store.instances("", false, 1).await.unwrap()["total"], 1);
+
+    // The fallback never accepts an invalid override, nor zero startup values.
+    let db = Connection::open(path.join(DATABASE)).unwrap();
+    db.execute(
+        "INSERT INTO settings VALUES(1,?1)",
+        [json!(source).to_string()],
+    )
+    .unwrap();
+    assert!(b.preview_restore(&app, name.clone()).await.is_err());
+    db.execute("DELETE FROM settings", []).unwrap();
+    drop(db);
+    source.request_timeout_secs = 0;
+    fs::write(path.join(SETTINGS), serde_json::to_vec(&source).unwrap()).unwrap();
+    assert!(b.preview_restore(&app, name).await.is_err());
+}
+
+#[tokio::test]
+async fn offline_projection_keeps_existing_policies_and_accepts_new_instances() {
+    let from = Temp::new();
+    let app = from.app().await;
+    let c = app.control.as_ref().unwrap();
+    c.store.record(Some(KEY), false, 10);
+    let name = snapshot(&app).await;
+    let source =
+        crate::store::restore::Source::open(&from.0.join("backups").join(name).join(DATABASE))
+            .unwrap();
+    let to = Temp::new();
+    let target = to.0.join(DATABASE);
+    File::create(&target).unwrap();
+    source.project(&target, "{}", archive::MAX_BYTES).unwrap();
+    let db = Connection::open(&target).unwrap();
+    db.execute("UPDATE instances SET note='saved',banned=1", [])
+        .unwrap();
+    drop(db);
+    let restored = to.app().await;
+    let control = restored.control.as_ref().unwrap();
+    control
+        .store
+        .record(Some("00000000000000000000000000000001"), false, 4);
+    let rows = control.store.instances("", false, 1).await.unwrap();
+    assert_eq!(rows["total"], 2);
+    assert!(control.store.policy(KEY).unwrap().banned);
+    assert_eq!(control.store.policy(KEY).unwrap().note, "saved");
+    token(&restored, &snapshot(&restored).await).await;
+}
+
+#[tokio::test]
+async fn legacy_offline_projection_repairs_null_counters_and_handles_future_writes() {
+    let dir = Temp::new();
+    let db = Connection::open(dir.0.join(DATABASE)).unwrap();
+    db.execute_batch(
+        "CREATE TABLE instances (
+        key TEXT PRIMARY KEY, note TEXT, banned INTEGER, rps INTEGER, burst INTEGER,
+        first_seen INTEGER, last_seen INTEGER, requests INTEGER, errors INTEGER, media_bytes INTEGER
+    ) WITHOUT ROWID;",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO instances VALUES(?1,NULL,NULL,NULL,NULL,1,1,1,0,0)",
+        [KEY],
+    )
+    .unwrap();
+    drop(db);
+    let app = dir.app().await;
+    let c = app.control.as_ref().unwrap();
+    c.store
+        .record(Some("00000000000000000000000000000002"), false, 4);
+    let rows = c.store.instances("", false, 1).await.unwrap();
+    assert_eq!(rows["total"], 2);
+    for item in rows["items"].as_array().unwrap() {
+        assert_eq!(item["banned"], false);
+        assert_eq!(item["note"], "");
+    }
+    token(&app, &snapshot(&app).await).await;
+}
+
+#[tokio::test]
 async fn restore_and_undo_preserve_audit_security_and_source() {
     let dir = Temp::new();
     let app = dir.app().await;

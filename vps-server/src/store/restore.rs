@@ -171,12 +171,9 @@ impl Source {
         db.pragma_update(None, "page_size", 4096)?;
         db.pragma_update(None, "max_page_count", limit / 4096)?;
         let tx = db.transaction()?;
+        super::init_instances(&tx)?;
         tx.execute_batch(
-            "CREATE TABLE instances (
-                key TEXT PRIMARY KEY, note TEXT, banned INTEGER, rps INTEGER, burst INTEGER,
-                first_seen INTEGER, last_seen INTEGER, requests INTEGER, errors INTEGER, media_bytes INTEGER
-             ) WITHOUT ROWID;
-             CREATE TABLE hourly (
+            "CREATE TABLE hourly (
                 key TEXT, hour INTEGER, requests INTEGER, errors INTEGER,
                 elapsed_ms INTEGER, media_bytes INTEGER, PRIMARY KEY(key,hour)
              ) WITHOUT ROWID;
@@ -248,7 +245,7 @@ impl Store {
         settings: Value,
         enabled: bool,
         safety: impl FnOnce(&Connection) -> Result<String> + Send + 'static,
-    ) -> std::result::Result<String, String> {
+    ) -> std::result::Result<(String, i64), String> {
         let policies = self.policies.clone();
         // Hold the single writer across flush, safety backup and commit.
         // Incoming observations stay in the pending batch for the next flush.
@@ -279,13 +276,13 @@ impl Store {
                 )?;
                 require(inserted == 1)?;
             }
-            versions::record(&tx, &settings, enabled, "备份恢复")?;
+            let version = versions::record(&tx, &settings, enabled, "备份恢复")?;
             write_audit(&tx, "备份恢复", &format!("{name} · 恢复前备份 {backup}"))?;
             integrity(&tx)?;
             let updated = read_policies(&tx)?;
             tx.commit()?;
             *policies.write().unwrap_or_else(|e| e.into_inner()) = updated;
-            Ok(backup)
+            Ok((backup, version))
         })
         .await
     }

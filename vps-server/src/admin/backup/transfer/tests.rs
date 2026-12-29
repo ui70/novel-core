@@ -1,6 +1,6 @@
 use super::*;
 use crate::admin::{
-    backup::tests::Temp,
+    backup::{imported, tests::Temp},
     router,
     tests::{admin, login, post_request, value},
 };
@@ -157,6 +157,19 @@ async fn offsite_round_trip_and_conditional_retention() {
         .confirm_receipt(scope, names[1].clone())
         .await
         .unwrap();
+    // A retained object damaged after read-back cannot displace an older,
+    // recoverable object even when its name and receipt still match.
+    files.lock().await.get_mut(&names[1]).unwrap()[0] ^= 1;
+    assert_eq!(
+        post("remote/upload", json!({"name":latest}))
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(files.lock().await.len(), 4);
+    assert!(files.lock().await.contains_key(&names[0]));
+    files.lock().await.get_mut(&names[1]).unwrap()[0] ^= 1;
     // A remote replacement may not be deleted under an old receipt.
     files.lock().await.get_mut(&names[0]).unwrap()[0] ^= 1;
     assert_eq!(

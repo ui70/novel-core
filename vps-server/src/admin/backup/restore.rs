@@ -12,7 +12,26 @@ pub(super) struct Snapshot {
     _copy: Staging,
     token: String,
     pub(super) settings: Settings,
+    // Keep the source values intact for repacking and only substitute the
+    // destination's startup configuration during preview and restore.
+    use_defaults: bool,
     has_config: bool,
+}
+
+fn startup_values_only(settings: &Settings, defaults: &Settings) -> bool {
+    settings.max_instances > 0
+        && settings.rate_limit_rps > 0
+        && settings.rate_limit_burst > 0
+        && settings.global_rate_limit_rps > 0
+        && settings.global_rate_limit_burst > 0
+        && settings.request_timeout_secs > 0
+        && matches!(
+            settings.log_level.as_str(),
+            "error" | "warn" | "info" | "debug" | "trace"
+        )
+        && settings.cache == defaults.cache
+        && settings.alerts == defaults.alerts
+        && settings.stability == defaults.stability
 }
 
 fn digest_part(hash: &mut Sha256, bytes: &[u8]) {
@@ -54,11 +73,13 @@ pub(super) fn load_dir(
     let bytes = read_limited(&dir.join(SETTINGS), MAX_CONFIG)?;
     let settings: Settings =
         serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
-    if &settings != defaults && !settings.valid() {
+    let use_defaults = &settings != defaults && !settings.valid();
+    if use_defaults && !startup_values_only(&settings, defaults) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let mut hash = Sha256::new();
     digest_part(&mut hash, &serde_json::to_vec(current)?);
+    digest_part(&mut hash, &serde_json::to_vec(defaults)?);
     digest_part(&mut hash, name.as_bytes());
     digest_part(&mut hash, &bytes);
     hash.update([u8::from(item.has_config)]);
@@ -93,7 +114,7 @@ pub(super) fn load_dir(
     let source = Source::open(&database).map_err(io::Error::other)?;
     if let Some(raw) = &source.settings {
         let stored: Settings = serde_json::from_str(raw).map_err(|_| io::ErrorKind::InvalidData)?;
-        if stored != settings {
+        if stored != settings || use_defaults {
             return Err(io::ErrorKind::InvalidData.into());
         }
     }
@@ -101,6 +122,7 @@ pub(super) fn load_dir(
         source,
         _copy: copy,
         settings,
+        use_defaults,
         token,
         has_config: item.has_config,
     })
@@ -117,6 +139,9 @@ impl Backups {
             .clone()
             .try_lock_owned()
             .map_err(|_| crate::admin::jobs::BUSY)?;
+        // Explicit checks may detect latent corruption without an mtime
+        // change. The next daily poll must not reuse a previous success.
+        *self.daily.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let root = app.config.data_dir.clone();
         let defaults = Settings::from(app.config.as_ref());
         disk(move || {
@@ -198,9 +223,15 @@ impl Backups {
             let _job = guard;
             let snapshot = load(&root, &name, &defaults, &current)?;
             let [instances, hours, traffic] = snapshot.source.counts;
+            let target = if snapshot.use_defaults {
+                &defaults
+            } else {
+                &snapshot.settings
+            };
             Ok(
                 json!({"name":name,"token":snapshot.token,"instances":instances,"hours":hours,
-                "traffic":traffic,"settings":snapshot.settings,"has_config":snapshot.has_config}),
+                "traffic":traffic,"settings":target,"use_defaults":snapshot.use_defaults,
+                "has_config":snapshot.has_config}),
             )
         })
         .await
@@ -220,11 +251,14 @@ impl Backups {
         let defaults = Settings::from(app.config.as_ref());
         let selected = name.clone();
         let current = control.settings();
-        let snapshot = disk(move || load(&root, &selected, &defaults, &current))
+        let mut snapshot = disk(move || load(&root, &selected, &defaults, &current))
             .await
             .map_err(|_| INVALID.to_owned())?;
         if snapshot.token != token {
             return Err(INVALID.to_owned());
+        }
+        if snapshot.use_defaults {
+            snapshot.settings = Settings::from(app.config.as_ref());
         }
         let enabled = snapshot.source.settings.is_some()
             || snapshot.settings != Settings::from(app.config.as_ref());
@@ -232,7 +266,7 @@ impl Backups {
             .map_err(|_| TASK_ERROR.to_owned())?;
         let cfg = app.config.clone();
         let policy = self.policy();
-        let backup = control
+        let (backup, version) = control
             .store
             .restore_snapshot(
                 name.clone(),
@@ -243,12 +277,18 @@ impl Backups {
                     let stage = Staging::begin(&cfg, true).map_err(backup_error)?;
                     copy_database(db, stage.path.join(DATABASE))?;
                     stage
-                        .publish(&cfg.data_dir, &before, Some(&name), policy)
+                        .publish(
+                            &cfg.data_dir,
+                            &before,
+                            Some(&name),
+                            policy,
+                            &Settings::from(cfg.as_ref()),
+                        )
                         .map_err(backup_error)
                 },
             )
             .await?;
-        control.apply(app, snapshot.settings).await;
+        control.apply_version(app, snapshot.settings, version).await;
         Ok(json!({"backup":backup}))
     }
 }
