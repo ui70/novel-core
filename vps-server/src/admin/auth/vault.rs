@@ -4,7 +4,7 @@ use std::fs::OpenOptions;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
@@ -105,18 +105,6 @@ impl Vault {
         )
     }
 
-    pub fn record(db: &Connection, now: i64, success: bool) -> rusqlite::Result<()> {
-        db.execute(
-            "INSERT INTO logins(time,success) VALUES (?1,?2)",
-            params![now, success],
-        )?;
-        db.execute(
-            "DELETE FROM logins WHERE id <= (SELECT max(id)-50 FROM logins)",
-            [],
-        )?;
-        Ok(())
-    }
-
     pub fn overview(&self, sessions: Value) -> rusqlite::Result<Value> {
         let enabled: bool = self.db.query_row(
             "SELECT secret IS NOT NULL FROM administrator WHERE id=1",
@@ -125,10 +113,10 @@ impl Vault {
         )?;
         let mut stmt = self
             .db
-            .prepare("SELECT time,success FROM logins ORDER BY id DESC LIMIT 50")?;
+            .prepare("SELECT time,success,ip FROM logins ORDER BY id DESC LIMIT 50")?;
         let logins = stmt
             .query_map([], |r| {
-                Ok(json!({"time":r.get::<_,i64>(0)?, "success":r.get::<_,bool>(1)?}))
+                Ok(json!({"time":r.get::<_,i64>(0)?, "success":r.get::<_,bool>(1)?, "ip":r.get::<_,Option<String>>(2)?}))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(json!({"totp_enabled":enabled, "sessions":sessions, "logins":logins}))
@@ -140,8 +128,8 @@ fn init(db: &mut Connection, bootstrap: Option<&str>) -> rusqlite::Result<()> {
     db.pragma_update(None, "trusted_schema", "OFF")?;
     db.pragma_update(None, "synchronous", "FULL")?;
     db.pragma_update(None, "secure_delete", "ON")?;
+    let tx = db.transaction()?;
     if let Some(hash) = bootstrap {
-        let tx = db.transaction()?;
         tx.execute_batch(
             "CREATE TABLE administrator (
                 id INTEGER PRIMARY KEY CHECK(id=1), password_hash TEXT NOT NULL,
@@ -157,7 +145,7 @@ fn init(db: &mut Connection, bootstrap: Option<&str>) -> rusqlite::Result<()> {
             "INSERT INTO administrator(id,password_hash) VALUES (1,?1)",
             [hash],
         )?;
-        tx.commit()?;
     }
-    Ok(())
+    super::login_guard::init(&tx)?;
+    tx.commit()
 }

@@ -6,11 +6,13 @@ mod auth;
 mod backup;
 pub(crate) mod cache;
 mod control;
+mod fleet;
 mod host;
 mod jobs;
 mod maintenance;
 mod operations;
 mod recovery;
+mod reports;
 mod stability;
 mod updates;
 pub(crate) mod upstream;
@@ -41,6 +43,7 @@ pub struct AdminConfig {
     pub bind: SocketAddr,
     hash: Zeroizing<String>,
     secure: bool,
+    trust_real_ip: bool,
 }
 
 impl AdminConfig {
@@ -68,7 +71,14 @@ impl AdminConfig {
         auth::validate_hash(&hash)?;
         let name = "NOVEL_CORE_ADMIN_SECURE_COOKIE";
         let secure = parse_bool(name, get(name), true)?;
-        Ok(Some(Self { bind, hash, secure }))
+        let name = "NOVEL_CORE_ADMIN_TRUST_REAL_IP";
+        let trust_real_ip = parse_bool(name, get(name), false)?;
+        Ok(Some(Self {
+            bind,
+            hash,
+            secure,
+            trust_real_ip,
+        }))
     }
 }
 
@@ -89,7 +99,12 @@ pub fn router(app: AppState, config: AdminConfig) -> Result<Router, String> {
             .control
             .clone()
             .expect("management storage initialized before routing"),
-        auth: auth::Auth::open(&app.config.data_dir, config.hash, config.secure)?,
+        auth: auth::Auth::open(
+            &app.config.data_dir,
+            config.hash,
+            config.secure,
+            config.trust_real_ip,
+        )?,
         app,
         update_check: updates::UpdateCheck::from_env(),
         diagnostic: tokio::sync::Mutex::new(()),
@@ -99,6 +114,12 @@ pub fn router(app: AppState, config: AdminConfig) -> Result<Router, String> {
     });
     let router = Router::new()
         .route("/api/dashboard", get(dashboard))
+        .route("/api/fleet", get(fleet::list).post(fleet::manage))
+        .route(
+            "/api/reports/daily",
+            get(reports::preview).post(reports::configure),
+        )
+        .route("/api/reports/daily/send", post(reports::send))
         .route("/api/drain", post(stability::drain))
         .route("/api/availability", get(stability::availability))
         .route("/api/rankings", get(stability::rankings))
@@ -126,6 +147,7 @@ pub fn router(app: AppState, config: AdminConfig) -> Result<Router, String> {
         .route("/api/restarts", get(operations::restarts))
         .route("/api/updates", post(updates::check))
         .route("/api/security", get(auth::security))
+        .route("/api/security/unban", post(auth::unban))
         .route("/api/security/revoke", post(auth::revoke))
         .route("/api/security/password", post(auth::password))
         .route("/api/security/totp/start", post(auth::start_totp))
@@ -145,6 +167,7 @@ pub fn router(app: AppState, config: AdminConfig) -> Result<Router, String> {
         .route("/api/cache/preview", post(operations::preview))
         .route("/api/cache/clean", post(operations::clean))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_login))
+        .route("/api/fleet/heartbeat", post(fleet::heartbeat))
         .route("/api/login", post(auth::login))
         .route("/api/logout", post(auth::logout))
         .with_state(state);

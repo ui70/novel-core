@@ -15,16 +15,34 @@ const charts = [
 type Metric = typeof charts[number]['lines'][number][0]
 type Sample = {time:number} & Record<Metric, number | null>
 interface History {step_secs:number; series:Sample[]}
-const { data, error } = useResource<History>(() => 'resources?hours=' + hours.value, () => Math.floor(now / 60))
-watch(hours, () => cursor.value = undefined)
+function localMinute(unix:number) {
+  const date = new Date(unix * 1000)
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0,16)
+}
+const from = ref(localMinute(now - 3600))
+const until = ref(localMinute(now))
+const applied = ref('')
+const query = computed(() => hours.value ? 'resources?hours=' + hours.value : applied.value)
+const invalid = computed(() => {
+  const a = Date.parse(from.value) / 1000
+  const b = Date.parse(until.value) / 1000
+  return !(a >= Math.floor(now / 60) * 60 - 604800 && a < b && b <= now)
+})
+function applyRange() {
+  if (invalid.value) return
+  applied.value = 'resources?start=' + Date.parse(from.value) / 1000 + '&end=' + Date.parse(until.value) / 1000
+}
+const { data, error } = useResource<History>(() => query.value, () => hours.value ? Math.floor(now / 60) : 0)
+watch([from, until], () => applied.value = '')
+watch(query, () => cursor.value = undefined)
 const series = computed(() => data.value?.series ?? [])
 const end = computed(() => series.value.length - 1)
 const selected = computed(() => series.value[cursor.value ?? end.value])
-const labels = computed(() => [0, 1, 2, 3, 4].map(i => Math.round(end.value * i / 4)))
+const labels = computed(() => [...new Set([0, 1, 2, 3, 4].map(i => Math.round(end.value * i / 4)))])
 const x = (i:number) => i * 100 / Math.max(end.value, 1)
-const stamp = (unix:number) => hours.value === 168
+const stamp = (unix:number) => (data.value?.step_secs ?? 0) === 3600
   ? new Date(unix * 1000).toLocaleDateString('zh-CN',{month:'numeric',day:'numeric'})
-  : time(unix, false)
+  : time(unix, data.value?.step_secs === 30)
 const value = (n:number | null, network:boolean) =>
   n === null ? '—' : network ? bytes(n) + '/s' : fmt(n) + '%'
 const readout = computed(() => {
@@ -67,8 +85,21 @@ function step(by:number) {
         <option :value="1">近 1 小时</option>
         <option :value="24">近 24 小时</option>
         <option :value="168">近 7 天</option>
+        <option :value="0">自定义时段</option>
       </select>
     </header>
+    <form v-if="!hours" @submit.prevent="applyRange">
+      <label>开始时间
+        <input class="secondary" type="datetime-local" v-model="from" required
+          :min="localMinute(now - 604800)" :max="localMinute(now)">
+      </label>
+      <label>结束时间
+        <input class="secondary" type="datetime-local" v-model="until" required
+          :min="localMinute(now - 604800)" :max="localMinute(now)">
+      </label>
+      <button class="primary" :disabled="invalid">查看趋势</button>
+      <small>按本地时间选择近 7 天内的时段。{{ invalid ? '请检查起止时间。' : '' }}</small>
+    </form>
     <div v-if="error" role="alert" class="alert">{{ error }}</div>
     <template v-if="data && selected">
       <div class="summary">
@@ -85,7 +116,7 @@ function step(by:number) {
           </div>
           <div class="plot" :class="{network:plot.network}" role="slider" :aria-label="plot.title + '，使用左右键查看'"
             tabindex="0" :aria-valuemin="0" :aria-valuemax="end" :aria-valuenow="cursor ?? end" :aria-valuetext="readout"
-            @pointermove="locate" @pointerdown="locate" @pointerleave="cursor = undefined" @blur="cursor = undefined"
+            @pointermove="locate" @pointerdown="locate" @pointerleave="($event.pointerType === 'mouse') && (cursor = undefined)" @blur="cursor = undefined"
             @keydown.left.prevent="step(-1)" @keydown.right.prevent="step(1)" @keydown.home.prevent="cursor = 0" @keydown.end.prevent="cursor = end">
             <div v-for="n in [0,1,2]" :key="n" class="gridline" :style="{bottom:n*50+'%'}">
               <small>{{ value(plot.max * n / 2, plot.network) }}</small>
@@ -102,11 +133,15 @@ function step(by:number) {
         </div>
       </div>
     </template>
-    <Empty v-else-if="!error">{{ data ? '暂无采样' : '正在读取资源趋势…' }}</Empty>
+    <Empty v-else-if="!error && query">{{ data ? '暂无采样' : '正在读取资源趋势…' }}</Empty>
   </section>
 </template>
 
 <style scoped>
+form { display:flex; align-items:end; gap:12px; flex-wrap:wrap; margin-bottom:12px }
+form label { display:grid; gap:5px; font-size:13px; min-width:0; flex:1 1 210px }
+form small { flex-basis:100% }
+input:focus-visible { outline:2px solid var(--accent) }
 .summary, .legend, .legend span { display:flex; align-items:center; flex-wrap:wrap; gap:5px 14px }
 .summary { justify-content:space-between; padding-bottom:13px; border-bottom:1px solid var(--line) }
 .plots { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr)); gap:var(--gap); margin-top:16px }
@@ -114,7 +149,7 @@ function step(by:number) {
 .legend span { gap:6px }
 .legend i { width:8px; height:8px; border-radius:50% }
 .legend b { color:var(--ink); font-weight:600 }
-.plot { position:relative; height:150px; margin:26px 18px 30px 45px; touch-action:pan-y; cursor:crosshair }
+.plot { position:relative; height:150px; margin:26px 27px 30px 45px; touch-action:pan-y; cursor:crosshair; container-type:inline-size }
 .network { margin-left:84px }
 .plot svg { position:absolute; width:100%; height:100%; overflow:visible }
 path { fill:none; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; vector-effect:non-scaling-stroke }
@@ -123,5 +158,6 @@ path { fill:none; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; v
 .ticks small { position:absolute; top:calc(100% + 10px); transform:translateX(-50%); white-space:nowrap }
 .cursor { position:absolute; height:100%; border-left:1px dashed var(--muted) }
 .blank { position:absolute; inset:50% auto auto 50%; transform:translate(-50%,-50%); background:var(--panel); padding:6px; color:var(--muted) }
-@media(max-width:380px) { .ticks small:nth-child(even) { display:none } }
+@container (max-width:255px) { .ticks small:nth-child(even):not(:last-child) { display:none } }
+@container (max-width:157px) { .ticks small:not(:first-child):not(:last-child) { display:none } }
 </style>

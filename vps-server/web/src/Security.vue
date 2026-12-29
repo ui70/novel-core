@@ -6,6 +6,7 @@ import Credentials from './Credentials.vue'
 import Pager from './Pager.vue'
 import Empty from './Empty.vue'
 import Modal from './Modal.vue'
+import LoginProtection, { type Protection } from './LoginProtection.vue'
 
 interface Session {
   id: string
@@ -17,7 +18,8 @@ interface Session {
 interface Security {
   totp_enabled: boolean
   sessions: Session[]
-  logins: {time: number; success: boolean}[]
+  logins: {time: number; success: boolean; ip: string | null}[]
+  login_protection: Protection
 }
 
 const { now } = defineProps<{now: number}>()
@@ -71,6 +73,7 @@ async function revoke() {
         </footer>
       </section>
     </div>
+    <LoginProtection :protection="data.login_protection" :now="now" @changed="reload" />
     <section class="panel table-panel">
       <header>
         <h2>登录会话<small>共 {{ data.sessions.length }} 个</small></h2>
@@ -99,10 +102,11 @@ async function revoke() {
       </header>
       <div v-if="logins.length" class="table-scroll">
         <table>
-          <thead><tr><th>时间</th><th>结果</th></tr></thead>
+          <thead><tr><th>时间</th><th>来源 IP</th><th>结果</th></tr></thead>
           <tbody>
             <tr v-for="(row, index) in logins.slice((page-1)*pageSize, page*pageSize)" :key="index">
               <td>{{ dateTime(row.time) }}</td>
+              <td class="ip">{{ row.ip ?? '—' }}</td>
               <td><span class="badge" :class="{warn:!row.success}">{{ row.success ? '成功' : '失败' }}</span></td>
             </tr>
           </tbody>
@@ -133,8 +137,14 @@ h2 svg { color:var(--accent); width:20px }
 .sessions article { display:grid; grid-template-columns:auto repeat(3,minmax(0,1fr)) 44px; align-items:center; gap:16px; padding-block:14px; border-top:1px solid var(--line) }
 .sessions article:last-child { padding-bottom:0 }
 .sessions small { display:block; margin-bottom:4px }
+.ip { overflow-wrap:anywhere; white-space:normal; font-variant-numeric:tabular-nums }
 @media (min-width:741px) { .columns { grid-template-columns:repeat(2,minmax(0,1fr)) } }
 @media (max-width:740px) {
+  table { table-layout:fixed; white-space:normal }
+  td, th { padding-inline:6px; overflow-wrap:anywhere }
+  th:last-child { width:74px }
+  td:first-child, th:first-child { padding-left:var(--pad) }
+  td:last-child, th:last-child { padding-right:var(--pad) }
   .sessions article { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px }
   .sessions article div { display:flex; justify-content:space-between; gap:12px; width:100%; order:2; font-size:13px }
   .sessions small { flex-shrink:0; margin:0 }

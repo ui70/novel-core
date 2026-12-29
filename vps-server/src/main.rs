@@ -163,6 +163,7 @@ async fn run() -> Result<(), String> {
     let mut state = app::AppState::new(instances.clone(), server_cfg, shutdown.clone());
     // Turning off the HTTP panel must not remove previously enforced policies.
     if admin_cfg.is_some()
+        || std::env::var("NOVEL_CORE_HUB_URL").is_ok_and(|s| !s.is_empty())
         || state
             .config
             .data_dir
@@ -211,8 +212,11 @@ async fn run() -> Result<(), String> {
     )
     .with_graceful_shutdown(shutdown.clone().cancelled_owned());
     let serve_result = if let Some((listener, router)) = admin {
-        let panel = axum::serve(listener, router)
-            .with_graceful_shutdown(shutdown.clone().cancelled_owned());
+        let panel = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown.clone().cancelled_owned());
         tokio::try_join!(async { business.await }, async { panel.await }).map(|_| ())
     } else {
         business.await

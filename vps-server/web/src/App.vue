@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
 import {
-  ArrowRight, ChartNoAxesCombined, CircleGauge, Clock3, Database, HardDrive,
+  Activity, Network, ArrowRight, ChartNoAxesCombined, CircleGauge, Clock3, Database, HardDrive,
   Layers, LayoutDashboard, LoaderCircle, LockKeyhole, LogOut, Moon, Pause, Play, RefreshCw,
   Server, Settings2, Sun, Timer, Users, Monitor, ScrollText, Smartphone, Wrench, ShieldCheck,
 } from '@lucide/vue'
@@ -21,9 +21,13 @@ import Settings from './Settings.vue'
 import System from './System.vue'
 import Operations from './Operations.vue'
 import Security from './Security.vue'
+import MonitorPage from './Monitor.vue'
+import Fleet from './Fleet.vue'
 
 const nav = [
   { id: 'overview', name: '运行概览', icon: LayoutDashboard, keywords: '首页 卡片 趋势 安装面板' },
+  { id: 'monitor', name: '监控看板', icon: Activity, keywords: '请求 流量 延迟 上游 资源 可用率 趋势' },
+  { id: 'fleet', name: '服务器管理', icon: Network, keywords: '多服务器 节点 集群 心跳 排空 配置同步' },
   { id: 'instances', name: '实例管理', icon: Layers, keywords: '访问策略 限流 封禁 备注' },
   { id: 'devices', name: '设备池监控', icon: Smartphone, keywords: '设备状态' },
   { id: 'requests', name: '请求统计', icon: ChartNoAxesCombined, keywords: '历史对比 接口性能 上游调用 熔断器 错误分析 流量 资源排行' },
@@ -31,8 +35,8 @@ const nav = [
   { id: 'system', name: '系统监控', icon: Monitor, keywords: 'CPU 内存 磁盘 网络' },
   { id: 'logs', name: '日志中心', icon: ScrollText, keywords: '请求日志 异常日志 告警历史 通知记录 操作审计' },
   { id: 'operations', name: '运维中心', icon: Wrench, keywords: '服务可用率 排空 过载 诊断 备份 恢复 迁移 自动化任务 重启记录' },
-  { id: 'security', name: '管理员安全', icon: ShieldCheck, keywords: '密码 两步验证 会话' },
-  { id: 'settings', name: '服务设置', icon: Settings2, keywords: '停用服务 限流 并发 排队 超时 告警 配置版本' },
+  { id: 'security', name: '管理员安全', icon: ShieldCheck, keywords: '密码 两步验证 会话 登录保护 IP 封禁 解封' },
+  { id: 'settings', name: '服务设置', icon: Settings2, keywords: '停用服务 限流 并发 排队 超时 告警 配置版本 Telegram 日报 每日运行报告' },
 ]
 const narrow = window.matchMedia('(max-width:980px)')
 const mobile = ref(narrow.matches)
@@ -162,6 +166,8 @@ function confirmToggle() {
           <Instances :data="data" compact />
         </template>
 
+        <MonitorPage v-else-if="current.id === 'monitor'" :data="data" />
+        <Fleet v-else-if="current.id === 'fleet'" :data="data" />
         <template v-else-if="current.id === 'instances'">
           <p class="hint">已加载 {{ data.instances.length }} / {{ data.settings.max_instances }} 个实例，近 5 分钟有 {{ active }} 个活跃。</p>
           <Instances :data="data" />

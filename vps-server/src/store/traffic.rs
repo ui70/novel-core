@@ -62,9 +62,37 @@ impl Batch {
     }
 }
 
+const MINUTES: usize = 60;
+
+struct Pending {
+    batch: Batch,
+    minutes: [(i64, u64); MINUTES],
+}
+
+impl Default for Pending {
+    fn default() -> Self {
+        Self {
+            batch: Batch::default(),
+            minutes: [(0, 0); MINUTES],
+        }
+    }
+}
+
+impl Pending {
+    fn add(&mut self, now: i64, key: Option<&str>, route: &'static str, bytes: u64) {
+        let minute = now.div_euclid(60);
+        let slot = &mut self.minutes[minute as usize % MINUTES];
+        if slot.0 != minute {
+            *slot = (minute, 0);
+        }
+        slot.1 = slot.1.saturating_add(bytes);
+        self.batch.add(now.div_euclid(DAY), key, route, bytes);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Traffic {
-    pending: Mutex<Batch>,
+    pending: Mutex<Pending>,
     retry: Mutex<Batch>,
 }
 
@@ -73,8 +101,24 @@ impl Traffic {
         let mut retry = self.retry.lock().unwrap_or_else(|e| e.into_inner());
         retry.commit(db)?;
         // The business path only takes pending. No I/O under this lock.
-        *retry = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+        *retry = std::mem::take(&mut self.pending.lock().unwrap_or_else(|e| e.into_inner()).batch);
         retry.commit(db)
+    }
+
+    fn attach_minutes(&self, series: &mut [Value]) {
+        // Copy before JSON work. Absolute minutes prevent stale slots after idle periods.
+        let minutes = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .minutes;
+        for point in series {
+            if let Some(time) = point["minute"].as_i64() {
+                let minute = time.div_euclid(60);
+                let (at, bytes) = minutes[minute as usize % MINUTES];
+                point["bytes"] = json!(if at == minute { bytes } else { 0 });
+            }
+        }
     }
 }
 
@@ -87,7 +131,11 @@ impl Store {
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .add(unix_now_secs().div_euclid(DAY), key, route, bytes);
+            .add(unix_now_secs(), key, route, bytes);
+    }
+
+    pub(crate) fn attach_traffic_minutes(&self, series: &mut [Value]) {
+        self.traffic.attach_minutes(series);
     }
 
     pub async fn traffic(&self, days: u32, key: Option<&str>) -> Result<Value, String> {
@@ -152,4 +200,30 @@ fn report(db: &Connection, days: u32, key: Option<&str>, today: i64) -> rusqlite
     Ok(
         json!({"days":days,"total_bytes":total_bytes,"dates":dates,"routes":routes,"instances":instances}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_bytes_survive_flush_and_rotate_after_an_hour() {
+        let traffic = Traffic::default();
+        let mut db = Connection::open_in_memory().unwrap();
+        let t = unix_now_secs() / 60 * 60;
+        let add = |at| traffic.pending.lock().unwrap().add(at, None, "media", 100);
+        add(t);
+        db.execute_batch("CREATE TABLE traffic(day,key,route,bytes,PRIMARY KEY(day,key,route));")
+            .unwrap();
+        traffic.flush(&mut db).unwrap();
+        add(t + 59);
+        let mut series = [json!({"minute":t}), json!({"minute":t+3600})];
+        traffic.attach_minutes(&mut series);
+        assert_eq!(series[0]["bytes"], 200);
+        assert_eq!(series[1]["bytes"], 0);
+        add(t + 3600);
+        traffic.attach_minutes(&mut series);
+        assert_eq!(series[0]["bytes"], 0);
+        assert_eq!(series[1]["bytes"], 100);
+    }
 }

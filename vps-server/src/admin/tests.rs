@@ -356,7 +356,7 @@ fn admin_off_by_default_and_refuses_invalid_configuration() {
     assert!(cfg.secure);
 }
 
-async fn panel(dir: &std::path::Path, disabled: bool) -> Router {
+pub(super) async fn panel(dir: &std::path::Path, disabled: bool) -> Router {
     let mut config = ServerConfig::for_test("hidden-private-secret");
     config.data_dir = dir.to_owned();
     config.disabled = disabled;

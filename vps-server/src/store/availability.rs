@@ -57,28 +57,69 @@ fn record(db: &mut Connection, now: i64, state: &str, restarted: bool) -> rusqli
     tx.commit()
 }
 
-fn summary(db: &Connection, now: i64, days: u32) -> rusqlite::Result<Value> {
-    let from = now - i64::from(days) * DAY;
-    let mut stmt=db.prepare("SELECT state, min(end,?2)-max(start,?1) FROM availability WHERE end>?1 AND start<?2 AND end>start ORDER BY id")?;
-    let mut rows = stmt.query([from, now])?;
-    let (mut up, mut down, mut maintenance, mut incidents) = (0i64, 0i64, 0i64, 0u32);
-    while let Some(row) = rows.next()? {
-        let seconds: i64 = row.get(1)?;
-        match row.get::<_, String>(0)?.as_str() {
-            "up" => up += seconds,
-            "down" => {
-                down += seconds;
-                incidents += 1;
-            }
-            "maintenance" => maintenance += seconds,
+#[derive(Default, Clone)]
+struct Durations {
+    up: i64,
+    down: i64,
+    maintenance: i64,
+}
+
+impl Durations {
+    fn add(&mut self, state: &str, seconds: i64) {
+        match state {
+            "up" => self.up += seconds,
+            "down" => self.down += seconds,
+            "maintenance" => self.maintenance += seconds,
             _ => (),
         }
     }
-    let percent = (up + down > 0).then(|| 100.0 * up as f64 / (up + down) as f64);
-    Ok(
-        json!({"up_secs":up,"down_secs":down,"maintenance_secs":maintenance,"incidents":incidents,"percent":percent,
-        "unobserved_secs":now-from-up-down-maintenance}),
-    )
+
+    fn report(&self, seconds: i64) -> Value {
+        let observed = self.up + self.down;
+        let percent = (observed > 0).then(|| 100.0 * self.up as f64 / observed as f64);
+        json!({"up_secs":self.up,"down_secs":self.down,"maintenance_secs":self.maintenance,
+               "percent":percent,"unobserved_secs":seconds-observed-self.maintenance})
+    }
+}
+
+pub(super) fn summary(db: &Connection, now: i64, days: u32) -> rusqlite::Result<Value> {
+    let from = now - i64::from(days) * DAY;
+    // The total uses a rolling window. The calendar shows UTC dates through today.
+    let first = from.div_euclid(DAY) * DAY + DAY;
+    let mut calendar = vec![Durations::default(); days as usize];
+    let mut stmt=db.prepare("SELECT state, max(start,?1), min(end,?2) FROM availability WHERE end>?1 AND start<?2 AND end>start ORDER BY id")?;
+    let mut rows = stmt.query([from, now])?;
+    let mut total = Durations::default();
+    let mut incidents = 0u32;
+    while let Some(row) = rows.next()? {
+        let state: String = row.get(0)?;
+        let start: i64 = row.get(1)?;
+        let end: i64 = row.get(2)?;
+        total.add(&state, end - start);
+        incidents += u32::from(state == "down");
+        let mut at = start.max(first);
+        while at < end {
+            let index = (at - first) / DAY;
+            let until = end.min(first + (index + 1) * DAY);
+            calendar[index as usize].add(&state, until - at);
+            at = until;
+        }
+    }
+    let mut result = total.report(now - from);
+    result["incidents"] = json!(incidents);
+    result["calendar"] = Value::Array(
+        calendar
+            .iter()
+            .enumerate()
+            .map(|(i, day)| {
+                let midnight = first + i as i64 * DAY;
+                let mut entry = day.report((now - midnight).min(DAY));
+                entry["start"] = json!(midnight);
+                entry
+            })
+            .collect(),
+    );
+    Ok(result)
 }
 
 impl Store {
@@ -101,6 +142,28 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calendar_splits_spans_at_utc_midnight_without_counting_future_time() {
+        let mut db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        record(&mut db, DAY - 10, "up", true).unwrap();
+        record(&mut db, DAY + 5, "maintenance", false).unwrap();
+        record(&mut db, DAY + 10, "down", false).unwrap();
+        record(&mut db, DAY + 15, "up", false).unwrap();
+        let report = summary(&db, DAY + 20, 3).unwrap();
+        let days = report["calendar"].as_array().unwrap();
+        assert_eq!(days.len(), 3);
+        assert_eq!(days[0]["percent"], Value::Null);
+        assert_eq!(days[1]["up_secs"], 10);
+        assert_eq!(days[1]["unobserved_secs"], DAY - 10);
+        assert_eq!(days[2]["start"], DAY);
+        assert_eq!(days[2]["up_secs"], 5);
+        assert_eq!(days[2]["down_secs"], 5);
+        assert_eq!(days[2]["maintenance_secs"], 5);
+        assert_eq!(days[2]["unobserved_secs"], 5);
+        assert_eq!(days[2]["percent"], 50.0);
+    }
     #[test]
     fn windows_clip_at_boundary_and_exclude_unobserved_and_maintenance() {
         let mut db = Connection::open_in_memory().unwrap();

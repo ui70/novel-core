@@ -127,6 +127,8 @@ export interface Dashboard {
     timeouts: number
     disabled: number
     avg_ms: number
+    p50_ms: number
+    p99_ms: number
     p95_ms: number
     media_bytes: number
     series: Minute[]
@@ -324,7 +326,7 @@ export function useDashboard() {
       if (!response.ok) {
         if (response.status === 401) dashboard.value = undefined
         const failure = await response.json()
-        error.value = response.status === 429 ? '操作过于频繁，请稍后再试' : failure.error || '操作失败'
+        error.value = failure.error || (response.status === 429 ? '操作过于频繁，请稍后再试' : '操作失败')
         return
       }
       if (action === 'logout') dashboard.value = undefined

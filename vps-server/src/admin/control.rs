@@ -309,7 +309,14 @@ impl Control {
             };
             let maintenance = super::jobs::schedule(&app, &shutdown);
             let remote = super::jobs::offsite(&app, &shutdown);
-            tokio::join!(samples, maintenance, heartbeat, remote);
+            tokio::join!(
+                samples,
+                maintenance,
+                heartbeat,
+                remote,
+                super::reports::schedule(&control, &shutdown),
+                super::fleet::report(&app, &control, &shutdown)
+            );
         });
         Ok((run_id, worker))
     }

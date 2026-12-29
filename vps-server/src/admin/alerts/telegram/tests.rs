@@ -102,6 +102,43 @@ async fn history(c: &Control, count: usize) -> Value {
 }
 
 #[tokio::test]
+async fn daily_report_retries_while_muted_and_manual_cooldown_is_independent() {
+    let mock = Mock::start(&[503, 200, 200]).await;
+    let state = app();
+    let c = mock.open(&state).await;
+    mute_now(&c, &state).await;
+    let now = unix_now_secs();
+    let bot = c.alerts.as_ref().unwrap();
+    assert!(c
+        .store
+        .configure_daily_report(true, 0, 1, now - 86400)
+        .await
+        .unwrap());
+    assert!(bot.daily_report(&c, now, false).await.unwrap());
+    assert!(!bot.daily_report(&c, now, false).await.unwrap());
+    assert!(bot.daily_report(&c, now, true).await.unwrap());
+    assert!(!bot.daily_report(&c, now + 59, true).await.unwrap());
+    let value = history(&c, 3).await;
+    let rows = &value["items"];
+    assert_eq!(rows[2]["status"], "retrying");
+    assert_eq!(rows[1]["status"], "sent");
+    assert_eq!(rows[1]["kind"], "定时日报");
+    assert_eq!(rows[0]["kind"], "手动日报");
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 3);
+    drop(c);
+    let c = mock.open(&state).await;
+    assert_eq!(
+        c.store.daily_preview(now).await.unwrap()["schedule"]["last_status"],
+        "sent"
+    );
+    assert!(!c.store.daily_report_due(now).await.unwrap());
+    let bot = c.alerts.as_ref().unwrap();
+    assert!(!bot.daily_report(&c, now + 1, true).await.unwrap());
+    drop(c);
+    std::fs::remove_dir_all(&state.config.data_dir).unwrap();
+}
+
+#[tokio::test]
 async fn manual_bypasses_mute_retries_and_persists() {
     let mock = Mock::start(&[503, 200]).await;
     let state = app();

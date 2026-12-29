@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import SettingsDiff from './SettingsDiff.vue'
 import SettingsVersions from './SettingsVersions.vue'
+import DailyReport from './DailyReport.vue'
 import { fields, stabilityFields, cacheFields, alertFields, quietFields, clock } from './settingsFields'
 import { AdminError, message, useApi, type Dashboard, type Settings } from './dashboard'
 import Modal from './Modal.vue'
@@ -157,6 +158,7 @@ async function save() {
       </dl>
     </section>
   </form>
+  <DailyReport :data="data" />
   <SettingsVersions :data="data" :dirty="dirty" :revision="revision" />
   <Modal v-if="testing" title="发送测试通知" :locked="sending" @close="testing = false">
     <p>将向服务器配置的 Telegram 会话提交一条真实测试通知。静默时段内也会发送。</p>

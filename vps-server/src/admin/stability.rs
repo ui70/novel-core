@@ -135,6 +135,7 @@ pub(super) async fn drain(
 ) -> Response {
     let _guard = state.switch.lock().await;
     let c = &state.control;
+    let _updates = c.updates.lock().await;
     c.admission.set_draining(body.draining);
     c.observe(&state.app, false).await;
     c.audit(

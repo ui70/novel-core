@@ -1,5 +1,5 @@
 use super::{unix_now_secs, Alerts, Control, Notice, Thresholds};
-use crate::store::Store;
+use crate::store::{reports::DailyReport, Store};
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -16,6 +16,7 @@ const QUEUE_SIZE: usize = 32;
 pub(super) struct Job {
     store: Arc<Store>,
     notices: Vec<Notice>,
+    report: Option<DailyReport>,
     manual: bool,
 }
 
@@ -98,9 +99,33 @@ impl Alerts {
             .try_send(Job {
                 store: c.store.clone(),
                 notices,
+                report: None,
                 manual,
             })
             .map_err(|err| err.into_inner().notices)
+    }
+
+    pub(in crate::admin) async fn daily_report(
+        &self,
+        c: &Control,
+        now: i64,
+        manual: bool,
+    ) -> Result<bool, String> {
+        // A full queue must not consume a daily slot or the manual cooldown.
+        let permit = self
+            .queue
+            .try_reserve()
+            .map_err(|_| "Telegram 通知队列繁忙")?;
+        let Some(report) = c.store.claim_daily_report(now, manual).await? else {
+            return Ok(false);
+        };
+        permit.send(Job {
+            store: c.store.clone(),
+            notices: Vec::new(),
+            report: Some(report),
+            manual: true, // Delivery time is independent of alert quiet hours.
+        });
+        Ok(true)
     }
 
     pub(super) async fn notify(&self, c: &Control, notices: Vec<Notice>) {
@@ -131,11 +156,32 @@ impl Alerts {
 
 impl Job {
     async fn record(&self, status: &'static str, attempt: u8, detail: &'static str) {
+        if let Some(report) = &self.report {
+            let kind = if let Some(day) = report.automatic_day {
+                if let Err(e) = self.store.record_report_status(day, status).await {
+                    log::error!("saving automatic report status failed: {e}");
+                }
+                "定时日报"
+            } else {
+                "手动日报"
+            };
+            if let Err(e) = self
+                .store
+                .record_delivery(kind, "Novel Core 每日运行报告", status, attempt, detail)
+                .await
+            {
+                log::error!("saving Telegram report history failed: {e}");
+            }
+            return;
+        }
         for notice in &self.notices {
             notice.record(&self.store, status, attempt, detail).await;
         }
     }
     fn text(&self) -> String {
+        if let Some(report) = &self.report {
+            return report.text.clone();
+        }
         if self.manual {
             return self.notices[0].message.to_owned();
         }

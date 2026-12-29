@@ -53,7 +53,11 @@ fn save(db: &mut Connection, time: i64, data: &Value) -> rusqlite::Result<()> {
 fn history(db: &Connection, now: i64, hours: u32, step: i64) -> rusqlite::Result<Value> {
     let end = now / step * step;
     let start = end + step - i64::from(hours) * 3600;
-    let mut series: Vec<_> = (start..=end)
+    range(db, start, now, step)
+}
+
+fn range(db: &Connection, start: i64, now: i64, step: i64) -> rusqlite::Result<Value> {
+    let mut series: Vec<_> = (start..=now)
         .step_by(step as usize)
         .map(|time| {
             json!({
@@ -108,11 +112,39 @@ impl Store {
         })
         .await
     }
+
+    pub(crate) async fn host_history_range(&self, start: i64, end: i64) -> Result<Value, String> {
+        let span = end
+            .checked_sub(start)
+            .filter(|s| (1..=WEEK + 59).contains(s))
+            .ok_or("资源历史时间范围无效")?;
+        let step = [30, 60, 300, 600, 1800, 3600]
+            .into_iter()
+            .find(|step| span / step < 180)
+            .unwrap_or(3600);
+        self.run(Flush::None, move |db| range(db, start, end, step))
+            .await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_range_excludes_samples_outside_requested_bounds() {
+        let mut db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        for time in [90, 120, 150, 240, 270] {
+            save(&mut db, time, &json!({"rx_bps":time})).unwrap();
+        }
+        let report = range(&db, 120, 240, 60).unwrap();
+        let series = report["series"].as_array().unwrap();
+        assert_eq!(series.len(), 3);
+        assert_eq!(series[0]["rx_bps"], 135.0);
+        assert_eq!(series[1]["rx_bps"], Value::Null);
+        assert_eq!(series[2]["rx_bps"], 240.0);
+    }
 
     #[tokio::test]
     async fn live_disk_sample_and_warmed_rates_survive_reopen() {

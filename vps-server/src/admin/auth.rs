@@ -1,19 +1,21 @@
+mod login_guard;
 #[cfg(test)]
 mod tests;
 mod vault;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, Read};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
-use axum::extract::{rejection::JsonRejection, State};
+use axum::extract::{rejection::JsonRejection, ConnectInfo, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::{Extension, Json};
 use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, TransactionBehavior};
 use serde::Deserialize;
@@ -24,6 +26,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{error, AdminState};
 use crate::auth::unix_now_secs;
+pub(super) use login_guard::unban;
 use vault::Vault;
 
 const SESSION_TTL: Duration = Duration::from_secs(8 * 3600);
@@ -82,6 +85,7 @@ struct Sessions {
     attempts: VecDeque<Instant>,
     edits: VecDeque<Instant>,
     active: VecDeque<Session>,
+    bans: HashMap<IpAddr, i64>,
 }
 
 impl Sessions {
@@ -111,16 +115,29 @@ struct Enrollment {
 #[derive(Clone)]
 pub(super) struct Auth {
     secure: bool,
+    trust_real_ip: bool,
     sessions: Arc<Mutex<Sessions>>,
     vault: Arc<tokio::sync::Mutex<Vault>>,
 }
 
 impl Auth {
-    pub(super) fn open(dir: &Path, hash: Zeroizing<String>, secure: bool) -> Result<Self, String> {
+    pub(super) fn open(
+        dir: &Path,
+        hash: Zeroizing<String>,
+        secure: bool,
+        trust_real_ip: bool,
+    ) -> Result<Self, String> {
+        let vault = Vault::open(dir, &hash)?;
+        let bans = login_guard::load(&vault.db, unix_now_secs())
+            .map_err(|_| "cannot load login protection state")?;
         Ok(Self {
             secure,
-            sessions: Arc::default(),
-            vault: Arc::new(tokio::sync::Mutex::new(Vault::open(dir, &hash)?)),
+            trust_real_ip,
+            sessions: Arc::new(Mutex::new(Sessions {
+                bans,
+                ..Default::default()
+            })),
+            vault: Arc::new(tokio::sync::Mutex::new(vault)),
         })
     }
 
@@ -260,13 +277,16 @@ impl Drop for Credentials {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
-    Login,
+    Login(IpAddr),
     Restore,
     Start,
     Enable,
     Disable,
     Password,
 }
+
+#[derive(Clone)]
+struct NewLoginBan;
 
 // Match an exact step via totp-rs. Save the highest accepted counter rather
 // than a six-digit value, so replays remain invalid across process restarts.
@@ -301,6 +321,13 @@ impl Auth {
         body: Credentials,
         action: Action,
     ) -> rusqlite::Result<Response> {
+        // Requests admitted concurrently still serialize at the vault. Recheck
+        // before hashing if an earlier request has just triggered a ban.
+        if let Action::Login(ip) = action {
+            if let Some(response) = self.blocked(ip) {
+                return Ok(response);
+            }
+        }
         let tx = vault
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -312,7 +339,7 @@ impl Auth {
                     .is_ok()
             });
         let now = unix_now_secs();
-        if action == Action::Login {
+        if let Action::Login(ip) = action {
             if password_ok && profile.secret.is_some() && body.code.is_empty() {
                 return Ok(challenge());
             }
@@ -324,8 +351,16 @@ impl Auth {
                     verified = false;
                 }
             }
-            Vault::record(&tx, now, verified)?;
+            let banned = login_guard::record(&tx, ip, now, verified)?;
             tx.commit()?;
+            if let Some(until) = banned {
+                let mut sessions = self.sessions();
+                sessions.bans.retain(|_, expires| *expires > now);
+                sessions.bans.insert(ip, until);
+                let mut response = login_guard::denied(until - now);
+                response.extensions_mut().insert(NewLoginBan);
+                return Ok(response);
+            }
             return Ok(if verified {
                 self.issue()
             } else {
@@ -420,7 +455,7 @@ impl Auth {
                     params![hash.as_str(), step],
                 )?;
             }
-            Action::Login => unreachable!(),
+            Action::Login(_) => unreachable!(),
         }
         tx.commit()?;
         vault.pending = None;
@@ -440,18 +475,33 @@ async fn credentials(
     let Ok(Json(body)) = input else {
         return error(StatusCode::BAD_REQUEST, "请检查输入格式");
     };
-    if !state.auth.allow_attempt(action == Action::Login) {
+    // Already blocked clients do not consume the global verification budget.
+    if let Action::Login(ip) = action {
+        if let Some(response) = state.auth.blocked(ip) {
+            return response;
+        }
+    }
+    if !state.auth.allow_attempt(matches!(action, Action::Login(_))) {
         return error(StatusCode::TOO_MANY_REQUESTS, "操作过于频繁，请稍后再试");
     }
     let response = state
         .auth
         .run(move |auth, vault| auth.execute(vault, &headers, body, action))
         .await;
-    if action == Action::Login && response.status() == StatusCode::BAD_REQUEST {
+    if matches!(action, Action::Login(_)) && response.status() == StatusCode::BAD_REQUEST {
+        return response;
+    }
+    if response.status() == StatusCode::TOO_MANY_REQUESTS {
+        if response.extensions().get::<NewLoginBan>().is_some() {
+            state
+                .control
+                .audit("登录保护", "登录失败达到阈值，已临时封禁来源 IP")
+                .await;
+        }
         return response;
     }
     let (event, detail) = match action {
-        Action::Login => ("管理登录", "登录成功"),
+        Action::Login(_) => ("管理登录", "登录成功"),
         Action::Restore => ("数据操作授权", "已验证管理员身份"),
         Action::Password => ("安全设置", "已修改密码并撤销所有会话"),
         Action::Start => ("安全设置", "开始绑定两步验证"),
@@ -472,8 +522,18 @@ async fn credentials(
     response
 }
 
-pub(super) async fn login(State(state): State<Arc<AdminState>>, input: Input) -> Response {
-    credentials(state, HeaderMap::new(), input, Action::Login).await
+pub(super) async fn login(
+    State(state): State<Arc<AdminState>>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    input: Input,
+) -> Response {
+    let ip = login_guard::source(
+        peer.map(|Extension(ConnectInfo(addr))| addr.ip()),
+        &headers,
+        state.auth.trust_real_ip,
+    );
+    credentials(state, headers, input, Action::Login(ip)).await
 }
 
 pub(super) async fn verify_restore(
@@ -552,7 +612,9 @@ pub(super) async fn security(State(state): State<Arc<AdminState>>, headers: Head
                     })
                 })
                 .collect();
-            Ok(Json(vault.overview(Value::Array(rows))?).into_response())
+            let mut data = vault.overview(Value::Array(rows))?;
+            data["login_protection"] = auth.protection();
+            Ok(Json(data).into_response())
         })
         .await
 }

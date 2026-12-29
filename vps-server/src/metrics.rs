@@ -56,7 +56,7 @@ pub(crate) enum Outcome {
 }
 
 const MINUTES: usize = 60;
-// P95 is the upper bound of the target bucket. Above the last boundary
+// Percentiles use the upper bound of the target bucket. Above the last boundary
 // return the observed maximum instead of silently clipping large latencies.
 const LATENCY_MS: &[u64] = &[
     0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 18, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100, 125,
@@ -185,10 +185,6 @@ impl Counters {
         self.latency.observe(elapsed);
     }
 
-    fn p95_ms(&self) -> u64 {
-        self.latency.percentile(95)
-    }
-
     fn series(&self, now_minute: i64) -> Vec<Value> {
         (now_minute + 1 - MINUTES as i64..=now_minute)
             .map(|minute| {
@@ -252,7 +248,9 @@ impl Metrics {
             "timeouts": data.timeouts,
             "disabled": data.disabled,
             "avg_ms": data.latency.average(),
-            "p95_ms": data.p95_ms(),
+            "p50_ms": data.latency.percentile(50),
+            "p95_ms": data.latency.percentile(95),
+            "p99_ms": data.latency.percentile(99),
             "media_bytes": self.media_bytes.load(Ordering::Relaxed),
             "series": data.series(unix_now_secs() / 60),
             "categories": categories,
@@ -283,7 +281,7 @@ mod tests {
             Outcome::Dispatched,
             Duration::from_secs(30),
         );
-        assert_eq!(counts.p95_ms(), 10);
+        assert_eq!(counts.latency.percentile(95), 10);
         assert_eq!(counts.timeouts, 1);
         assert_eq!(counts.series(121)[58]["requests"], 19);
         assert_eq!(counts.series(121)[59]["errors"], 1);
@@ -293,5 +291,28 @@ mod tests {
         assert_eq!(counts.series(181)[59]["errors"], 0);
         assert_eq!(counts.total.requests, 21);
         assert_eq!(counts.total.errors, 1);
+    }
+
+    #[test]
+    fn global_percentiles_share_the_same_request_population() {
+        let metrics = Metrics::default();
+        for i in 1..=100 {
+            let ms = match i {
+                1..=50 => 10,
+                51..=95 => 100,
+                96..=99 => 800,
+                _ => 1500,
+            };
+            metrics.record(
+                "/",
+                StatusCode::OK,
+                Outcome::Dispatched,
+                Duration::from_millis(ms),
+            );
+        }
+        let report = metrics.snapshot();
+        assert_eq!(report["p50_ms"], 10);
+        assert_eq!(report["p95_ms"], 100);
+        assert_eq!(report["p99_ms"], 800);
     }
 }

@@ -257,6 +257,9 @@ pub(super) async fn summary(State(state): State<Arc<AdminState>>) -> Response {
     let mut report = state.control.analytics.snapshot();
     report["upstream"] = state.control.upstream.snapshot();
     report["series"] = state.app.metrics.snapshot()["series"].take();
+    if let Some(series) = report["series"].as_array_mut() {
+        state.control.store.attach_traffic_minutes(series);
+    }
     Json(report).into_response()
 }
 
