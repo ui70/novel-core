@@ -34,7 +34,7 @@ const nav = [
   { id: 'logs', name: '日志中心', icon: ScrollText, keywords: '请求日志 异常日志 告警历史 通知记录 操作审计' },
   { id: 'operations', name: '运维中心', icon: Wrench, keywords: '服务可用率 排空 过载 诊断 备份 恢复 迁移 自动化任务 重启记录' },
   { id: 'security', name: '管理员安全', icon: ShieldCheck, keywords: '密码 两步验证 会话 登录保护 IP 封禁 解封' },
-  { id: 'settings', name: '服务设置', icon: Settings2, keywords: '停用服务 限流 并发 排队 超时 告警 配置版本 Telegram 日报 每日运行报告' },
+  { id: 'settings', name: '服务设置', icon: Settings2, keywords: '停用服务 限流 并发 排队 超时 告警 配置版本 Telegram 日报 每日运行报告 出口 IP 代理 HTTP HTTPS SOCKS5 SOCKS5h' },
 ]
 const narrow = window.matchMedia('(max-width:980px)')
 const mobile = ref(narrow.matches)

@@ -131,7 +131,7 @@ async fn run() -> Result<(), String> {
 
     if core_cfg.network_proxy.enabled {
         log::warn!(
-            "config.json enables network_proxy, which is not applied in VPS server mode; configure outbound routing at the OS level if needed"
+            "config.json network_proxy is ignored in VPS server mode; use the admin panel's egress settings"
         );
     }
 
@@ -163,6 +163,7 @@ async fn run() -> Result<(), String> {
     let mut state = app::AppState::new(instances.clone(), server_cfg, shutdown.clone());
     // Turning off the HTTP panel must not remove previously enforced policies.
     if admin_cfg.is_some()
+        || admin::has_egress_config(&state.config.data_dir)?
         || state
             .config
             .data_dir

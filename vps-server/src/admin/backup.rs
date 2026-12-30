@@ -281,7 +281,7 @@ fn check_dir(path: &Path, private: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn checked_file(path: &Path, private: bool) -> io::Result<u64> {
+pub(super) fn checked_file(path: &Path, private: bool) -> io::Result<u64> {
     let meta = path.symlink_metadata()?;
     if link(&meta) || !meta.is_file() {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -308,7 +308,7 @@ fn private_dir(path: &Path) -> io::Result<()> {
     fs::create_dir(path)
 }
 
-fn create_file(path: &Path) -> io::Result<File> {
+pub(super) fn create_file(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -319,7 +319,7 @@ fn create_file(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+pub(super) fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut file = create_file(path)?;
     file.write_all(data)?;
     file.sync_all()
@@ -353,7 +353,7 @@ fn open_checked(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+pub(super) fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     let file = open_checked(path)?;
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;
@@ -363,7 +363,7 @@ fn read_limited(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn sync_dir(path: &Path) -> io::Result<()> {
+pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(path)?.sync_all()?;
     #[cfg(not(unix))]

@@ -154,8 +154,17 @@ pub enum TransportError {
     TooLarge(String),
 }
 
+/// Change the process-wide upstream and media route for new requests, including
+/// requests from existing transports. In-flight requests keep their client.
+/// Use `reqwest::Proxy::all` to route both HTTP and HTTPS without direct fallback.
+/// `None` restores platform defaults (environment on Linux, direct on Windows).
+pub fn set_server_proxy(proxy: Option<reqwest::Proxy>) -> Result<(), String> {
+    crate::network::set_server_proxy(proxy)
+}
+
 pub struct HttpTransport {
-    client: reqwest::Client,
+    client: ClientCache<reqwest::Client>,
+    no_redirects: bool,
     timeout: Duration,
 }
 
@@ -173,6 +182,15 @@ impl HttpTransport {
         no_redirects: bool,
         policy: &Policy,
     ) -> Result<Self, String> {
+        let client = Self::build_client(no_redirects, policy)?;
+        Ok(Self {
+            client: ClientCache::seeded(policy, client),
+            no_redirects,
+            timeout: Duration::from_secs(timeout_secs),
+        })
+    }
+
+    fn build_client(no_redirects: bool, policy: &Policy) -> Result<reqwest::Client, String> {
         ensure_crypto_provider();
         let tls = build_tls_config()?;
         let mut builder =
@@ -184,13 +202,9 @@ impl HttpTransport {
             // returns is the same one `Policy::limited(10)` makes.
             builder = builder.redirect(observing_redirect_policy());
         }
-        let client = builder
+        builder
             .build()
-            .map_err(|e| format!("build http client: {e}"))?;
-        Ok(HttpTransport {
-            client,
-            timeout: Duration::from_secs(timeout_secs),
-        })
+            .map_err(|e| format!("build http client: {e}"))
     }
 
     /// Uncapped request. Every JSON/API caller must use
@@ -283,7 +297,11 @@ impl HttpTransport {
         if let Some(context) = trace.as_ref() {
             context.record_method(m.as_str());
         }
-        let mut builder = self.client.request(m, url).timeout(timeout);
+        let client = self
+            .client
+            .get(|policy| Self::build_client(self.no_redirects, policy))
+            .map_err(TransportError::Network)?;
+        let mut builder = client.request(m, url).timeout(timeout);
         if !headers.is_empty() {
             let mut map = reqwest::header::HeaderMap::new();
             for (k, v) in headers {

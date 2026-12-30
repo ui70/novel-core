@@ -207,6 +207,9 @@ fn non_desktop_ignores_proxy_configuration() {
         url: "not a proxy URL".into(),
     };
     assert!(crate::network::apply(&invalid).is_ok());
+    let proxy = reqwest::Proxy::all("http://127.0.0.1:8080").unwrap();
+    assert!(crate::upstream::http::set_server_proxy(Some(proxy)).is_err());
+    assert!(crate::upstream::http::set_server_proxy(None).is_ok());
 }
 
 #[test]
@@ -304,8 +307,56 @@ fn proxy_url_rejects_percent_escaped_hosts() {
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
+async fn assert_in_flight_switch(
+    http: &crate::upstream::HttpTransport,
+    origin: &str,
+    next_proxy: &str,
+) {
+    use crate::upstream::http::set_server_proxy;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    set_server_proxy(Some(reqwest::Proxy::all(url).unwrap())).unwrap();
+    let first = http.request("GET", origin, &[], None, Some(Duration::from_secs(10)));
+    let switch = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        // Rotate the same transport and complete the new request before
+        // letting the old proxy send its response.
+        set_server_proxy(Some(reqwest::Proxy::all(next_proxy).unwrap())).unwrap();
+        assert_eq!(
+            http.request("GET", origin, &[], None, None)
+                .await
+                .unwrap()
+                .body,
+            b"proxy-two"
+        );
+        socket
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nold")
+            .await
+            .unwrap();
+    };
+    let (response, switched) =
+        tokio::join!(first, tokio::time::timeout(Duration::from_secs(10), switch));
+    switched.unwrap();
+    assert_eq!(response.unwrap().body, b"old");
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 #[test]
 fn unified_network_policy() {
+    use crate::upstream::http::set_server_proxy;
+
     const CHILD: &str = "FQAPP_PROXY_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -497,6 +548,44 @@ fn unified_network_policy() {
         fetch(&origin.url),
         b"origin",
         "old configs without network_proxy default to direct"
+    );
+    assert_media(&root, &origin.url, b"origin");
+    // Reuse the exact transports and registrar created under earlier policies.
+    // A live server update must never require rebuilding the device pool.
+    let before = origin.hits.load(Ordering::SeqCst);
+    set_server_proxy(Some(reqwest::Proxy::all(&first_proxy.url).unwrap())).unwrap();
+    let before_registration = first_proxy.hits.load(Ordering::SeqCst);
+    assert!(run(registrar.register())
+        .unwrap_err()
+        .starts_with("device_register: json:"));
+    assert_eq!(
+        first_proxy.hits.load(Ordering::SeqCst),
+        before_registration + 1
+    );
+    for transport in [&http, account.as_ref()] {
+        assert_eq!(
+            run(transport.request("GET", &origin.url, &[], None, None))
+                .unwrap()
+                .body,
+            b"proxy-one"
+        );
+    }
+    assert_media(&root, &origin.url, b"proxy-one");
+    run(assert_in_flight_switch(
+        &http,
+        &origin.url,
+        &second_proxy.url,
+    ));
+    assert_media(&root, &origin.url, b"proxy-two");
+    set_server_proxy(Some(reqwest::Proxy::all(&dead_proxy).unwrap())).unwrap();
+    assert!(run(http.request("GET", &origin.url, &[], None, None)).is_err());
+    assert_eq!(origin.hits.load(Ordering::SeqCst), before);
+    set_server_proxy(None).unwrap();
+    assert_eq!(
+        run(http.request("GET", &origin.url, &[], None, None))
+            .unwrap()
+            .body,
+        b"origin"
     );
     assert_media(&root, &origin.url, b"origin");
     run(crate::api::shutdown()).unwrap();
