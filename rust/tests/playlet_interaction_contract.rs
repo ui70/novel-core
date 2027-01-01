@@ -338,6 +338,57 @@ async fn playlet_danmaku_list_uses_vid_and_milliseconds() {
     upstream.shutdown();
 }
 
+#[tokio::test]
+async fn danmaku_cold_start_and_refill_use_the_video_contract() {
+    let upstream = MockUpstream::start(|_| {
+        MockReply::json(json!({
+            "code": 0, "data": {"data_list": [{"comment": {
+                "common": {"content": {"text": "前方高能"}}, "offset_time": 1500
+            }}]}
+        }))
+    })
+    .await;
+    let dir = TempDir::new("danmaku-cold");
+    let server = server_with(&dir, &upstream.origin).await;
+    for (query, cursor, start) in [
+        ("series_id=123&playlet_item_duration=0", "", 0),
+        (
+            "series_id=123&start_offset_time=30000&cursor=a%2Bb%3D",
+            "a+b=",
+            30000,
+        ),
+    ] {
+        let (status, response) =
+            json_body(dispatch(&server, &api_get("/api/v1/videos/456/danmaku", query)).await).await;
+        assert_eq!(status, 200);
+        let req = upstream.last_request().unwrap();
+        assert!(req.query.split('&').any(|v| v == "aid=8662"));
+        assert!(req.query.split('&').any(|v| v == "app_name=novelread"));
+        // Use the playback transport rather than changing only the reader's aid.
+        assert!(req
+            .query
+            .split('&')
+            .any(|v| v.starts_with("cdid=") && v.len() > 5));
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/novel/commentapi/comment/list/456/v1/");
+        let b = body_of(&req);
+        assert_eq!(b["aid"], 8662);
+        assert_eq!(b["compliance_status"], 0);
+        assert_eq!(b["cursor"], cursor);
+        assert_eq!(b["business_param"]["start_offset_time"], start);
+        assert_eq!(b["business_param"]["playlet_item_duration"], 3_600_000);
+        assert_eq!(
+            b["business_param"]["need_danmaku_guide_type"],
+            json!([1, 3, 4, 2])
+        );
+        assert_eq!(
+            response["data"]["data_list"][0]["comment"]["offset_time"],
+            1500
+        );
+    }
+    upstream.shutdown();
+}
+
 /// 剧集 id 缺失时弹幕请求必须失败，而不是退化成 vid 当 book_id。
 #[tokio::test]
 async fn playlet_danmaku_requires_the_series_id() {
