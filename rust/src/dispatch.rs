@@ -354,6 +354,7 @@ pub fn mime_for(path: &Path) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "heic" => "image/heic",
         "svg" => "image/svg+xml",
         "woff" => "font/woff",
         "woff2" => "font/woff2",

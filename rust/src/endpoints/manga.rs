@@ -1,7 +1,7 @@
 //! The manga endpoint.
 //!
-//! Fetches a manga chapter through the same full/batch API as the content
-//! endpoint, and when the decrypted body carries picInfos + encrypt_key,
+//! Fetches a manga chapter from a book-aware full endpoint or legacy content
+//! API. When the decrypted body carries picInfos + encrypt_key,
 //! downloads each image, AES-256-GCM decrypts it, writes it under the runtime
 //! src dir and returns the served URLs (or an HTML page when show_html=1).
 //!
@@ -20,11 +20,12 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::endpoints::base::{
-    dragon_read_headers, Upstream, UpstreamMode, UpstreamRequestSpec, UA_WINDOWS_BROWSER,
+    dragon_read_headers, Upstream, UpstreamMode, UpstreamRequestSpec, HOST_FQNOVELC,
+    UA_WINDOWS_BROWSER,
 };
 use crate::endpoints::content::build_content_url;
 use crate::endpoints::full;
-use crate::endpoints::util::{default_val, user_agent_headers};
+use crate::endpoints::util::{default_val, go_query_escape, user_agent_headers};
 use crate::endpoints::{Ctx, Params, Server};
 use crate::error::{ApiError, ApiResult};
 
@@ -431,6 +432,14 @@ fn gf_mul(x: &[u8; 16], y: &[u8; 16]) -> [u8; 16] {
 
 /// detectImageFormat: prefers the URL extension, else sniffs the magic bytes.
 fn detect_image_format(data: &[u8], u: &str) -> String {
+    // CDN paths may be extensionless or name a different rendition.
+    // Only classify HEVC still-image brands, never generic BMFF or AVIF.
+    if data.len() >= 16 && &data[4..8] == b"ftyp" {
+        let size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+        if (16..=data.len()).contains(&size) && matches!(&data[8..12], b"heic" | b"heix") {
+            return "heic".to_string();
+        }
+    }
     let path = url_path(u);
     let ext_raw = go_path_ext(&path);
     let ext = ext_raw.strip_prefix('.').unwrap_or("").to_lowercase();
@@ -831,16 +840,32 @@ static NAMED_ENTITIES: Lazy<HashMap<String, String>> = Lazy::new(|| {
     map
 });
 
+fn chapter_url(item_id: &str, book_id: &str, api_type: &str) -> String {
+    let legacy = build_content_url(&go_query_escape(item_id), api_type);
+    if book_id.is_empty() {
+        return legacy;
+    }
+    let book = go_query_escape(book_id);
+    if api_type != "full" {
+        return legacy.replacen("&book_id=0&", &format!("&book_id={book}&"), 1);
+    }
+    // Reuse the device-bound query template. The book-aware reader has
+    // a distinct host and no trailing slash; both matter before signing.
+    let (_, query) = legacy.split_once('?').expect("content URL template");
+    format!("{HOST_FQNOVELC}/reading/reader/full/v?{query}&book_id={book}&req_type=0")
+}
+
 async fn chapter_images(
     ctx: &Ctx,
     content: &str,
     item_id: &str,
+    book_id: &mut String,
     show_html: bool,
 ) -> ApiResult<Option<Value>> {
     // The only explicit itemId may be inside the chapter itself. Validate
     // it before issuing any image requests or writing to the image cache.
     if let Some(payload) = chapter_payload(content) {
-        response::check_item(&payload, item_id)?;
+        response::check_item(&payload, item_id, book_id)?;
         if payload.get("picInfos").is_some() {
             if let Some(images) = parse_and_download(ctx, payload, show_html).await {
                 return Ok(Some(images));
@@ -865,7 +890,7 @@ async fn chapter_images(
 async fn fallback_from_full_chapter(
     ctx: &Ctx,
     item_id: &str,
-    book_id: &str,
+    book_id: &mut String,
     show_html: bool,
     failure: ApiError,
 ) -> ApiResult<Value> {
@@ -873,7 +898,7 @@ async fn fallback_from_full_chapter(
         return Err(failure);
     }
     let (raw, cm) = full::request_chapters(ctx, book_id, &[item_id.to_string()]).await?;
-    let mut item = response::fallback(response::parse(&raw)?, item_id)?.ok_or(failure)?;
+    let mut item = response::fallback(response::parse(&raw)?, item_id, book_id)?.ok_or(failure)?;
     drop(raw);
     let fields = item
         .as_object_mut()
@@ -885,7 +910,7 @@ async fn fallback_from_full_chapter(
         .as_str()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ApiError::internal("manga chapter: missing content"))?;
-    chapter_images(ctx, content, item_id, show_html)
+    chapter_images(ctx, content, item_id, book_id, show_html)
         .await?
         .ok_or_else(|| ApiError::internal("manga images: no usable pages"))
 }
@@ -904,7 +929,7 @@ fn handle<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value
         let primary = Upstream::new(ctx.up.clone())
             .raw_with_device(&UpstreamRequestSpec {
                 mode: UpstreamMode::DeviceSigned,
-                raw_url: Some(build_content_url(&item_id, &api_type)),
+                raw_url: Some(chapter_url(&item_id, &book_id, &api_type)),
                 headers: dragon_read_headers(),
                 ..Default::default()
             })
@@ -912,7 +937,8 @@ fn handle<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value
         let (raw, dev) = match primary {
             Ok(pair) => pair,
             Err(err) if err.message() == "HTTP 404" => {
-                return fallback_from_full_chapter(ctx, &item_id, &book_id, show_html, err).await;
+                return fallback_from_full_chapter(ctx, &item_id, &mut book_id, show_html, err)
+                    .await;
             }
             Err(err) => return Err(err),
         };
@@ -920,17 +946,21 @@ fn handle<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value
             Ok(root) => root,
             Err(err) => {
                 drop(raw);
-                return fallback_from_full_chapter(ctx, &item_id, &book_id, show_html, err).await;
+                return fallback_from_full_chapter(ctx, &item_id, &mut book_id, show_html, err)
+                    .await;
             }
         };
         drop(raw);
-        let item = response::primary(&root, &item_id)?;
-        let data = &root["data"];
+        let item = response::primary(&root, &item_id, &mut book_id)?;
         let mut failure = "manga chapter: missing content";
         if let Some(encoded) = item["content"].as_str().filter(|s| !s.is_empty()) {
-            if let Ok(plain) = crate::crypto::decrypt_upstream(encoded, &dev.secret_key) {
+            // crypt_status=0 does not guarantee plaintext. The shared
+            // decoder recognizes gzip after decryption and caps inflation.
+            if let Ok(plain) = crate::crypto::decrypt_upstream(encoded.trim(), &dev.secret_key) {
                 let content = String::from_utf8_lossy(&plain);
-                if let Some(images) = chapter_images(ctx, &content, &item_id, show_html).await? {
+                if let Some(images) =
+                    chapter_images(ctx, &content, &item_id, &mut book_id, show_html).await?
+                {
                     return Ok(images);
                 }
                 failure = "manga images: no usable pages";
@@ -938,24 +968,10 @@ fn handle<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value
         }
         // Only try the requested chapter. Book-level materials may silently
         // replay the first chapter. Never repeat the primary call for metadata.
-        if book_id.is_empty() {
-            for id in [
-                &item["novel_data"]["book_id"],
-                &item["book_id"],
-                &data["book_id"],
-            ] {
-                match id {
-                    Value::String(s) if !s.is_empty() => book_id = s.clone(),
-                    Value::Number(n) => book_id = n.to_string(),
-                    _ => continue,
-                }
-                break;
-            }
-        }
         fallback_from_full_chapter(
             ctx,
             &item_id,
-            &book_id,
+            &mut book_id,
             show_html,
             ApiError::internal(failure),
         )
@@ -980,6 +996,17 @@ mod manga_image_fixture {
     use serde_json::Value;
 
     const FIXTURE: &str = include_str!("../../testdata/manga_image_fixture.json");
+
+    #[test]
+    fn chapter_reader_keeps_ids_out_of_the_signed_query_template() {
+        let url = chapter_url("2&item_id=1", "23&req_type=1", "full");
+        assert!(
+            url.starts_with("https://api5-normal-sinfonlinec.fqnovel.com/reading/reader/full/v?")
+        );
+        assert!(url.contains("&device_id={device_id}&"));
+        assert!(url.contains("&item_id=2%26item_id%3D1&"));
+        assert!(url.ends_with("&book_id=23%26req_type%3D1&req_type=0"));
+    }
 
     fn fixture() -> Value {
         serde_json::from_str(FIXTURE).expect("manga_image_fixture.json")
@@ -1036,6 +1063,22 @@ mod manga_image_fixture {
         let f = &fixture["manga_image"];
         let key = hex::decode(f["key_hex"].as_str().unwrap()).unwrap();
         assert!(decrypt_manga_image(&[0u8; 27], &key).is_err());
+    }
+
+    #[test]
+    fn hevc_still_images_without_an_extension_keep_their_mime() {
+        let header = b"\0\0\0\x10ftypheic\0\0\0\0";
+        assert_eq!(detect_image_format(header, "/page"), "heic");
+        assert_eq!(detect_image_format(header, "/page.jpg"), "heic");
+        assert_eq!(
+            crate::dispatch::mime_for(std::path::Path::new("page.heic")),
+            "image/heic"
+        );
+        assert_ne!(detect_image_format(&header[..12], "/page"), "heic");
+        assert_ne!(
+            detect_image_format(b"\0\0\0\x10ftypavif\0\0\0\0", "/page"),
+            "heic"
+        );
     }
 
     #[test]

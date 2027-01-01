@@ -50,31 +50,52 @@ fn same_id(value: &Value, expected: &str) -> bool {
     }
 }
 
-pub(super) fn check_item(item: &Value, id: &str) -> ApiResult<()> {
-    check_status(item)?;
-    for key in ["item_id", "itemId"] {
-        if item.get(key).is_some_and(|v| !same_id(v, id)) {
-            return Err(ApiError::internal("manga chapter: chapter mismatch"));
+pub(super) fn check_item(item: &Value, id: &str, book_id: &mut String) -> ApiResult<()> {
+    for meta in [item, &item["novel_data"]] {
+        check_status(meta)?;
+        for key in ["item_id", "itemId"] {
+            if meta.get(key).is_some_and(|v| !same_id(v, id)) {
+                return Err(ApiError::internal("manga chapter: chapter mismatch"));
+            }
+        }
+        for key in ["book_id", "bookId"] {
+            let Some(value) = meta.get(key) else { continue };
+            // Legacy requests can omit the book. Bind any inferred ID to
+            // this request and require all other explicit IDs to agree.
+            if book_id.is_empty() {
+                match value {
+                    Value::String(s) => book_id.push_str(s),
+                    Value::Number(n) => *book_id = n.to_string(),
+                    _ => continue,
+                }
+            }
+            if !same_id(value, book_id) {
+                return Err(ApiError::internal("manga chapter: book mismatch"));
+            }
         }
     }
     Ok(())
 }
 
-pub(super) fn primary<'a>(root: &'a Value, id: &str) -> ApiResult<&'a Value> {
-    check_item(root, id)?;
+pub(super) fn primary<'a>(root: &'a Value, id: &str, book_id: &mut String) -> ApiResult<&'a Value> {
+    check_item(root, id, book_id)?;
     let data = &root["data"];
-    check_item(data, id)?;
+    check_item(data, id, book_id)?;
     // Some responses use a map keyed by item ID even for a single chapter.
     if let Some(item) = data.get(id).filter(|v| v.is_object()) {
-        check_item(item, id)?;
+        check_item(item, id, book_id)?;
         return Ok(item);
     }
     Ok(data)
 }
 
-pub(super) fn fallback(mut root: Value, id: &str) -> ApiResult<Option<Value>> {
-    check_item(&root, id)?;
-    check_item(&root["data"], id)?;
+pub(super) fn fallback(
+    mut root: Value,
+    id: &str,
+    book_id: &mut String,
+) -> ApiResult<Option<Value>> {
+    check_item(&root, id, book_id)?;
+    check_item(&root["data"], id, book_id)?;
     let Some(infos) = root.get_mut("data").and_then(|d| d.get_mut("item_infos")) else {
         return Ok(None);
     };
@@ -93,7 +114,7 @@ pub(super) fn fallback(mut root: Value, id: &str) -> ApiResult<Option<Value>> {
         _ => None,
     };
     if let Some(item) = &item {
-        check_item(item, id)?;
+        check_item(item, id, book_id)?;
     } else if infos.as_array().is_some_and(|a| !a.is_empty())
         || infos.as_object().is_some_and(|m| !m.is_empty())
     {

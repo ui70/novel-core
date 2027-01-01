@@ -610,7 +610,30 @@ async fn chapter_exchange(
         "unexpected retries or fallback: {:?}",
         calls.iter().map(|r| r.path.as_str()).collect::<Vec<_>>()
     );
-    assert!(calls[0].path.contains("/reading/reader/"));
+    let params = url::form_urlencoded::parse(calls[0].query.as_bytes()).collect::<Vec<_>>();
+    let check_param = |key: &str, value: &str| {
+        let values: Vec<_> = params
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.as_ref())
+            .collect();
+        assert_eq!(values, [value], "{key}");
+    };
+    if query.contains("book_id=23") {
+        check_param("book_id", "23");
+        if query.contains("api_type=batch") {
+            assert_eq!(calls[0].path, "/reading/reader/batch_full/v");
+            check_param("item_ids", "2");
+            check_param("req_type", "1");
+        } else {
+            assert_eq!(calls[0].path, "/reading/reader/full/v");
+            check_param("item_id", "2");
+            check_param("req_type", "0");
+        }
+    } else {
+        assert_eq!(calls[0].path, "/reading/reader/full/v/");
+        check_param("item_id", "2");
+    }
     if expect_full {
         assert!(calls[1].path.contains("/novelfm/playerapi/full/mget"));
         let payload: serde_json::Value = serde_json::from_slice(&calls[1].body).unwrap();
@@ -681,6 +704,10 @@ async fn chapter_refusal_beats_usable_content_and_never_retries() {
         (
             "book_id=23",
             json!({"code":0,"data":{"code":"110","content":encoded}}),
+        ),
+        (
+            "book_id=23",
+            json!({"code":0,"data":{"novel_data":{"code":110},"content":encoded}}),
         ),
         (
             "book_id=23",
@@ -764,4 +791,46 @@ async fn chapter_identity_inside_picture_payload_must_match_the_request() {
         assert_eq!(status, if item_id == 2 { 200 } else { 500 }, "{body}");
         assert_eq!(body.contains("private-page"), item_id == 2, "{body}");
     }
+}
+
+#[tokio::test]
+async fn book_aware_reader_accepts_compressed_chapter_with_nested_ids() {
+    // Synthetic fixture; only the field layout and flags model the capture.
+    let encoded = encrypt_upstream(&fqapi_core::crypto::gzip(PAGE.as_bytes()), &"0".repeat(32));
+    let primary = MockReply::json(serde_json::json!({
+        "code":0, "data":{
+            "novel_data":{"book_id":"23","item_id":2},
+            "compress_status":1, "crypt_status":0, "text_type":2,
+            "content":format!("\n{encoded}\n")
+        }
+    }));
+    for query in ["book_id=23", "book_id=23&api_type=batch", ""] {
+        let (status, body) = chapter_exchange(query, primary.clone(), None).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("private-page"));
+    }
+}
+
+#[tokio::test]
+async fn conflicting_book_or_nested_chapter_ids_stop_before_images_or_retry() {
+    use serde_json::json;
+    let encoded = encrypt_upstream(PAGE.as_bytes(), &"0".repeat(32));
+    for data in [
+        json!({"bookId":"24","content":encoded}),
+        json!({"novel_data":{"book_id":24},"content":encoded}),
+        json!({"novel_data":{"item_id":"3"},"content":encoded}),
+        json!({"2":{"novel_data":{"book_id":24},"content":encoded}}),
+    ] {
+        let primary = MockReply::json(json!({"data":data}));
+        let (status, body) = chapter_exchange("book_id=23", primary, None).await;
+        assert_eq!(status, 500, "{body}");
+        assert!(body.contains("mismatch") && !body.contains("private-page"));
+    }
+    let fallback = MockReply::json(json!({"data":{"item_infos":{
+        "2":{"novel_data":{"book_id":"24"},"content":PAGE}
+    }}}));
+    let (status, body) =
+        chapter_exchange("book_id=23", MockReply::status(200), Some(fallback)).await;
+    assert_eq!(status, 500, "{body}");
+    assert!(body.contains("book mismatch") && !body.contains("private-page"));
 }
