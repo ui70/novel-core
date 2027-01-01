@@ -279,7 +279,7 @@ impl Registrar {
         // registerKey signs with x-gorgon enabled.
         sign.enable_gorgon = true;
         Ok(Registrar {
-            http: HttpTransport::new(30)?,
+            http: HttpTransport::for_registration(30)?,
             sign,
             mock_origin,
         })

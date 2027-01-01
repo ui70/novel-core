@@ -337,3 +337,49 @@ async fn first_success_replaces_placeholder_without_filling_the_entire_pool() {
     );
     upstream.shutdown();
 }
+
+#[tokio::test]
+async fn ambiguous_rotation_shares_backoff_and_keeps_the_original_pin() {
+    let upstream = MockUpstream::start(|_| MockReply::status(503)).await;
+    let dir = TempDir::new("rotation-backoff");
+    let path = dir.write("pool.json", &pool_json(1));
+    let pool = DevicePool::with_mock_origin(path, upstream.origin.clone())
+        .await
+        .unwrap();
+    let id = "0000000000000000";
+    let (a, b) = tokio::join!(pool.replace_failed(id), pool.replace_failed(id));
+    assert!(a.is_err() && b.is_err());
+    assert_eq!(upstream.requests().len(), 1);
+    assert!(pool.get_by_id(id).await.is_ok());
+    upstream.shutdown();
+}
+
+#[tokio::test]
+async fn cancelling_registration_does_not_start_a_second_immediate_attempt() {
+    use std::time::Duration;
+    let upstream = MockUpstream::start_with_delay(
+        |_| MockReply::status(503),
+        |_| Some(Duration::from_secs(10)),
+    )
+    .await;
+    let dir = TempDir::new("cancel-backoff");
+    let pool = DevicePool::with_mock_origin(dir.join("pool.json"), upstream.origin.clone())
+        .await
+        .unwrap();
+    let task = tokio::spawn({
+        let pool = pool.clone();
+        async move { pool.get().await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while upstream.requests().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(pool.get().await.unwrap_err().contains("retry_after="));
+    assert_eq!(upstream.requests().len(), 1);
+    upstream.shutdown();
+}

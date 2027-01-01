@@ -230,16 +230,8 @@ pub async fn dispatch(server: &Server, req: &Request) -> Response {
     }
 
     if path == "/health" {
-        // Preserve the exact two-field shape for existing local/VPS probes.
-        if req.query != "device_pool=1" {
-            let devices = ctx.pool.ready_count().await;
-            return Response::json(200, &json!({ "status": "ok", "devices": devices }));
-        }
-        let pool = ctx.pool.status().await;
-        return Response::json(
-            200,
-            &json!({ "status": "ok", "devices": pool["ready"], "device_pool": pool }),
-        );
+        let devices = ctx.pool.ready_count().await;
+        return Response::json(200, &json!({ "status": "ok", "devices": devices }));
     }
 
     // static file server for the runtime cache directory (manga images,

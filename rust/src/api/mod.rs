@@ -366,7 +366,18 @@ pub async fn request(
         None
     };
     let outcome = race_dispatch(&token, deadline, async {
-        let response = crate::dispatch::dispatch(&server, &req).await;
+        // Detailed diagnostics are for the in-process client only. A query
+        // parameter must not expose them to HTTP, LAN or remote VPS callers.
+        let response =
+            if req.method == "GET" && req.path == "/health" && req.query == "device_pool=1" {
+                let pool = server.ctx.pool.status().await;
+                Response::json(
+                    200,
+                    &serde_json::json!({"status":"ok","devices":pool["ready"],"device_pool":pool}),
+                )
+            } else {
+                crate::dispatch::dispatch(&server, &req).await
+            };
         let status = response.status;
         let content_type = response.content_type.clone();
         let body = response.into_bytes().await?;

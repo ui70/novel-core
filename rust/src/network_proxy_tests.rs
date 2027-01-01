@@ -479,6 +479,10 @@ fn unified_network_policy() {
         "registration network failure must remain diagnosable: {error}"
     );
     assert!(
+        !error.contains(&origin.url) && !error.contains('?'),
+        "registration errors must not include the original URL or device query"
+    );
+    assert!(
         run(crate::upstream::http::account_transport().unwrap().request(
             "GET",
             &origin.url,

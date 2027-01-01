@@ -165,12 +165,31 @@ pub fn set_server_proxy(proxy: Option<reqwest::Proxy>) -> Result<(), String> {
 pub struct HttpTransport {
     client: ClientCache<reqwest::Client>,
     no_redirects: bool,
+    registration: bool,
     timeout: Duration,
 }
 
 impl HttpTransport {
     pub fn new(timeout_secs: u64) -> Result<Self, String> {
         Self::build(timeout_secs, false)
+    }
+
+    /// Scope error redaction to the whole registration flow, including the
+    /// follow-up key request and any configured mock origin. Both stages put
+    /// private device metadata in the URL; reqwest errors may print that URL.
+    pub(crate) fn for_registration(timeout_secs: u64) -> Result<Self, String> {
+        Ok(Self {
+            registration: true,
+            ..Self::new(timeout_secs)?
+        })
+    }
+
+    fn network_failure(&self, error: reqwest::Error) -> TransportError {
+        if self.registration {
+            TransportError::Network(registration_error_class(&error).to_owned())
+        } else {
+            TransportError::Network(error.to_string())
+        }
     }
 
     fn build(timeout_secs: u64, no_redirects: bool) -> Result<Self, String> {
@@ -186,6 +205,7 @@ impl HttpTransport {
         Ok(Self {
             client: ClientCache::seeded(policy, client),
             no_redirects,
+            registration: false,
             timeout: Duration::from_secs(timeout_secs),
         })
     }
@@ -326,7 +346,7 @@ impl HttpTransport {
                 let mut metrics = HttpTraceMetrics::new(send_error_class(&e), request_body_len);
                 metrics.head = started.map(|s| s.elapsed());
                 log_http_trace(&trace, metrics);
-                return Err(network_failure(url, e));
+                return Err(self.network_failure(e));
             }
         };
         let head = started.map(|s| s.elapsed());
@@ -373,7 +393,7 @@ impl HttpTransport {
                     metrics.raw_bytes = Some(raw.len());
                     metrics.raw_chunks = Some(raw_chunks);
                     log_http_trace(&trace, metrics);
-                    return Err(network_failure(url, e));
+                    return Err(self.network_failure(e));
                 }
             };
             if let Some(limit) = body_limit {
@@ -601,26 +621,18 @@ fn log_http_trace(
     );
 }
 
-/// Connection-failure category only; the message may carry a URL and is never
-/// logged here.
-// Registration diagnostics cross the native bridge. Expose a fixed
-// vocabulary only, never the request URL, credentials or OS error text.
-fn network_failure(url: &str, error: reqwest::Error) -> TransportError {
-    if !url.starts_with("https://log.snssdk.com/service/2/device_register/") {
-        return TransportError::Network(error.to_string());
+// Only this fixed vocabulary crosses the registration error boundary.
+fn registration_error_class(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        return "timeout";
     }
-    let mut source = std::error::Error::source(&error);
-    let mut code = if error.is_timeout() {
-        "timeout"
-    } else if error.is_connect() {
+    let mut source = std::error::Error::source(error);
+    let mut code = if error.is_connect() {
         "connect"
     } else {
         "transport"
     };
     while let Some(cause) = source {
-        if error.is_timeout() {
-            break;
-        }
         let text = cause.to_string().to_ascii_lowercase();
         if text.contains("dns")
             || text.contains("name resolution")
@@ -638,9 +650,11 @@ fn network_failure(url: &str, error: reqwest::Error) -> TransportError {
         }
         source = cause.source();
     }
-    TransportError::Network(code.to_owned())
+    code
 }
 
+/// Connection-failure category only; the message may carry a URL and is never
+/// logged here.
 fn send_error_class(error: &reqwest::Error) -> &'static str {
     if error.is_timeout() {
         "send_timeout"
@@ -772,6 +786,26 @@ mod body_cap_tests {
             .build()
             .expect("runtime")
             .block_on(f)
+    }
+
+    #[test]
+    fn registration_timeouts_never_report_identity_urls() {
+        run(async {
+            let http = HttpTransport::for_registration(2).unwrap();
+            // Keep a local listening socket open without replying. This
+            // exercises reqwest send errors with a real URL and no upstream.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            for path in ["service/2/device_register/", "reading/crypt/registerkey"] {
+                let url = format!(
+                    "http://{}/{path}?device_id=private-device&iid=private-install",
+                    listener.local_addr().unwrap(),
+                );
+                let result = http
+                    .request("POST", &url, &[], None, Some(Duration::from_millis(100)))
+                    .await;
+                assert!(matches!(result, Err(TransportError::Network(code)) if code == "timeout"));
+            }
+        });
     }
 
     #[test]
