@@ -38,7 +38,11 @@ pub fn parse_item_ids(raw: &str) -> Vec<String> {
         .collect()
 }
 
-pub async fn get_chapters(ctx: &Ctx, book_id: &str, item_ids: &[String]) -> ApiResult<Value> {
+pub(super) async fn request_chapters(
+    ctx: &Ctx,
+    book_id: &str,
+    item_ids: &[String],
+) -> ApiResult<(Vec<u8>, Arc<CM>)> {
     let cm = Arc::new(
         CM::new_off_thread()
             .await
@@ -64,6 +68,11 @@ pub async fn get_chapters(ctx: &Ctx, book_id: &str, item_ids: &[String]) -> ApiR
         })
         .await?;
 
+    Ok((raw, cm))
+}
+
+pub async fn get_chapters(ctx: &Ctx, book_id: &str, item_ids: &[String]) -> ApiResult<Value> {
+    let (raw, cm) = request_chapters(ctx, book_id, item_ids).await?;
     let mut root: Value = crate::endpoints::util::raw_json(&raw)?;
     drop(raw);
     // Inspect before mutating so the pass-through cases return the parsed root
@@ -92,7 +101,7 @@ pub async fn get_chapters(ctx: &Ctx, book_id: &str, item_ids: &[String]) -> ApiR
         .map(std::mem::take)
         .expect("item_infos exists, checked above");
 
-    let processor = FullContentProcessor::new();
+    let processor = ContentFormat::Novel(FullContentProcessor::new());
     let zwsm = ctx.cfg.zwsm.clone();
 
     match item_infos {
@@ -151,12 +160,32 @@ pub async fn get_chapters(ctx: &Ctx, book_id: &str, item_ids: &[String]) -> ApiR
     Ok(root)
 }
 
-async fn decrypt_full_item_content(
+#[derive(Clone, Copy)]
+pub(super) enum ContentFormat {
+    Novel(FullContentProcessor),
+    Manga,
+}
+
+impl ContentFormat {
+    fn render(self, plain: &[u8], suffix: &str) -> String {
+        let content = String::from_utf8_lossy(plain);
+        match self {
+            Self::Manga => content.into_owned(),
+            Self::Novel(processor) => {
+                let mut text = processor.process(&content);
+                text.push_str(suffix);
+                text
+            }
+        }
+    }
+}
+
+pub(super) async fn decrypt_full_item_content(
     label: &str,
     item_obj: &mut Map<String, Value>,
     cm: &Arc<CM>,
     zwsm: &str,
-    processor: &FullContentProcessor,
+    processor: &ContentFormat,
 ) {
     let key = item_obj
         .get("key")
@@ -177,9 +206,7 @@ async fn decrypt_full_item_content(
     let processed = cm
         .process_off_thread(move |cm| {
             let plain = cm.decrypt(&key, &content)?;
-            let mut text = processor.process(&String::from_utf8_lossy(&plain));
-            text.push_str(&zwsm);
-            Ok(text)
+            Ok(processor.render(&plain, &zwsm))
         })
         .await;
     match processed {
@@ -234,6 +261,20 @@ pub fn register(s: &mut Server) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn manga_preserves_markup_entities_and_json_without_novel_suffix() {
+        for raw in [
+            r#"<p><img src="/src/a?foo=1&amp;x=2"></p>"#,
+            r#"{"materials":{},"url":"a&amp;x"}"#,
+        ] {
+            assert_eq!(ContentFormat::Manga.render(raw.as_bytes(), "suffix"), raw);
+        }
+        assert_eq!(
+            ContentFormat::Novel(FullContentProcessor::new()).render(b"<p>body</p>", "suffix"),
+            "bodysuffix"
+        );
+    }
+
     /// A failed decrypt must not leave the upstream base64 in place: `content.rs`
     /// only checks that `content` is non-empty, so it used to be served as the
     /// chapter text. Dropping the field lets the caller's fallback take over.
@@ -250,7 +291,7 @@ mod tests {
             &mut item,
             &cm,
             "",
-            &FullContentProcessor::new(),
+            &ContentFormat::Novel(FullContentProcessor::new()),
         )
         .await;
 

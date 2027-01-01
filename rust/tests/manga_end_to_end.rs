@@ -584,3 +584,184 @@ async fn rejected_chapter_never_falls_back_or_exposes_the_response_body() {
     assert!(!body.contains("private upstream detail"));
     assert_eq!(mock.requests().len(), 1);
 }
+
+/// A business refusal is not a device failure. Even on success the only
+/// permitted follow-up is one full request for this exact book and chapter.
+async fn chapter_exchange(
+    query: &str,
+    primary: MockReply,
+    fallback: Option<MockReply>,
+) -> (u16, String) {
+    let dir = TempDir::new("manga-exchange");
+    let expect_full = fallback.is_some();
+    let mock = MockUpstream::start(move |req| {
+        if req.path.contains("/novelfm/playerapi/full/mget") {
+            return fallback.clone().unwrap_or_else(|| MockReply::status(404));
+        }
+        primary.clone()
+    })
+    .await;
+    let server = build_server(&dir, Some(mock.origin.clone()), &[], &[], &pool_json(5)).await;
+    let result = body_string(&server, &request("/api/v1/manga/2", query)).await;
+    let calls = mock.requests();
+    assert_eq!(
+        calls.len(),
+        if expect_full { 2 } else { 1 },
+        "unexpected retries or fallback: {:?}",
+        calls.iter().map(|r| r.path.as_str()).collect::<Vec<_>>()
+    );
+    assert!(calls[0].path.contains("/reading/reader/"));
+    if expect_full {
+        assert!(calls[1].path.contains("/novelfm/playerapi/full/mget"));
+        let payload: serde_json::Value = serde_json::from_slice(&calls[1].body).unwrap();
+        assert_eq!(payload["book_id"], "23");
+        assert_eq!(payload["item_ids"], serde_json::json!(["2"]));
+    }
+    assert_eq!(server.ctx.pool.ready_count().await, 5);
+    result
+}
+
+const PAGE: &str = r#"<img src="https://example.org/private-page">"#;
+
+#[tokio::test]
+async fn empty_200_is_distinct_from_bad_json_and_can_recover_once() {
+    for bytes in [b"".as_slice(), b" \t\r\n", b"\xef\xbb\xbf\r\n"] {
+        let empty = MockReply {
+            body: bytes.to_vec(),
+            ..MockReply::status(200)
+        };
+        for (query, primary, fallback) in [
+            ("", empty.clone(), None),
+            ("book_id=23", MockReply::status(404), Some(empty.clone())),
+        ] {
+            let (status, body) = chapter_exchange(query, primary, fallback).await;
+            assert_eq!(status, 500, "{body}");
+            assert!(body.contains("manga chapter: empty response"), "{body}");
+        }
+        let fallback = MockReply::json(serde_json::json!({"data":{"item_infos":[
+            {"item_id":"1","code":110},
+            {"item_id":2,"code":"0","content":PAGE}
+        ]}}));
+        let (status, body) = chapter_exchange("book_id=23", empty, Some(fallback)).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("private-page"), "{body}");
+    }
+    let malformed = MockReply {
+        body: b"{not json".to_vec(),
+        ..MockReply::status(200)
+    };
+    for (query, primary, fallback) in [
+        ("", malformed.clone(), None),
+        ("book_id=23", MockReply::status(200), Some(malformed)),
+    ] {
+        let (status, body) = chapter_exchange(query, primary, fallback).await;
+        assert_eq!(status, 500);
+        assert!(body.contains("manga chapter: invalid response"), "{body}");
+    }
+}
+
+fn assert_chapter_refusal((status, body): (u16, String)) {
+    assert_eq!(status, 500, "{body}");
+    assert!(
+        body.contains("manga chapter: upstream rejected request (code=110)"),
+        "{body}"
+    );
+    assert!(!body.contains("private"), "{body}");
+}
+
+#[tokio::test]
+async fn chapter_refusal_beats_usable_content_and_never_retries() {
+    use serde_json::json;
+    let encoded = encrypt_upstream(PAGE.as_bytes(), &"0".repeat(32));
+    for (query, reply) in [
+        (
+            "book_id=23",
+            json!({"code":110,"message":"private","data":{"content":encoded}}),
+        ),
+        (
+            "book_id=23",
+            json!({"code":0,"data":{"code":"110","content":encoded}}),
+        ),
+        (
+            "book_id=23",
+            json!({"code":0,"BaseResp":{"StatusCode":"110"},"data":{"content":encoded}}),
+        ),
+        (
+            "book_id=23&api_type=batch",
+            json!({"data":{"2":{"code":110,"content":encoded}}}),
+        ),
+    ] {
+        assert_chapter_refusal(chapter_exchange(query, MockReply::json(reply), None).await);
+    }
+}
+
+#[tokio::test]
+async fn full_chapter_refusal_beats_usable_content_and_never_retries() {
+    use serde_json::json;
+    for reply in [
+        json!({"code":"110","message":"private","data":{"item_infos":{"2":{"content":PAGE}}}}),
+        json!({"data":{"code":110,"item_infos":{"2":{"content":PAGE}}}}),
+        json!({"data":{"item_infos":{"2":{"code":"110","content":PAGE}}}}),
+        json!({"data":{"item_infos":[{"item_id":"2","code":110,"content":PAGE}]}}),
+        json!({"data":{"item_infos":[{"itemId":2,"base_resp":{"status_code":110},"content":PAGE}]}}),
+    ] {
+        assert_chapter_refusal(
+            chapter_exchange(
+                "book_id=23",
+                MockReply::status(200),
+                Some(MockReply::json(reply)),
+            )
+            .await,
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_chapter_id_conflicts_never_publish_the_wrong_page() {
+    use serde_json::json;
+    let encoded = encrypt_upstream(PAGE.as_bytes(), &"0".repeat(32));
+    let wrong = MockReply::json(json!({"data":{"item_id":"1","content":encoded}}));
+    let (status, body) = chapter_exchange("", wrong, None).await;
+    assert_eq!(status, 500, "{body}");
+    assert!(!body.contains("private-page"));
+    for infos in [
+        json!({"2":{"item_id":1,"content":PAGE}}),
+        json!([{"item_id":"1","content":PAGE}]),
+        json!([{"itemId":2,"item_id":"1","content":PAGE}]),
+        json!([{"itemId":2,"content":PAGE},{"item_id":"2","content":PAGE}]),
+    ] {
+        let fallback = MockReply::json(json!({"data":{"item_infos":infos}}));
+        let (status, body) =
+            chapter_exchange("book_id=23", MockReply::status(200), Some(fallback)).await;
+        assert_eq!(status, 500, "{body}");
+        assert!(!body.contains("private-page"));
+    }
+}
+
+#[tokio::test]
+async fn keyed_single_chapter_accepts_bom_and_ignores_other_items() {
+    let encoded = encrypt_upstream(PAGE.as_bytes(), &"0".repeat(32));
+    let mut primary = MockReply::json(serde_json::json!({
+        "code":"200", "data":{"1":{"code":110},"2":{"itemId":2,"content":encoded}}
+    }));
+    primary.body.splice(..0, [0xef, 0xbb, 0xbf]);
+    let (status, body) = chapter_exchange("book_id=23", primary, None).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("private-page"));
+}
+
+#[tokio::test]
+async fn chapter_identity_inside_picture_payload_must_match_the_request() {
+    for item_id in [1, 2] {
+        let content = serde_json::json!({
+            "itemId": item_id,
+            "materials":{"img_0":{"data":{"web_uri":"novel-pic/private-page"},"type":"img"}}
+        });
+        let encoded = encrypt_upstream(content.to_string().as_bytes(), &"0".repeat(32));
+        let primary =
+            MockReply::json(serde_json::json!({"data":{"item_id":"2","content":encoded}}));
+        let (status, body) = chapter_exchange("", primary, None).await;
+        assert_eq!(status, if item_id == 2 { 200 } else { 500 }, "{body}");
+        assert_eq!(body.contains("private-page"), item_id == 2, "{body}");
+    }
+}

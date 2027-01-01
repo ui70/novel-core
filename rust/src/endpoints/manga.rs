@@ -22,41 +22,14 @@ use sha2::{Digest, Sha256};
 use crate::endpoints::base::{
     dragon_read_headers, Upstream, UpstreamMode, UpstreamRequestSpec, UA_WINDOWS_BROWSER,
 };
-use crate::endpoints::content::{build_content_url, full_item_content};
+use crate::endpoints::content::build_content_url;
 use crate::endpoints::full;
 use crate::endpoints::util::{default_val, user_agent_headers};
 use crate::endpoints::{Ctx, Params, Server};
 use crate::error::{ApiError, ApiResult};
 
 mod download;
-
-/// Read only the requested chapter. Some full responses use an array
-/// instead of an item-id map. Never pick the first chapter by position.
-fn full_chapter(full: &Value, item_id: &str) -> Option<String> {
-    let (content, _, ok) = full_item_content(full, item_id);
-    if ok {
-        return Some(content);
-    }
-    let items = full.get("data")?.get("item_infos")?.as_array()?;
-    let item = items.iter().find(|item| match item.get("item_id") {
-        Some(Value::String(id)) => id == item_id,
-        Some(Value::Number(id)) => id.to_string() == item_id,
-        _ => false,
-    })?;
-    item.get("content")?
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-}
-
-fn business_error(root: &Value) -> bool {
-    root.get("success") == Some(&Value::Bool(false))
-        || root.get("code").is_some_and(|c| match c {
-            Value::Number(n) => !matches!(n.as_i64(), Some(0 | 200)),
-            Value::String(s) => !matches!(s.as_str(), "0" | "200" | ""),
-            _ => false,
-        })
-}
+mod response;
 
 /// mangaMaterialPayload.
 #[derive(Debug, Default, Deserialize)]
@@ -211,16 +184,16 @@ struct MangaPicInfo {
 
 /// Parse JSON before unescaping to preserve literal query parameters in
 /// signed URLs. Escaped chapter markup needs exactly one decoding pass.
-fn picture_payload(content: &str) -> Option<MangaPayload> {
-    fn parse(s: &str) -> Option<MangaPayload> {
+fn chapter_payload(content: &str) -> Option<Value> {
+    fn parse(s: &str) -> Option<Value> {
         serde_json::from_str(s.get(s.find('{')?..=s.rfind('}')?)?).ok()
     }
     parse(content).or_else(|| parse(&html_unescape(content)))
 }
 
-async fn parse_and_download(ctx: &Ctx, content: &str, show_html: bool) -> Option<Value> {
-    let payload = picture_payload(content)?;
-    let pic_infos = payload.pic_infos.unwrap_or_default();
+async fn parse_and_download(ctx: &Ctx, payload: Value, show_html: bool) -> Option<Value> {
+    let payload: MangaPayload = serde_json::from_value(payload).ok()?;
+    let pic_infos = payload.pic_infos?;
     if payload.encrypt_key.is_empty() || pic_infos.is_empty() {
         return None;
     }
@@ -858,25 +831,35 @@ static NAMED_ENTITIES: Lazy<HashMap<String, String>> = Lazy::new(|| {
     map
 });
 
-async fn chapter_images(ctx: &Ctx, content: &str, show_html: bool) -> Option<Value> {
-    if content.contains("picInfos") {
-        if let Some(images) = parse_and_download(ctx, content, show_html).await {
-            return Some(images);
+async fn chapter_images(
+    ctx: &Ctx,
+    content: &str,
+    item_id: &str,
+    show_html: bool,
+) -> ApiResult<Option<Value>> {
+    // The only explicit itemId may be inside the chapter itself. Validate
+    // it before issuing any image requests or writing to the image cache.
+    if let Some(payload) = chapter_payload(content) {
+        response::check_item(&payload, item_id)?;
+        if payload.get("picInfos").is_some() {
+            if let Some(images) = parse_and_download(ctx, payload, show_html).await {
+                return Ok(Some(images));
+            }
         }
     }
     let images = extract_manga_material_image_urls(content);
     if !images.is_empty() {
-        return Some(if show_html {
+        return Ok(Some(if show_html {
             json!({"content": manga_image_html(&images)})
         } else {
             json!({"images": images})
-        });
+        }));
     }
     // Preserve legacy HTML chapters but never expose a failed picture payload.
     if !content.contains("picInfos") && content.to_ascii_lowercase().contains("<img") {
-        return Some(json!({"content": content}));
+        return Ok(Some(json!({"content": content})));
     }
-    None
+    Ok(None)
 }
 
 async fn fallback_from_full_chapter(
@@ -889,15 +872,21 @@ async fn fallback_from_full_chapter(
     if book_id.is_empty() {
         return Err(failure);
     }
-    let full = full::get_chapters(ctx, book_id, &[item_id.to_string()]).await?;
-    if business_error(&full) {
-        return Err(ApiError::internal(
-            "manga chapter: upstream rejected request",
-        ));
-    }
-    let content = full_chapter(&full, item_id).ok_or(failure)?;
-    chapter_images(ctx, &content, show_html)
-        .await
+    let (raw, cm) = full::request_chapters(ctx, book_id, &[item_id.to_string()]).await?;
+    let mut item = response::fallback(response::parse(&raw)?, item_id)?.ok_or(failure)?;
+    drop(raw);
+    let fields = item
+        .as_object_mut()
+        .ok_or_else(|| ApiError::internal("manga chapter: invalid response"))?;
+    // Preserve HTML and JSON for the image parser. Novel text formatting
+    // strips img tags and appends text which would invalidate JSON.
+    full::decrypt_full_item_content(item_id, fields, &cm, "", &full::ContentFormat::Manga).await;
+    let content = item["content"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| ApiError::internal("manga chapter: missing content"))?;
+    chapter_images(ctx, content, item_id, show_html)
+        .await?
         .ok_or_else(|| ApiError::internal("manga images: no usable pages"))
 }
 
@@ -927,33 +916,21 @@ fn handle<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value
             }
             Err(err) => return Err(err),
         };
-        let Ok(root) = serde_json::from_slice::<Value>(&raw) else {
-            return fallback_from_full_chapter(
-                ctx,
-                &item_id,
-                &book_id,
-                show_html,
-                ApiError::internal("manga chapter: invalid response"),
-            )
-            .await;
+        let root = match response::parse(&raw) {
+            Ok(root) => root,
+            Err(err) => {
+                drop(raw);
+                return fallback_from_full_chapter(ctx, &item_id, &book_id, show_html, err).await;
+            }
         };
         drop(raw);
-        if business_error(&root) {
-            return Err(ApiError::internal(
-                "manga chapter: upstream rejected request",
-            ));
-        }
+        let item = response::primary(&root, &item_id)?;
         let data = &root["data"];
-        let item = if api_type == "batch" && data.get(&item_id).is_some() {
-            &data[&item_id]
-        } else {
-            data
-        };
         let mut failure = "manga chapter: missing content";
         if let Some(encoded) = item["content"].as_str().filter(|s| !s.is_empty()) {
             if let Ok(plain) = crate::crypto::decrypt_upstream(encoded, &dev.secret_key) {
                 let content = String::from_utf8_lossy(&plain);
-                if let Some(images) = chapter_images(ctx, &content, show_html).await {
+                if let Some(images) = chapter_images(ctx, &content, &item_id, show_html).await? {
                     return Ok(images);
                 }
                 failure = "manga images: no usable pages";
