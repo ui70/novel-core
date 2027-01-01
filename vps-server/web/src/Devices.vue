@@ -192,7 +192,7 @@ async function diagnose() {
 .identity { display:grid; gap:2px; min-width:0 }
 .identity b { overflow-wrap:anywhere }
 .identity code { color:var(--muted) }
-.capacity { background:var(--bg); border-radius:10px; padding:10px 12px; margin-bottom:9px }
+.capacity { background:var(--surface); border-radius:10px; padding:12px; margin-bottom:8px }
 .capacity progress { display:block; flex:1 1 50px; min-width:0; margin:0 }
 dl { margin-top:8px; font-size:max(13px,.91rem) }
 dl div { min-height:38px; padding:7px 0 }

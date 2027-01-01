@@ -225,13 +225,13 @@ const state = (d:Day) => d.down_secs ? 3 : d.maintenance_secs ? 2 : d.up_secs ? 
 <style scoped>
 .monitor-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--gap) }
 .lead { grid-template-columns:minmax(0,1.8fr) minmax(265px,1fr) }
-.totals,.readout,.legend,.upstream div,.quantile > div:first-child { display:flex; align-items:center; flex-wrap:wrap; gap:7px 16px }
+.totals,.readout,.legend,.upstream div,.quantile > div:first-child { display:flex; align-items:center; flex-wrap:wrap; gap:8px 16px }
 .totals { gap:12px 8% }
-strong { display:block; font-size:clamp(19px,2vw,26px); font-weight:650; letter-spacing:-.4px }
+strong { display:block; font-size:clamp(20px,2.3vw,32px); font-weight:600; letter-spacing:-.4px }
 i { display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--tone,var(--accent)); margin-right:6px }
 .errors,.state3 { --tone:var(--red) }
 .egress,.state1 { --tone:var(--green) }
-.plot { position:relative; margin:22px 18px 38px; height:180px; touch-action:pan-y; cursor:crosshair }
+.plot { position:relative; margin:24px 20px 40px; height:180px; touch-action:pan-y; cursor:crosshair }
 svg { width:100%; height:100%; overflow:visible }
 polyline,path { fill:none; stroke-width:1; vector-effect:non-scaling-stroke; stroke-linejoin:round }
 polyline { stroke-width:2 }
@@ -239,13 +239,13 @@ polyline { stroke-width:2 }
 .marker { border:2px solid var(--panel); border-radius:50%; background:var(--tone,var(--accent)); width:10px; height:10px }
 .quiet { left:50%; top:30%; background:var(--panel); padding:6px }
 .tick { top:calc(100% + 16px) }
-.readout { background:var(--bg); padding:9px 12px; font-size:13px; border-radius:8px; margin-bottom:10px }
+.readout { background:var(--surface); padding:8px 12px; font-size:13px; border-radius:8px; margin-bottom:12px }
 .quantile { margin:20px 0 }
 .quantile > div:first-child,.upstream div { justify-content:space-between }
-.track,.track > * { display:block; height:7px; border-radius:8px; background:var(--line) }
-.track { margin-top:7px }
+.track,.track > * { display:block; height:6px; border-radius:8px; background:var(--line) }
+.track { margin-top:8px }
 .track > * { background:var(--accent) }
-.rank,.upstream { border-top:1px solid var(--line); padding:13px 0; font-size:13px }
+.rank,.upstream { border-top:1px solid var(--line); padding:12px 0; font-size:13px }
 .rank:first-of-type,.upstream:first-of-type { margin-top:12px }
 .rank { width:100%; gap:12px }
 .rank span:first-of-type { flex:1; min-width:0; text-align:left }
@@ -256,9 +256,9 @@ polyline { stroke-width:2 }
 .calendar { display:grid; grid-template-columns:repeat(7,minmax(0,1fr)); text-align:center; gap:6px }
 .state0 { --tone:var(--muted) }
 .state2 { --tone:var(--amber) }
-.calendar button { border-radius:7px; min-height:39px; color:var(--tone); background:color-mix(in srgb,var(--tone) 12%,var(--panel)); font-weight:600 }
+.calendar button { border-radius:6px; min-height:40px; color:var(--tone); background:color-mix(in srgb,var(--tone) 12%,var(--panel)); font-weight:600 }
 .calendar button[aria-pressed="true"] { box-shadow:inset 0 0 0 2px var(--tone) }
-.legend { margin-top:15px }
+.legend { margin-top:16px }
 @media(max-width:990px) {
   .monitor-grid { grid-template-columns:minmax(0,1fr) }
 }

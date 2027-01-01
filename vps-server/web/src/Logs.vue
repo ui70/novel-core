@@ -185,7 +185,7 @@ function exportLogs() {
 <style scoped>
 .controls,.filters,article { display:flex; align-items:center; flex-wrap:wrap; gap:10px }
 .filters { margin-bottom:16px }
-.groups { background:var(--bg); border-radius:10px; padding:12px; margin-bottom:14px }
+.groups { background:var(--surface); border-radius:10px; padding:12px; margin-bottom:12px }
 summary { cursor:pointer; color:var(--accent) }
 .groups article { padding:10px 0 0; margin-top:10px }
 .search { flex:1 1 260px }

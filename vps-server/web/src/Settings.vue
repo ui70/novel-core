@@ -182,22 +182,23 @@ async function save() {
 
 <style scoped>
 .settings { display:grid; gap:var(--gap) }
-.pressure { display:flex; align-items:center; gap:9px; cursor:pointer }
+.pressure { display:flex; align-items:center; gap:8px; cursor:pointer }
 .pressure input { width:17px; height:17px; margin:0; accent-color:var(--accent) }
 .pressure input:focus-visible { outline:2px solid var(--accent); outline-offset:2px }
 footer .link { margin-right:auto }
 @media(max-width:740px) {
   .settings .fields { display:block }
+  .fields .search:focus-within,.fields select:focus-visible { background:var(--panel) }
   .fields label { display:grid; grid-template-columns:minmax(0,1fr) minmax(116px,45%); gap:12px; align-items:center;
-    padding-block:7px; border-top:1px solid var(--line); font-size:.96rem }
+    padding-block:8px; border-top:1px solid var(--line); font-size:.96rem }
   .fields label:first-child { border:none }
-  .fields .search,.fields select { background:var(--bg); border-color:transparent; padding-inline:9px; gap:4px }
+  .fields .search,.fields select { background:var(--surface); border-color:transparent; padding-inline:8px; gap:4px }
   .fields input,.fields select { text-align:right }
   .fields input[type=time] { min-width:0; text-align:center }
   .settings footer { gap:8px }
   .pending { position:fixed; z-index:4; bottom:calc(64px + env(safe-area-inset-bottom));
     left:env(safe-area-inset-left); right:env(safe-area-inset-right); margin:0; background:var(--panel);
-    padding:9px var(--edge); box-shadow:0 -6px 18px #121b3c0a; border-top:1px solid var(--line) }
+    padding:8px var(--edge); border-top:1px solid var(--line) }
   .pending .link { margin-right:auto; min-height:41px }
   .settings:has(.pending) { padding-bottom:68px }
   .settings:has(.pending) :is(input,select,button) { scroll-margin-bottom:95px }

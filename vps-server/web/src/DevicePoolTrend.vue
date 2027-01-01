@@ -93,13 +93,13 @@ function locate(event:PointerEvent) {
 .metrics button[aria-pressed="true"] { color:var(--accent); background:var(--tint); font-weight:600 }
 .compact { display:none }
 @media(max-width:520px) {
-  .metrics { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:2px; background:var(--bg); padding:3px; border-radius:12px }
+  .metrics { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:2px; background:var(--surface); padding:3px; border-radius:12px }
   .metrics button { padding:4px 0; min-width:0; min-height:40px }
   .metrics span:first-child { display:none }
   .compact { display:inline }
 }
 .readout, .axis { justify-content:space-between }
-.readout { background:var(--bg); padding:8px 12px; border-radius:10px }
+.readout { background:var(--surface); padding:8px 12px; border-radius:10px }
 .readout b { color:var(--accent); margin-left:5px }
 .plot { position:relative; height:148px; margin:26px 8px 40px 54px; touch-action:pan-y; cursor:crosshair }
 .plot svg { position:absolute; width:100%; height:100%; overflow:visible }

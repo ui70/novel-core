@@ -137,7 +137,7 @@ async function checkForUpdates() {
 <style scoped>
 .operation-group { display:contents }
 .checks { list-style:none; padding:0; margin:14px 0 0; display:grid; grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr)); gap:12px }
-.checks li, .notes { border:1px solid var(--line); border-radius:10px; padding:14px; background:var(--bg) }
+.checks li, .notes { border:1px solid var(--line); border-radius:10px; padding:12px; background:var(--surface) }
 .checks li div { display:flex; justify-content:space-between; align-items:center; gap:8px }
 .checks p { margin:8px 0 0; font-size:13px }
 .failed { color:var(--red) }

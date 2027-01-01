@@ -66,6 +66,7 @@ button svg, a svg, dt svg, .server svg { width:18px; height:18px; flex-shrink:0;
 .secondary:not(:disabled):hover { background:var(--surface) }
 select, .search { min-height:38px; border:1px solid var(--line); background:var(--panel) }
 .search input:focus-visible { outline:none }
+.search:focus-within { border-color:var(--accent) }
 select { cursor:pointer; padding-right:6px }
 .search { display:flex; align-items:center; gap:8px; color:var(--muted); min-width:0 }
 input { border:none; outline:none; background:transparent; padding:0; color:var(--ink); min-width:0; width:100% }
@@ -112,6 +113,8 @@ main { margin-left:var(--sidebar) }
 .fields { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(225px,100%),1fr)); gap:16px }
 .fields label { display:grid; gap:6px; min-width:0 }
 .fields select { width:100% }
+.fields .search small { white-space:nowrap }
+.fields .search input { font-weight:400 }
 form .search { margin:0 }
 dialog .alert, dialog .success { margin-block:12px }
 footer { flex-wrap:wrap }
@@ -223,7 +226,7 @@ dialog code { display:block; background:var(--surface); padding:12px; border-rad
   .login .brand { margin-bottom:24px; font-size:21px }
   .login h1 { margin-bottom:22px }
   .login .search,.login .primary { height:49px; border-radius:13px }
-  .login .search { background:var(--bg) }
+  .login .search { background:var(--surface) }
   .login .primary { font-size:16px }
 }
 @media (max-width:740px) {

@@ -119,7 +119,7 @@ h2 .badge { vertical-align:middle; margin-left:5px }
   dl div { align-items:flex-start; justify-content:start; flex-direction:column; gap:3px; border:none; padding:0 }
   dt { font-size:.91rem }
   dd { text-align:left; font-weight:650 }
-  .admission dl div { background:var(--bg); padding:13px; border-radius:13px }
+  .admission dl div { background:var(--surface); padding:12px; border-radius:10px }
   .admission dd { font-size:1.42rem; line-height:1.3 }
   dd span { color:var(--muted); font-size:.91rem; font-weight:450 }
   meter { appearance:none; border:none; width:100%; height:5px; border-radius:6px; overflow:hidden; background:var(--line); margin:6px 0 1px }

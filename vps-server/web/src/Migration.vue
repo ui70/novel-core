@@ -108,5 +108,5 @@ select { width:100%; margin-bottom:6px }
 .search { min-height:42px }
 input[type=file] { font-size:13px; margin-bottom:6px }
 input[type=file]:focus-visible { outline:2px solid var(--accent); outline-offset:2px }
-input::file-selector-button { border:1px solid var(--line); background:var(--bg); color:var(--ink); padding:8px 10px; border-radius:8px; cursor:pointer }
+input::file-selector-button { border:1px solid var(--line); background:var(--surface); color:var(--ink); padding:8px 10px; border-radius:8px; cursor:pointer }
 </style>

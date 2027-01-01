@@ -121,7 +121,7 @@ form button { margin-inline-start:auto }
 .timing input { min-width:0 }
 details { margin-top:14px; padding-top:12px; border-top:1px solid var(--line) }
 summary { color:var(--accent); cursor:pointer; padding-block:8px }
-pre { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; line-height:1.9; border-radius:10px; padding:12px; background:var(--bg) }
+pre { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; line-height:1.9; border-radius:10px; padding:12px; background:var(--surface) }
 @media(max-width:560px) {
   form { display:grid; gap:12px }
   form button { width:100% }
