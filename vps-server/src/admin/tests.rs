@@ -27,7 +27,7 @@ async fn completed_request_links_core_transport_to_request_id() {
     let devices: Vec<_> = (1..=5)
         .map(|i| {
             json!({
-                "device_id":format!("{i:016}"),"install_id":format!("{i:019}"),
+                "device_id":format!("1{i:015}"),"install_id":format!("1{i:018}"),
                 "secret_key":format!("{i:032x}"),"platform":"android","status":"active",
                 "created_time":"2026-01-01 00:00:00","last_used":"2026-01-01 00:00:01",
                 "use_count":i,"cdid":format!("local-{i}")

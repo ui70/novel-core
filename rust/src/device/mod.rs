@@ -232,11 +232,14 @@ impl Drop for RegistrationAttempt<'_> {
 
 impl Device {
     fn usable(&self) -> bool {
+        // Old pools may use opaque identifiers. Reject blank and all-zero
+        // registration placeholders without reformatting existing pins.
+        let has_id = |id: &str| id.trim().bytes().any(|b| b != b'0');
         self.status == "active"
             && self.secret_key.len() == 32
             && self.secret_key.bytes().all(|b| b.is_ascii_hexdigit())
-            && !self.device_id.trim().is_empty()
-            && !self.install_id.trim().is_empty()
+            && has_id(&self.device_id)
+            && has_id(&self.install_id)
     }
 }
 

@@ -26,7 +26,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn pool_json(n: usize) -> String {
     let android = (0..n)
         .map(|i| {
-            let device_id = format!("{i:016}");
+            let device_id = format!("1{i:015}");
             Device {
                 device_id: device_id.clone(),
                 install_id: format!("{}", 9_000_000_000_000_000_000u64 + i as u64),
@@ -288,7 +288,7 @@ async fn a_full_pool_hands_out_devices_while_maintenance_is_running() {
         .await
         .expect("get() must not wait for maintenance while a device is available")
         .expect("pick");
-    assert_eq!(device.device_id, "0000000000000000");
+    assert_eq!(device.device_id, "1000000000000000");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -470,7 +470,7 @@ async fn usage_only_picks_are_debounced_until_a_structural_save() {
     for _ in 0..4 {
         pool.get().await.expect("pick");
     }
-    pool.get_by_id("0000000000000000")
+    pool.get_by_id("1000000000000000")
         .await
         .expect("pinned pick");
 
@@ -680,6 +680,28 @@ async fn failed_or_pending_commit_never_publishes_a_new_identity() {
     assert!(pool.persist(Some((candidate, permit))).await.is_err());
     assert_eq!(pool.ready_count().await, 1);
     assert_eq!(DevicePool::new(&path).await.unwrap().ready_count().await, 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn historical_zero_ids_are_repairable_but_never_selected() {
+    let dir = temp_dir("zero-id");
+    let path = dir.join("pool.json");
+    let mut data = serde_json::from_str::<PoolFile>(&pool_json(4)).unwrap();
+    data.android[0].device_id = "0".into();
+    data.android[1].install_id = " 000 ".into();
+    data.android[2].device_id = "0000000000000000".into();
+    data.android[3].device_id = "00001".into();
+    data.android[3].install_id = "legacy-id".into();
+    std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+    let pool = DevicePool::new(&path).await.unwrap();
+    let _maintenance = pool.maintenance_lock.lock().await;
+    assert_eq!(pool.status().await["pending_repair"], 3);
+    assert_eq!(pool.ready_count().await, 1);
+    for bad in &data.android[..3] {
+        assert!(pool.get_by_id(&bad.device_id).await.is_err());
+    }
+    assert_eq!(pool.pick_ready().await.unwrap().device_id, "00001");
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -619,7 +619,7 @@ async fn a_bytevc2_only_answer_tries_other_doors_before_one_identity_rotation() 
             if is_anon(request) {
                 business_rejection()
             } else if (is_model(request) || is_v5(request))
-                && device_of(request) != "0000000000000000"
+                && device_of(request) != common::FIRST_DEVICE_ID
             {
                 MockReply::json(model_codec_body("h265"))
             } else if empty_fallbacks && !is_v5(request) {
@@ -902,7 +902,7 @@ async fn an_empty_codec_replacement_stays_bounded_and_terminal() {
     let upstream = MockUpstream::start(with_identity_setup(|request| {
         if is_anon(request) {
             business_rejection()
-        } else if device_of(request) == "0000000000000000" {
+        } else if device_of(request) == common::FIRST_DEVICE_ID {
             MockReply::json(v5_codec_body("bytevc2"))
         } else {
             MockReply::status(200)

@@ -51,7 +51,7 @@ async fn get_rotates_through_the_least_recently_used_device() {
         let device = pool.get().await.expect("device");
         assert_eq!(
             device.device_id,
-            format!("{expected:016}"),
+            common::fixture_device_id(expected),
             "LRU rotation step {expected}"
         );
     }
@@ -164,7 +164,7 @@ fn empty_key_pool_json(count: usize) -> String {
     let devices: Vec<serde_json::Value> = (0..count)
         .map(|i| {
             serde_json::json!({
-                "device_id": format!("{i:016}"),
+                "device_id": common::fixture_device_id(i),
                 "install_id": format!("{}", 9_000_000_000_000_000_000u64 + i as u64),
                 "secret_key": "",
                 "platform": "android",
@@ -291,7 +291,7 @@ async fn incomplete_oldest_never_masks_a_ready_device_or_a_pin_miss() {
     let pool = DevicePool::with_mock_origin(file, upstream.origin.clone())
         .await
         .unwrap();
-    assert!(pool.get_by_id("0000000000000000").await.is_err());
+    assert!(pool.get_by_id(common::FIRST_DEVICE_ID).await.is_err());
     assert_eq!(pool.get().await.unwrap().device_id, "0000000000000001");
     let status = pool.status().await;
     assert_eq!(status["ready"], 4);
@@ -346,7 +346,7 @@ async fn ambiguous_rotation_shares_backoff_and_keeps_the_original_pin() {
     let pool = DevicePool::with_mock_origin(path, upstream.origin.clone())
         .await
         .unwrap();
-    let id = "0000000000000000";
+    let id = common::FIRST_DEVICE_ID;
     let (a, b) = tokio::join!(pool.replace_failed(id), pool.replace_failed(id));
     assert!(a.is_err() && b.is_err());
     assert_eq!(upstream.requests().len(), 1);

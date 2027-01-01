@@ -129,3 +129,61 @@ pub(super) fn fallback(
     }
     Ok(item)
 }
+
+/// Match only transport errors emitted by the local chapter client. Errors
+/// from device registration and unrelated URLs must not become refusals.
+pub(super) fn http_refusal(message: &str) -> Option<ApiError> {
+    let detail = if let Some(rest) = message.strip_prefix("device request failed after ") {
+        let (count, detail) = rest.split_once(" retries: device failed: ")?;
+        if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        detail
+    } else {
+        message.strip_prefix("device failed: ").unwrap_or(message)
+    };
+    let code = match detail {
+        "HTTP 401" => 401,
+        "HTTP 403" => 403,
+        "HTTP 429" => 429,
+        _ => return None,
+    };
+    Some(ApiError::internal(format!(
+        "manga chapter: upstream rejected request (code={code})"
+    )))
+}
+
+pub(super) fn chapter_error(err: ApiError) -> ApiError {
+    http_refusal(err.message()).unwrap_or(err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_only_explicit_chapter_http_refusals() {
+        for (message, code) in [
+            ("HTTP 429", 429),
+            ("device failed: HTTP 401", 401),
+            (
+                "device request failed after 3 retries: device failed: HTTP 403",
+                403,
+            ),
+        ] {
+            let error = chapter_error(ApiError::internal(message));
+            assert_eq!(
+                error.message(),
+                format!("manga chapter: upstream rejected request (code={code})")
+            );
+        }
+        for msg in [
+            "HTTP 404",
+            "HTTP 403 extra",
+            "get device: HTTP 401",
+            "device_register: HTTP 429",
+        ] {
+            assert_eq!(chapter_error(ApiError::internal(msg)).message(), msg);
+        }
+    }
+}

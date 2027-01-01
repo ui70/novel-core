@@ -65,7 +65,10 @@ pub(super) async fn download_pictures(
             // collisions; see .agents/notes/implemented/bug-fix/2026-09-28-manga-image-collisions.md.
             let name = image_file_name(&dec, &format);
             let fp = std::path::Path::new(&ctx.src_dir).join(&name);
-            write_image_once(&fp, &dec).await.ok()?;
+            tokio::task::spawn_blocking(move || write_image_once(&fp, &dec))
+                .await
+                .ok()?
+                .ok()?;
             Some((i, name))
         },
     )
@@ -126,19 +129,19 @@ mod tests {
 #[cfg(test)]
 mod cache_tests {
     use super::*;
-    #[tokio::test]
-    async fn cache_hits_require_exact_bytes_and_regular_files() {
+    #[test]
+    fn cache_hits_require_exact_bytes_and_regular_files() {
         let dir = std::env::temp_dir().join(format!("manga-cache-{}", rand::random::<u64>()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("page.png");
         for bad in [b"".as_slice(), b"abc", b"corrupt"] {
             std::fs::write(&path, bad).unwrap();
-            write_image_once(&path, b"correct").await.unwrap();
+            write_image_once(&path, b"correct").unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), b"correct");
         }
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(write_image_once(&path, b"correct").await.is_err());
+        assert!(write_image_once(&path, b"correct").is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

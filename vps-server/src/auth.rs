@@ -21,7 +21,7 @@ pub const SIGNED_MAX_TTL_SECS: i64 = 3600;
 pub const MIN_REPLAY_CACHE_CAPACITY: usize = 65_536;
 
 const ALLOWED_SRC_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "webp", "gif", "mp4", "m4s", "mp3", "ts",
+    "jpg", "jpeg", "png", "webp", "gif", "heic", "mp4", "m4s", "mp3", "ts",
 ];
 
 pub fn unix_now_secs() -> i64 {
@@ -439,7 +439,7 @@ pub fn verify_signed_src_path(
 ///
 /// Rejects empty paths, `.`, `..`, any dot-prefixed segment, drive/ADS colons,
 /// backslashes, NUL bytes, `.key`/`.tmp`/`.part` suffixes, and any extension
-/// outside the media allowlist (`jpg|jpeg|png|webp|gif|mp4|m4s|mp3|ts`).
+/// outside the media allowlist (`jpg|jpeg|png|webp|gif|heic|mp4|m4s|mp3|ts`).
 pub fn validate_src_subpath(rest: &str) -> bool {
     if rest.is_empty() {
         return false;
@@ -680,6 +680,7 @@ mod tests {
             "manga/12345/01.JPEG",
             "img/a.png",
             "img/b.webp",
+            "img/c.heic",
             "img/c.gif",
             "video/v1.mp4",
             "video/seg.m4s",

@@ -69,74 +69,38 @@ struct MangaSkeletonItem {
     element_info: String,
 }
 
-/// extractMangaMaterialImageURLs.
-fn extract_manga_material_image_urls(content: &str) -> Vec<String> {
-    let raw = html_unescape(content);
-    let start = match raw.find('{') {
-        Some(s) => s,
-        None => return Vec::new(),
+/// A skeleton describes page positions, not a set of unique files. Several
+/// positions can intentionally refer to the same image (e.g. a blank page).
+fn material_images(payload: MangaMaterialPayload) -> Option<Vec<String>> {
+    let materials = payload.materials?;
+    let mut urls = Vec::new();
+    let mut append = |material: &MangaMaterial| {
+        if material.material_type == "img" {
+            let data = &material.data;
+            let uri = if data.web_uri.trim().is_empty() {
+                data.encrypt_web_uri.trim()
+            } else {
+                data.web_uri.trim()
+            };
+            if uri.is_empty() {
+                return None;
+            }
+            urls.push(manga_origin_image_url(uri));
+        }
+        Some(())
     };
-    let end = match raw.rfind('}') {
-        Some(e) => e,
-        None => return Vec::new(),
-    };
-    if end <= start {
-        return Vec::new();
-    }
-
-    let payload: MangaMaterialPayload = match serde_json::from_str(&raw[start..end + 1]) {
-        Ok(p) => p,
-        Err(_) => return Vec::new(),
-    };
-    let materials = match payload.materials {
-        Some(m) if !m.is_empty() => m,
-        _ => return Vec::new(),
-    };
-
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut urls: Vec<String> = Vec::new();
-
-    if let Some(skeleton) = payload.skeleton.data {
-        for item in skeleton {
-            add_material_url(&materials, &mut seen, &mut urls, &item.element_info);
+    if let Some(order) = payload.skeleton.data.filter(|items| !items.is_empty()) {
+        for item in order {
+            append(materials.get(&item.element_info)?)?;
+        }
+    } else {
+        let mut keys: Vec<_> = materials.keys().collect();
+        keys.sort();
+        for key in keys {
+            append(&materials[key])?;
         }
     }
-    if !urls.is_empty() {
-        return urls;
-    }
-
-    let mut keys: Vec<&String> = materials.keys().collect();
-    keys.sort();
-    for key in keys {
-        add_material_url(&materials, &mut seen, &mut urls, key);
-    }
-    urls
-}
-
-/// The add closure inside extractMangaMaterialImageURLs.
-fn add_material_url(
-    materials: &HashMap<String, MangaMaterial>,
-    seen: &mut HashSet<String>,
-    urls: &mut Vec<String>,
-    key: &str,
-) {
-    let material = match materials.get(key) {
-        Some(m) => m,
-        None => return,
-    };
-    if material.material_type != "img" {
-        return;
-    }
-    let mut uri = material.data.web_uri.as_str();
-    if uri.is_empty() {
-        uri = material.data.encrypt_web_uri.as_str();
-    }
-    let u = manga_origin_image_url(uri);
-    if u.is_empty() || seen.contains(&u) {
-        return;
-    }
-    seen.insert(u.clone());
-    urls.push(u);
+    (!urls.is_empty()).then_some(urls)
 }
 
 /// mangaOriginImageURL.
@@ -216,9 +180,9 @@ async fn parse_and_download(ctx: &Ctx, payload: Value, show_html: bool) -> Optio
         .collect();
     let mut urls: Vec<String> = Vec::new();
     let mut html = String::new();
-    let mut last_written: Option<std::path::PathBuf> = None;
+    let mut chapter_files = HashSet::new();
     for (i, name) in downloaded.into_iter().flatten() {
-        last_written = Some(std::path::Path::new(&ctx.src_dir).join(&name));
+        chapter_files.insert(std::path::Path::new(&ctx.src_dir).join(&name));
         let served = format!("/src/{name}");
         urls.push(served.clone());
         if show_html {
@@ -231,18 +195,12 @@ async fn parse_and_download(ctx: &Ctx, payload: Value, show_html: bool) -> Optio
             html.push_str("\">");
         }
     }
-    // P1-6: manga images share `src_dir` with the video cache, so run the
-    // same eviction pass — otherwise plaintext images accumulate with no
-    // budget and no eviction. The newest image is kept; older files go
-    // first. Images are re-downloadable, so eviction is safe. The pass scans
-    // the whole directory, so it is scheduled in the background rather than
-    // run on the request path.
-    if let Some(last) = last_written {
-        crate::endpoints::video::schedule_prune_src_cache(&ctx.src_dir, last);
-    }
     if urls.is_empty() {
         return None;
     }
+    // Reused pages can be the oldest cache entries. Protect every URL in
+    // this response during its own eviction pass, including cache hits.
+    crate::endpoints::video::schedule_prune_src_cache(&ctx.src_dir, chapter_files);
     let mut response = if show_html {
         json!({"content": html})
     } else {
@@ -261,29 +219,26 @@ fn image_file_name(image: &[u8], format: &str) -> String {
     format!("img_{}.{format}", hex::encode(Sha256::digest(image)))
 }
 
-async fn matches_image(path: &std::path::Path, image: &[u8]) -> bool {
-    tokio::fs::symlink_metadata(path)
-        .await
-        .is_ok_and(|m| m.is_file() && m.len() == image.len() as u64)
-        && tokio::fs::read(path)
-            .await
-            .is_ok_and(|bytes| bytes == image)
+fn matches_image(path: &std::path::Path, image: &[u8]) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == image.len() as u64)
+        && std::fs::read(path).is_ok_and(|bytes| bytes == image)
 }
 
-/// Do not reuse truncated or corrupt cache entries, even at the expected length.
-async fn write_image_once(path: &std::path::Path, image: &[u8]) -> Result<(), String> {
-    if matches_image(path, image).await {
+/// Run the whole atomic write in one blocking job. Cancelling a chapter may
+/// drop the join handle but cannot strand a temporary file between awaits.
+fn write_image_once(path: &std::path::Path, image: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if matches_image(path, image) {
         return Ok(());
     }
     let tmp = path.with_extension(format!("{}.part", rand::random::<u64>()));
-    if let Err(e) = tokio::fs::write(&tmp, image).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(e.to_string());
-    }
-    if let Err(rename_err) = tokio::fs::rename(&tmp, path).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        if !matches_image(path, image).await {
-            return Err(rename_err.to_string());
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = file.write_all(image);
+    drop(file);
+    if let Err(err) = result.and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        if !matches_image(path, image) {
+            return Err(err);
         }
     }
     Ok(())
@@ -896,19 +851,26 @@ async fn chapter_images(
     // it before issuing any image requests or writing to the image cache.
     if let Some(payload) = chapter_payload(content) {
         response::check_item(&payload, item_id, book_id)?;
-        if payload.get("picInfos").is_some() {
-            if let Some(images) = parse_and_download(ctx, payload, show_html).await {
-                return Ok(Some(images));
-            }
+        // A legacy material chapter can also contain an empty picture list.
+        // Never substitute a shorter material list for a failed download.
+        if payload
+            .get("picInfos")
+            .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))
+        {
+            return Ok(parse_and_download(ctx, payload, show_html).await);
         }
-    }
-    let images = extract_manga_material_image_urls(content);
-    if !images.is_empty() {
-        return Ok(Some(if show_html {
-            json!({"content": manga_image_html(&images)})
-        } else {
-            json!({"images": images})
-        }));
+        if payload.get("materials").is_some() {
+            let images = serde_json::from_value(payload)
+                .ok()
+                .and_then(material_images);
+            return Ok(images.map(|images| {
+                if show_html {
+                    json!({"content": manga_image_html(&images)})
+                } else {
+                    json!({"images": images})
+                }
+            }));
+        }
     }
     // Preserve legacy HTML chapters but never expose a failed picture payload.
     if !content.contains("picInfos") && content.to_ascii_lowercase().contains("<img") {
@@ -931,7 +893,9 @@ async fn fallback_from_full_chapter(
     }
     let mut bytes = None;
     let result = async {
-        let (raw, cm) = full::request_chapters(ctx, book_id, &[item_id.to_string()]).await?;
+        let (raw, cm) = full::request_chapters(ctx, book_id, &[item_id.to_string()])
+            .await
+            .map_err(response::chapter_error)?;
         bytes = Some(raw.len());
         let Some(mut item) = response::fallback(response::parse(&raw)?, item_id, book_id)? else {
             log::info!(
@@ -963,7 +927,7 @@ async fn fallback_from_full_chapter(
     // Only then try the image-capable reader already used by content.
     // Never route around a refusal, missing identity or transport failure.
     if failure.message() == "manga chapter: empty response"
-        && bytes == Some(0)
+        && bytes.is_some()
         && result
             .as_ref()
             .is_err_and(|e| e.message() == "manga chapter: empty response")
@@ -971,12 +935,9 @@ async fn fallback_from_full_chapter(
         let reader = async {
             let root = super::dhcontent::fetch_novel_reader_content(ctx, item_id)
                 .await
-                .map_err(|err| match err.message() {
-                    "HTTP 401" | "HTTP 403" | "HTTP 429" => ApiError::internal(format!(
-                        "manga chapter: upstream rejected request (code={})",
-                        &err.message()[5..]
-                    )),
-                    _ => ApiError::internal("manga chapter: reader unavailable"),
+                .map_err(|err| {
+                    response::http_refusal(err.message())
+                        .unwrap_or_else(|| ApiError::internal("manga chapter: reader unavailable"))
                 })?;
             let item = response::primary(&root, item_id, book_id)?;
             let content = item["content"].as_str().ok_or_else(|| failure.clone())?;
@@ -1034,7 +995,7 @@ fn handle<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value
             .await;
         let mut bytes = None;
         let result = async {
-            let (raw, dev) = primary?;
+            let (raw, dev) = primary.map_err(response::chapter_error)?;
             bytes = Some(raw.len());
             // Only a missing route or unusable chapter may try the batch
             // endpoint. Never retry business refusals or identity mismatches.
@@ -1096,6 +1057,46 @@ mod manga_image_fixture {
     use serde_json::Value;
 
     const FIXTURE: &str = include_str!("../../testdata/manga_image_fixture.json");
+
+    #[test]
+    fn failed_cache_commit_cleans_up_temporary_page() {
+        let dir = std::env::temp_dir().join(format!("comic-write-{}", rand::random::<u64>()));
+        let path = dir.join("img_page.jpg");
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(write_image_once(&path, b"page").is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir(&path).unwrap();
+        write_image_once(&path, b"page").unwrap();
+        assert!(matches_image(&path, b"page"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn material_pages_preserve_positions_and_reject_gaps() {
+        let mut chapter = json!({
+            "materials": {
+                "a": {"type":"img","data":{"web_uri":"a?x=1&copy;=2"}},
+                "b": {"type":"img","data":{"web_uri":"b"}},
+                "text": {"type":"txt"}
+            },
+            "skeleton":{"data":[{"elementInfo":"a"},{"elementInfo":"text"},
+                {"elementInfo":"b"},{"elementInfo":"a"}]}
+        });
+        let parse = |chapter: &Value| {
+            material_images(
+                serde_json::from_value(chapter_payload(&chapter.to_string()).unwrap()).unwrap(),
+            )
+        };
+        let a = manga_origin_image_url("a?x=1&copy;=2");
+        assert_eq!(
+            parse(&chapter).unwrap(),
+            [a.clone(), manga_origin_image_url("b"), a]
+        );
+        chapter["materials"]["b"]["data"]["web_uri"] = json!(" ");
+        assert!(parse(&chapter).is_none());
+        chapter["materials"].as_object_mut().unwrap().remove("b");
+        assert!(parse(&chapter).is_none());
+    }
 
     #[test]
     fn chapter_reader_keeps_ids_out_of_the_signed_query_template() {

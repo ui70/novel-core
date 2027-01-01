@@ -398,8 +398,7 @@ async fn a_failed_image_is_skipped_without_reordering_the_rest() {
 async fn manga_falls_back_to_full_chapter_content_instead_of_book_detail() {
     let chapter_one =
         r#"{"materials":{"img_0":{"data":{"web_uri":"novel-pic/chapter-one"},"type":"img"}}}"#;
-    let chapter_two =
-        r#"{"materials":{"img_0":{"data":{"web_uri":"novel-pic/chapter-two"},"type":"img"}}}"#;
+    let chapter_two = r#"{"picInfos":[],"materials":{"img_0":{"data":{"web_uri":"novel-pic/chapter-two"},"type":"img"}}}"#;
     let primary = serde_json::json!({
         "data": { "content": "Invalid", "novel_data": { "book_id": "7000000000000000001" } }
     });
@@ -872,7 +871,12 @@ async fn comic_refusals_keep_only_safe_codes_on_both_paths() {
 
 #[tokio::test]
 async fn two_empty_book_routes_use_image_reader_once_and_validate_before_download() {
-    for (id, code, expected) in [("2", 0, 200), ("3", 0, 500), ("2", 110, 500)] {
+    for (id, code, expected, bom) in [
+        ("2", 0, 200, false),
+        ("2", 0, 200, true),
+        ("3", 0, 500, false),
+        ("2", 110, 500, false),
+    ] {
         let dir = TempDir::new("manga-reader");
         let mock = MockUpstream::start(move |req| {
             if req.path.contains("/origin/") {
@@ -892,7 +896,14 @@ async fn two_empty_book_routes_use_image_reader_once_and_validate_before_downloa
                     "code": code, "data": {"content": payload.to_string()}
                 }));
             }
-            MockReply::status(200)
+            MockReply {
+                body: if req.path.contains("/novelfm/playerapi/full/mget") && bom {
+                    b"\xef\xbb\xbf \r\n".to_vec()
+                } else {
+                    Vec::new()
+                },
+                ..MockReply::status(200)
+            }
         })
         .await;
         let server = build_server(&dir, Some(mock.origin.clone()), &[], &[], &pool_json(5)).await;

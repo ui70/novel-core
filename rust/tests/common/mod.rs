@@ -144,12 +144,24 @@ pub async fn build_server_with_config(
     })))
 }
 
+// Keep indices 1.. unchanged for pinned-device fixtures. Index zero must
+// not look like an unregistered placeholder.
+pub const FIRST_DEVICE_ID: &str = "1000000000000000";
+
+pub fn fixture_device_id(i: usize) -> String {
+    if i == 0 {
+        FIRST_DEVICE_ID.to_owned()
+    } else {
+        format!("{i:016}")
+    }
+}
+
 /// A device pool JSON with `count` devices, in the on-disk Go-compatible shape.
 pub fn pool_json(count: usize) -> String {
     let devices: Vec<serde_json::Value> = (0..count)
         .map(|i| {
             serde_json::json!({
-                "device_id": format!("{i:016}"),
+                "device_id": fixture_device_id(i),
                 "install_id": format!("{}", 9_000_000_000_000_000_000u64 + i as u64),
                 "secret_key": format!("{:032x}", i),
                 "platform": "android",

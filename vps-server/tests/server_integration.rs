@@ -63,7 +63,7 @@ fn pool_json(count: usize) -> String {
     let devices: Vec<Value> = (0..count)
         .map(|i| {
             json!({
-                "device_id": format!("{i:016}"),
+                "device_id": format!("1{i:015}"),
                 "install_id": format!("{}", 9_000_000_000_000_000_000u64 + i as u64),
                 "secret_key": format!("{:032x}", i + 1),
                 "platform": "android",
@@ -502,6 +502,20 @@ async fn replay_cache_full_returns_503_fail_closed() {
     );
 }
 
+#[test]
+fn comic_deadline_preserves_video_and_larger_operator_budgets() {
+    use vps_server::app::timeout_for_path;
+    for (path, base, expected) in [
+        ("/api/v1/manga/123", 20, 240),
+        ("/api/v1/manga/123/", 300, 300),
+        ("/api/v1/manga/videos/123", 20, 90),
+        ("/api/v1/videos/123", 20, 90),
+        ("/api/v1/chapters/123", 20, 20),
+    ] {
+        assert_eq!(timeout_for_path(path, base).as_secs(), expected, "{path}");
+    }
+}
+
 #[tokio::test]
 async fn signed_src_urls_and_media_allowlist() {
     let dir = TempDir::new("signed-src");
@@ -512,6 +526,7 @@ async fn signed_src_urls_and_media_allowlist() {
         2,
         &[
             ("manga/cover.jpg", &jpg_bytes),
+            ("manga/page.heic", b"heic-data"),
             ("video/clip.mp4.key", b"0123456789abcdef0123456789abcdef"),
             ("video/clip.mp4.tmp", b"partial"),
             ("video/clip.mp4.part", b"partial"),
@@ -539,6 +554,18 @@ async fn signed_src_urls_and_media_allowlist() {
     let resp = app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(read_body_bytes(resp).await, jpg_bytes);
+
+    let mut req = HttpRequest::builder()
+        .uri(format!(
+            "/_signed/{exp_str}/{INST_A}/{sig}/src/manga/page.heic"
+        ))
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(ConnectInfo(loopback_peer()));
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/heic");
+    assert_eq!(read_body_bytes(resp).await, b"heic-data");
 
     // Valid signed HEAD returns 200 with empty body.
     let mut req = HttpRequest::builder()
