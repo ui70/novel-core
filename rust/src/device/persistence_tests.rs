@@ -546,3 +546,76 @@ fn linux_runtime_pool_preserves_ciphertext_on_key_failure() {
         std::fs::remove_dir_all(dir).unwrap();
     });
 }
+
+#[test]
+fn automatic_failures_back_off_and_recover() {
+    let now = Instant::now();
+    let mut retry = RetryWindow::default();
+    for seconds in [1, 2, 4, 8, 16, 30, 30] {
+        retry.fail(
+            now,
+            crate::network::policy().generation,
+            "offline".to_string(),
+        );
+        assert_eq!(retry.remaining(now), seconds);
+        assert_eq!(retry.remaining(now + Duration::from_secs(seconds)), 0);
+    }
+}
+
+#[tokio::test]
+async fn invalid_version_is_filtered_before_capacity_and_never_revived() {
+    let dir = temp_dir("filter-before-cap");
+    let mut data: PoolFile = serde_json::from_str(&pool_json(MAX_POOL_SIZE + 1)).unwrap();
+    for d in &mut data.android[..MAX_POOL_SIZE] {
+        d.registered_version_code = "old".into();
+    }
+    let path = dir.join("pool.json");
+    tokio::fs::write(&path, serde_json::to_vec(&data).unwrap())
+        .await
+        .unwrap();
+    let pool = DevicePool::build_with_version(&path, None, "new".into())
+        .await
+        .unwrap();
+    let status = pool.status().await;
+    assert_eq!(status["retired_versions"], MAX_POOL_SIZE);
+    assert_eq!(status["ready"], 1);
+    let _maintenance = pool.maintenance_lock.lock().await;
+    assert_eq!(
+        pool.get().await.unwrap().device_id,
+        data.android[MAX_POOL_SIZE].device_id
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn unreadable_storage_does_not_start_an_empty_pool() {
+    let dir = temp_dir("read-error");
+    let error = DevicePool::new(&dir).await.err().unwrap();
+    assert!(error.starts_with("pool_storage: read failed"));
+    assert!(!error.contains(&dir.display().to_string()));
+    assert!(dir.is_dir());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn backup_failure_blocks_replacement_and_preserves_originals() {
+    let dir = temp_dir("pool-backup");
+    let path = dir.join("device_pool.json");
+    assert!(DevicePool::backup_corrupt_file(&path, "test")
+        .await
+        .unwrap_err()
+        .contains("pool_storage: backup failed"));
+    for original in ["first", "second"] {
+        tokio::fs::write(&path, original).await.unwrap();
+        DevicePool::backup_corrupt_file(&path, "test")
+            .await
+            .unwrap();
+    }
+    let mut saved: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|p| std::fs::read_to_string(p.unwrap().path()).unwrap())
+        .collect();
+    saved.sort();
+    assert_eq!(saved, ["first", "second"]);
+    let _ = std::fs::remove_dir_all(dir);
+}

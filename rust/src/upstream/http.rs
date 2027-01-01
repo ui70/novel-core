@@ -326,7 +326,7 @@ impl HttpTransport {
                 let mut metrics = HttpTraceMetrics::new(send_error_class(&e), request_body_len);
                 metrics.head = started.map(|s| s.elapsed());
                 log_http_trace(&trace, metrics);
-                return Err(TransportError::Network(e.to_string()));
+                return Err(network_failure(url, e));
             }
         };
         let head = started.map(|s| s.elapsed());
@@ -373,7 +373,7 @@ impl HttpTransport {
                     metrics.raw_bytes = Some(raw.len());
                     metrics.raw_chunks = Some(raw_chunks);
                     log_http_trace(&trace, metrics);
-                    return Err(TransportError::Network(e.to_string()));
+                    return Err(network_failure(url, e));
                 }
             };
             if let Some(limit) = body_limit {
@@ -603,6 +603,44 @@ fn log_http_trace(
 
 /// Connection-failure category only; the message may carry a URL and is never
 /// logged here.
+// Registration diagnostics cross the native bridge. Expose a fixed
+// vocabulary only, never the request URL, credentials or OS error text.
+fn network_failure(url: &str, error: reqwest::Error) -> TransportError {
+    if !url.starts_with("https://log.snssdk.com/service/2/device_register/") {
+        return TransportError::Network(error.to_string());
+    }
+    let mut source = std::error::Error::source(&error);
+    let mut code = if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else {
+        "transport"
+    };
+    while let Some(cause) = source {
+        if error.is_timeout() {
+            break;
+        }
+        let text = cause.to_string().to_ascii_lowercase();
+        if text.contains("dns")
+            || text.contains("name resolution")
+            || text.contains("lookup address")
+        {
+            code = "dns";
+            break;
+        }
+        if cause.is::<rustls::Error>() || text.contains("certificate") || text.contains("tls") {
+            code = "tls";
+            break;
+        }
+        if text.contains("proxy") || text.contains("tunnel") || text.contains("socks") {
+            code = "proxy";
+        }
+        source = cause.source();
+    }
+    TransportError::Network(code.to_owned())
+}
+
 fn send_error_class(error: &reqwest::Error) -> &'static str {
     if error.is_timeout() {
         "send_timeout"

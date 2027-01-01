@@ -7,7 +7,7 @@ use crate::config::NetworkProxy;
 
 #[derive(Clone, Default)]
 pub(crate) struct Policy {
-    generation: u64,
+    pub(crate) generation: u64,
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     proxy: Option<reqwest::Proxy>,
 }

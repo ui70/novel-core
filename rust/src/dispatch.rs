@@ -230,8 +230,11 @@ pub async fn dispatch(server: &Server, req: &Request) -> Response {
     }
 
     if path == "/health" {
-        let devices = ctx.pool.count().await;
-        return Response::json(200, &json!({ "status": "ok", "devices": devices }));
+        let pool = ctx.pool.status().await;
+        return Response::json(
+            200,
+            &json!({ "status": "ok", "devices": pool["ready"], "device_pool": pool }),
+        );
     }
 
     // static file server for the runtime cache directory (manga images,

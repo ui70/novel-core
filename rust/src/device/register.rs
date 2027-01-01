@@ -441,11 +441,12 @@ impl Registrar {
             return Err(format!("HTTP {}", resp.status).into());
         }
         let raw = resp.body;
-        let rd: Value = serde_json::from_slice(&raw).map_err(|e| format!("json: {e}"))?;
+        let rd: Value = serde_json::from_slice(&raw)
+            .map_err(|_| "json: invalid registration response".to_string())?;
         let device_id = pick_str(&rd, &["device_id_str", "device_id"]);
         let install_id = pick_str(&rd, &["install_id_str", "install_id"]);
         if device_id.is_empty() || install_id.is_empty() {
-            return Err(format!("bad response: {}", body_head(&raw)).into());
+            return Err("bad response: missing device identity".to_string().into());
         }
         Ok((device_id, install_id))
     }
@@ -613,7 +614,7 @@ impl Registrar {
                 }
             };
             if resp.status != 200 {
-                last_err = format!("HTTP {} body={}", resp.status, body_head(&resp.body));
+                last_err = format!("HTTP {}", resp.status);
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 continue;
             }
@@ -678,17 +679,6 @@ fn pick_str(v: &Value, keys: &[&str]) -> String {
         }
     }
     String::new()
-}
-
-/// A diagnostic prefix of a response body.
-///
-/// Bodies here can be up to `API_BODY_LIMIT_BYTES` (64 MiB) and the strings
-/// built from them end up in `rust.log`, which rotates at 1 MiB - interpolating
-/// a whole body would evict the log's history in one line. 256 bytes is enough
-/// to recognise an error envelope.
-fn body_head(bytes: &[u8]) -> String {
-    let head = &bytes[..bytes.len().min(256)];
-    String::from_utf8_lossy(head).into_owned()
 }
 
 #[cfg(test)]

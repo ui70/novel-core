@@ -303,7 +303,7 @@ impl InstanceRegistry {
             samples.push((
                 instance_dir_key(&handle.instance),
                 entry.last_seen,
-                handle.pool.count().await,
+                handle.pool.ready_count().await,
                 handle.activity.clone(),
                 handle.paths.pool_path.clone(),
             ));
@@ -340,7 +340,8 @@ impl InstanceRegistry {
                 "key": instance_dir_key(&entry.handle.instance),
                 "last_seen": entry.last_seen,
                 "requests": entry.requests,
-                "devices": status["android_count"],
+                "devices": status["ready"],
+                "device_pool": status,
                 "min_devices": status["min_pool_size"],
                 "max_devices": status["max_pool_size"],
             }));
