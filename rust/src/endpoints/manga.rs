@@ -28,6 +28,7 @@ use crate::endpoints::util::{default_val, go_query_escape, user_agent_headers};
 use crate::endpoints::{Ctx, Params, Server};
 use crate::error::{ApiError, ApiResult};
 
+mod diagnostics;
 mod download;
 mod response;
 
@@ -902,26 +903,43 @@ async fn fallback_from_full_chapter(
     book_id: &mut String,
     show_html: bool,
     failure: ApiError,
+    trace: u64,
 ) -> ApiResult<Value> {
     if book_id.is_empty() {
+        log::info!("manga trace request={trace} stage=fallback outcome=skipped_no_book");
         return Err(failure);
     }
-    let (raw, cm) = full::request_chapters(ctx, book_id, &[item_id.to_string()]).await?;
-    let mut item = response::fallback(response::parse(&raw)?, item_id, book_id)?.ok_or(failure)?;
-    drop(raw);
-    let fields = item
-        .as_object_mut()
-        .ok_or_else(|| ApiError::internal("manga chapter: invalid response"))?;
-    // Preserve HTML and JSON for the image parser. Novel text formatting
-    // strips img tags and appends text which would invalidate JSON.
-    full::decrypt_full_item_content(item_id, fields, &cm, "", &full::ContentFormat::Manga).await;
-    let content = item["content"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| ApiError::internal("manga chapter: missing content"))?;
-    chapter_images(ctx, content, item_id, book_id, show_html)
-        .await?
-        .ok_or_else(|| ApiError::internal("manga images: no usable pages"))
+    let mut bytes = None;
+    let result = async {
+        let (raw, cm) = full::request_chapters(ctx, book_id, &[item_id.to_string()]).await?;
+        bytes = Some(raw.len());
+        let Some(mut item) = response::fallback(response::parse(&raw)?, item_id, book_id)? else {
+            log::info!(
+                "manga trace request={trace} stage=fallback http=200 bytes={} outcome=missing_item",
+                raw.len()
+            );
+            return Ok(None);
+        };
+        drop(raw);
+        let fields = item
+            .as_object_mut()
+            .ok_or_else(|| ApiError::internal("manga chapter: invalid response"))?;
+        full::decrypt_full_item_content(item_id, fields, &cm, "", &full::ContentFormat::Manga)
+            .await;
+        let content = item["content"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ApiError::internal("manga chapter: missing content"))?;
+        let images = chapter_images(ctx, content, item_id, book_id, show_html)
+            .await?
+            .ok_or_else(|| ApiError::internal("manga images: no usable pages"))?;
+        Ok(Some(images))
+    }
+    .await;
+    if !matches!(result, Ok(None)) {
+        diagnostics::record(trace, "fallback", bytes, result.as_ref().err());
+    }
+    result?.ok_or(failure)
 }
 
 fn handle<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
@@ -932,59 +950,71 @@ fn handle<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value
         }
         let show_html = params.get_str("show_html") == "1";
         let api_type = default_val(&params.get_str("api_type"), "full");
-        // A transport or registration failure cannot be fixed by a second
-        // request for the same chapter. Propagate its original diagnostics.
         let mut book_id = params.get_str("book_id");
+        let trace = diagnostics::next();
+        let mut headers = dragon_read_headers();
+        if !book_id.is_empty() && api_type == "full" {
+            // Match the comic metadata endpoint's JSON media type. This
+            // parser cannot consume protobuf, so do not advertise it.
+            headers.push(("Accept".into(), "application/json; charset=utf-8".into()));
+        }
+        let ready = ctx.pool.ready_count().await;
+        log::info!(
+            "manga trace request={trace} stage=start has_book={} ready={ready}",
+            !book_id.is_empty()
+        );
         let primary = Upstream::new(ctx.up.clone())
             .raw_with_device(&UpstreamRequestSpec {
                 mode: UpstreamMode::DeviceSigned,
                 raw_url: Some(chapter_url(&item_id, &book_id, &api_type)),
-                headers: dragon_read_headers(),
+                headers,
                 ..Default::default()
             })
             .await;
-        let (raw, dev) = match primary {
-            Ok(pair) => pair,
-            Err(err) if err.message() == "HTTP 404" => {
-                return fallback_from_full_chapter(ctx, &item_id, &mut book_id, show_html, err)
-                    .await;
-            }
-            Err(err) => return Err(err),
-        };
-        let root = match response::parse(&raw) {
-            Ok(root) => root,
-            Err(err) => {
-                drop(raw);
-                return fallback_from_full_chapter(ctx, &item_id, &mut book_id, show_html, err)
-                    .await;
-            }
-        };
-        drop(raw);
-        let item = response::primary(&root, &item_id, &mut book_id)?;
-        let mut failure = "manga chapter: missing content";
-        if let Some(encoded) = item["content"].as_str().filter(|s| !s.is_empty()) {
-            // crypt_status=0 does not guarantee plaintext. The shared
-            // decoder recognizes gzip after decryption and caps inflation.
-            if let Ok(plain) = crate::crypto::decrypt_upstream(encoded.trim(), &dev.secret_key) {
-                let content = String::from_utf8_lossy(&plain);
-                if let Some(images) =
-                    chapter_images(ctx, &content, &item_id, &mut book_id, show_html).await?
-                {
-                    return Ok(images);
-                }
-                failure = "manga images: no usable pages";
-            }
+        let mut bytes = None;
+        let result = async {
+            let (raw, dev) = primary?;
+            bytes = Some(raw.len());
+            // Only a missing route or unusable chapter may try the batch
+            // endpoint. Never retry business refusals or identity mismatches.
+            let parsed = response::parse(&raw);
+            drop(raw);
+            let root = parsed?;
+            let item = response::primary(&root, &item_id, &mut book_id)?;
+            let encoded = item["content"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| ApiError::internal("manga chapter: missing content"))?;
+            let plain = crate::crypto::decrypt_upstream(encoded.trim(), &dev.secret_key)
+                .map_err(|_| ApiError::internal("manga chapter: unreadable content"))?;
+            let pages = chapter_images(
+                ctx,
+                &String::from_utf8_lossy(&plain),
+                &item_id,
+                &mut book_id,
+                show_html,
+            )
+            .await?;
+            pages.ok_or_else(|| ApiError::internal("manga images: no usable pages"))
         }
-        // Only try the requested chapter. Book-level materials may silently
-        // replay the first chapter. Never repeat the primary call for metadata.
-        fallback_from_full_chapter(
-            ctx,
-            &item_id,
-            &mut book_id,
-            show_html,
-            ApiError::internal(failure),
-        )
-        .await
+        .await;
+        diagnostics::record(trace, "primary", bytes, result.as_ref().err());
+        match result {
+            Err(err)
+                if matches!(
+                    err.message(),
+                    "HTTP 404"
+                        | "manga chapter: empty response"
+                        | "manga chapter: invalid response"
+                        | "manga chapter: unreadable content"
+                        | "manga chapter: missing content"
+                        | "manga images: no usable pages"
+                ) =>
+            {
+                fallback_from_full_chapter(ctx, &item_id, &mut book_id, show_html, err, trace).await
+            }
+            other => other,
+        }
     })
 }
 

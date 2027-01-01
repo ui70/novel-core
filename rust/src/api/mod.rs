@@ -75,7 +75,13 @@ pub fn set_device_pool_key(key: Vec<u8>) -> Result<(), String> {
 }
 
 pub fn version() -> String {
-    format!("fqapi_core {}", env!("CARGO_PKG_VERSION"))
+    let base = concat!("fqapi_core ", env!("CARGO_PKG_VERSION"));
+    match option_env!("GITHUB_SHA") {
+        Some(sha) if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            format!("{base} · {}", &sha[..12])
+        }
+        _ => base.to_owned(),
+    }
 }
 
 /// Resolves the runtime root (contains src/, web/, filters/).
@@ -116,7 +122,10 @@ pub async fn init(
     #[cfg(target_os = "android")]
     {
         crate::core_log::install(&resolve_runtime_dir(&config_path, &runtime_dir));
-        log::info!("core init: port={port} lan_share={lan_share} config={config_path}");
+        log::info!(
+            "core init: version={} port={port} lan_share={lan_share}",
+            version()
+        );
     }
     let mock = if mock_upstream_origin.trim().is_empty() {
         None

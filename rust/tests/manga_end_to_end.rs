@@ -629,6 +629,10 @@ async fn chapter_exchange(
             assert_eq!(calls[0].path, "/reading/reader/full/v");
             check_param("item_id", "2");
             check_param("req_type", "0");
+            assert_eq!(
+                calls[0].header("accept"),
+                Some("application/json; charset=utf-8")
+            );
             check_param("unlock_mode", "0");
             check_param("key_register_ts", "0");
             for name in ["iid", "device_id", "cdid", "klink_egdi", "version_name"] {
