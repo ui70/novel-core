@@ -16,7 +16,7 @@ use fqapi_core::dispatch::{dispatch, Request};
 use fqapi_core::endpoints::Server;
 
 /// Go-generated payloads and expectations (cmd/mangafix in the pinned oracle):
-/// the small PNG, the 4 KiB one the endpoint's 100-byte gate accepts, and the
+/// the small PNG, the 4 KiB one, and the
 /// AES-256-GCM key they were sealed with.
 const FIXTURE: &str = include_str!("../testdata/manga_image_fixture.json");
 
@@ -100,7 +100,7 @@ async fn manga_fixture() -> (TempDir, Arc<Server>, MockUpstream, Vec<u8>, String
     })
     .await;
 
-    // Go-generated: the 4 KiB payload clears the endpoint's >100-byte gate.
+    // Go-generated: the 4 KiB payload exercises the complete file path.
     let fixture = fixture();
     let f = &fixture["manga_image"];
     let image_key_hex = f["key_hex"].as_str().expect("key_hex").to_string();
@@ -216,13 +216,11 @@ async fn a_tampered_image_is_skipped_instead_of_being_published() {
     });
 
     let (status, body) = body_string(&server, &request("/api/v1/manga/1", "")).await;
-    assert_eq!(status, 200);
+    assert_eq!(status, 500, "{body}");
     let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
-    assert_eq!(
-        parsed["images"].as_array().map(|a| a.len()),
-        Some(0),
-        "a payload that fails authentication must not be served: {body}"
-    );
+    assert_eq!(parsed["success"], false);
+    assert_eq!(parsed["error"], "manga images: no usable pages");
+    assert!(parsed.get("images").is_none());
 }
 
 /// Builds a chapter body whose picInfos list `urls` in order, encrypted for
@@ -347,6 +345,15 @@ async fn a_failed_image_is_skipped_without_reordering_the_rest() {
     let (status, body) = body_string(&server, &request("/api/v1/manga/1", "")).await;
     assert_eq!(status, 200, "body: {body}");
     let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+    assert_eq!(parsed["page_count"], 3);
+    assert_eq!(parsed["failed_pages"], serde_json::json!([2]));
+    assert_eq!(
+        mock.requests()
+            .iter()
+            .filter(|r| r.path.contains("/missing"))
+            .count(),
+        1
+    );
     let images: Vec<&str> = parsed["images"]
         .as_array()
         .expect("images array")
@@ -444,4 +451,136 @@ async fn manga_falls_back_to_full_chapter_content_instead_of_book_detail() {
             .any(|r| r.path.contains("/reading/bookapi/detail")),
         "book_detail must not be called when the full fallback succeeds"
     );
+}
+
+#[tokio::test]
+async fn a_transient_cdn_failure_retries_once_with_the_same_url_and_no_device_auth() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let f = &fixture()["manga_image"];
+    let key = f["key_hex"].as_str().unwrap();
+    let image = fixture_bytes(f, "wire_b64");
+    let chapter = serde_json::json!({
+        "encrypt_key": key,
+        "picInfos": [{"picUrl":"https://p3-novel.byteimg.com/origin/1.png?t=1&sign=test%2Bvalue"}]
+    })
+    .to_string()
+    .replace('&', "&amp;")
+    .replace('"', "&quot;");
+    let encrypted = encrypt_upstream(chapter.as_bytes(), &"0".repeat(32));
+    let attempts = AtomicUsize::new(0);
+    let mock = MockUpstream::start(move |req| {
+        if req.path.contains("/origin/") {
+            if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                return MockReply::status(503);
+            }
+            return MockReply {
+                status: 200,
+                headers: vec![],
+                body: image.clone(),
+            };
+        }
+        MockReply::json(serde_json::json!({"data":{"1":{"content":encrypted}}}))
+    })
+    .await;
+    let dir = TempDir::new("manga-transient");
+    let server = build_server(&dir, Some(mock.origin.clone()), &[], &[], &pool_json(5)).await;
+    let (status, body) = body_string(&server, &request("/api/v1/manga/1", "api_type=batch")).await;
+    assert_eq!(status, 200, "{body}");
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["images"].as_array().unwrap().len(), 1);
+    assert!(!body.contains("sign="));
+    let requests = mock.requests();
+    let pictures: Vec<_> = requests
+        .iter()
+        .filter(|r| r.path.contains("/origin/"))
+        .collect();
+    assert_eq!(pictures.len(), 2);
+    for r in pictures {
+        assert_eq!(r.query, "t=1&sign=test%2Bvalue");
+        assert!(r.header("x-gorgon").is_none());
+        assert!(r.header("user-agent").is_some());
+    }
+    assert_eq!(server.ctx.pool.ready_count().await, 5);
+}
+
+#[tokio::test]
+async fn an_expired_cdn_link_uses_only_the_requested_fallback_chapter() {
+    let content = chapter_body(
+        &["https://p3-novel.byteimg.com/origin/stale?sign=test"],
+        &"0".repeat(64),
+    );
+    let dir = TempDir::new("manga-expiry");
+    let mock = MockUpstream::start(move |req| {
+        if req.path.contains("/origin/") {
+            return MockReply::status(403);
+        }
+        if req.path.contains("/novelfm/playerapi/full/mget") {
+            return MockReply::json(serde_json::json!({"data":{"item_infos":[
+                {"item_id":"1","content":"<img src=\"https://example.org/wrong\">"},
+                {"item_id":2,"content":"<img src=\"https://example.org/right\">"}
+            ]}}));
+        }
+        MockReply::json(serde_json::json!({"data":{"book_id":23,"content":content}}))
+    })
+    .await;
+    let server = build_server(&dir, Some(mock.origin.clone()), &[], &[], &pool_json(5)).await;
+    let (status, body) = body_string(&server, &request("/api/v1/manga/2", "")).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("/right") && !body.contains("/wrong"));
+    assert_eq!(mock.requests().len(), 3);
+    assert_eq!(server.ctx.pool.ready_count().await, 5);
+}
+
+#[tokio::test]
+async fn device_failure_is_not_replaced_with_a_chapter_error() {
+    let dir = TempDir::new("manga-registration");
+    let mock = MockUpstream::start(|_| MockReply::status(403)).await;
+    let server = build_server(&dir, Some(mock.origin.clone()), &[], &[], &pool_json(0)).await;
+    let (status, body) = body_string(&server, &request("/api/v1/manga/2", "book_id=123")).await;
+    assert_eq!(status, 500);
+    assert!(
+        body.contains("device_register:") && !body.contains("retry_after="),
+        "{body}"
+    );
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn known_book_can_recover_a_missing_or_malformed_primary_without_repeating_it() {
+    for status in [404, 200] {
+        let dir = TempDir::new("manga-fallback");
+        let mock = MockUpstream::start(move |req| {
+            if req.path.contains("/novelfm/playerapi/full/mget") {
+                return MockReply::json(serde_json::json!({"data":{"item_infos":{
+                    "1":{"content":"<img src=\"https://example.org/right\">"}
+                }}}));
+            }
+            MockReply {
+                status,
+                headers: vec![],
+                body: b"not json".to_vec(),
+            }
+        })
+        .await;
+        let server = build_server(&dir, Some(mock.origin.clone()), &[], &[], &pool_json(5)).await;
+        let (code, body) = body_string(&server, &request("/api/v1/manga/1", "book_id=23")).await;
+        assert_eq!(code, 200, "{body}");
+        assert!(body.contains("/right"));
+        assert_eq!(mock.requests().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn rejected_chapter_never_falls_back_or_exposes_the_response_body() {
+    let dir = TempDir::new("manga-reject");
+    let mock = MockUpstream::start(|_| {
+        MockReply::json(serde_json::json!({"code":403, "message":"private upstream detail"}))
+    })
+    .await;
+    let server = build_server(&dir, Some(mock.origin.clone()), &[], &[], &pool_json(5)).await;
+    let (code, body) = body_string(&server, &request("/api/v1/manga/1", "book_id=23")).await;
+    assert_eq!(code, 500);
+    assert!(body.contains("manga chapter: upstream rejected request"));
+    assert!(!body.contains("private upstream detail"));
+    assert_eq!(mock.requests().len(), 1);
 }

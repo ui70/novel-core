@@ -251,7 +251,17 @@ impl From<TransportError> for RegistrationError {
     fn from(error: TransportError) -> Self {
         match error {
             TransportError::CircuitOpen(reason) => Self::CircuitOpen(reason),
-            other => Self::Failed(format!("{other:?}")),
+            // Even local transport/cache errors must not expose raw URLs or
+            // response fragments across this boundary.
+            TransportError::Network(reason) => {
+                let category = match reason.as_str() {
+                    "dns" | "tls" | "proxy" | "timeout" | "connect" => &reason,
+                    "request deadline exceeded" => "timeout",
+                    _ => "transport",
+                };
+                Self::Failed(format!("Network({category:?})"))
+            }
+            TransportError::TooLarge(_) => Self::Failed("oversized registration response".into()),
         }
     }
 }
@@ -325,18 +335,17 @@ impl Registrar {
             .activate_premium(&device_id, &install_id, &di.device_type)
             .await;
 
-        let secret_key = match self.register_key(&device_id, &install_id).await {
-            Ok(k) => k,
-            Err(e @ RegistrationError::CircuitOpen(_)) => return Err(e),
-            Err(RegistrationError::Failed(e)) => {
-                // The device is still returned, but with an empty key it can
-                // decrypt nothing. The reason must reach the log: this used to
-                // go to a no-op `log_line`, which made the degradation
-                // invisible in `rust.log` and `logcat` alike.
-                log::warn!("registerKey failed (secret_key will be empty): {e}");
-                String::new()
-            }
-        };
+        // A device without a key cannot enter the pool. Retain the stage and
+        // a safe failure category so it isn't confused with the first host.
+        let secret_key = self
+            .register_key(&device_id, &install_id)
+            .await
+            .map_err(|e| match e {
+                RegistrationError::Failed(error) => RegistrationError::Failed(format!(
+                    "registered device has no secret key: register_key: {error}"
+                )),
+                refused => refused,
+            })?;
 
         let openudid = di.openudid;
         let now = crate::timeutil::now_string();
@@ -559,7 +568,8 @@ impl Registrar {
         device_id: &str,
         install_id: &str,
     ) -> Result<String, RegistrationError> {
-        let content = encrypt_register_key_request(device_id, None)?;
+        let content = encrypt_register_key_request(device_id, None)
+            .map_err(|_| "invalid registration identity".to_string())?;
 
         let mut parts = vec![
             "aid=1967".to_string(),
@@ -577,13 +587,18 @@ impl Registrar {
         let req_url =
             format!("https://reading.snssdk.com/reading/crypt/registerkey?{param_string}");
 
-        let post_json =
-            serde_json::to_vec(&json!({ "content": content })).map_err(|e| e.to_string())?;
+        let post_json = serde_json::to_vec(&json!({ "content": content }))
+            .map_err(|_| "invalid request".to_string())?;
         let compressed = gzip(&post_json);
         let sig_headers = self.sign.generate_headers(&param_string, Some(&compressed));
 
         let mut last_err = String::new();
-        for _attempt in 0..3 {
+        for attempt in 0..3 {
+            if attempt > 0
+                && !crate::upstream::budget::retry_pause(std::time::Duration::from_secs(1)).await
+            {
+                break;
+            }
             let mut headers = vec![
                 ("User-Agent".to_string(), "com.dragon.read".to_string()),
                 ("Content-Encoding".to_string(), "gzip".to_string()),
@@ -606,24 +621,29 @@ impl Registrar {
                 .await
             {
                 Ok(r) => r,
-                Err(e @ TransportError::CircuitOpen(_)) => return Err(e.into()),
-                Err(e) => {
-                    last_err = format!("{e:?}");
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                Err(TransportError::Network(reason)) => {
+                    let transient = matches!(reason.as_str(), "timeout" | "connect" | "transport");
+                    last_err = RegistrationError::from(TransportError::Network(reason)).to_string();
+                    if !transient {
+                        break;
+                    }
                     continue;
                 }
+                Err(e) => return Err(e.into()),
             };
             if resp.status != 200 {
                 last_err = format!("HTTP {}", resp.status);
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                // Don't immediately replay redirects, rejections or rate limits.
+                if resp.status < 500 && resp.status != 408 {
+                    break;
+                }
                 continue;
             }
 
             let rd: Value = match serde_json::from_slice(&resp.body) {
                 Ok(v) => v,
-                Err(e) => {
-                    last_err = format!("json: {e}");
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                Err(_) => {
+                    last_err = "json: invalid registration response".to_string();
                     continue;
                 }
             };
@@ -635,19 +655,16 @@ impl Registrar {
                 .to_string();
             if key.is_empty() {
                 last_err = "missing key field".to_string();
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 continue;
             }
             match decrypt_register_key(&key) {
                 Ok(dec) if !dec.is_empty() => return Ok(hex::encode_upper(dec)),
                 Ok(_) => {
                     last_err = "decrypt key: empty".to_string();
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     continue;
                 }
-                Err(e) => {
-                    last_err = format!("decrypt key: {e}");
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                Err(_) => {
+                    last_err = "invalid registration response".to_string();
                     continue;
                 }
             }
@@ -679,6 +696,21 @@ fn pick_str(v: &Value, keys: &[&str]) -> String {
         }
     }
     String::new()
+}
+
+#[test]
+fn registration_only_forwards_known_transport_categories() {
+    for reason in ["tls", "proxy", "dns", "timeout", "connect"] {
+        assert_eq!(
+            RegistrationError::from(TransportError::Network(reason.into())).to_string(),
+            format!("Network({reason:?})")
+        );
+    }
+    assert_eq!(
+        RegistrationError::from(TransportError::Network("private host and query".into()))
+            .to_string(),
+        r#"Network("transport")"#
+    );
 }
 
 #[cfg(test)]

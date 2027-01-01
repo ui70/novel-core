@@ -475,7 +475,7 @@ fn unified_network_policy() {
     let registrar = crate::device::register::Registrar::with_mock_origin(&origin.url).unwrap();
     let error = run(registrar.register()).unwrap_err();
     assert!(
-        error.starts_with("device_register: Network("),
+        error == r#"device_register: Network("proxy")"#,
         "registration network failure must remain diagnosable: {error}"
     );
     assert!(

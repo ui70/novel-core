@@ -87,6 +87,17 @@ pub(crate) fn policy() -> Policy {
 }
 
 impl Policy {
+    pub(crate) fn uses_explicit_proxy(&self) -> bool {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            self.proxy.is_some()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     pub(crate) fn configure(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         builder

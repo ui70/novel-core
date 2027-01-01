@@ -383,3 +383,61 @@ async fn cancelling_registration_does_not_start_a_second_immediate_attempt() {
     assert_eq!(upstream.requests().len(), 1);
     upstream.shutdown();
 }
+
+#[tokio::test]
+async fn registration_follows_same_origin_but_never_replays_identity_to_another_origin() {
+    let other = MockUpstream::start(|_| MockReply::status(200)).await;
+    let target = other.origin.clone();
+    let upstream = MockUpstream::start(move |req| {
+        let next = match req.path.as_str() {
+            common::DEVICE_REGISTER_PATH => "/moved".to_string(),
+            "/moved" => format!("{target}/cross-origin"),
+            _ => return MockReply::status(404),
+        };
+        MockReply {
+            status: 307,
+            headers: vec![("Location".to_string(), next)],
+            body: Vec::new(),
+        }
+    })
+    .await;
+    let dir = TempDir::new("registration-redirect");
+    let pool = DevicePool::with_mock_origin(dir.join("pool.json"), upstream.origin.clone())
+        .await
+        .unwrap();
+    assert_eq!(pool.get().await.unwrap_err(), "device_register: HTTP 307");
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].path, "/moved");
+    assert!(other.requests().is_empty());
+}
+
+#[tokio::test]
+async fn key_registration_rate_limit_is_reported_once_and_never_cached_as_a_device() {
+    let upstream = MockUpstream::start(|req| match req.path.as_str() {
+        "/reading/crypt/registerkey" => MockReply {
+            status: 429,
+            headers: Vec::new(),
+            body: b"private-response".to_vec(),
+        },
+        _ => common::identity_setup_reply(req).unwrap_or_else(|| MockReply::status(200)),
+    })
+    .await;
+    let dir = TempDir::new("registration-rate-limit");
+    let pool = DevicePool::with_mock_origin(dir.join("pool.json"), upstream.origin.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        pool.get().await.unwrap_err(),
+        "registered device has no secret key: register_key: HTTP 429"
+    );
+    assert_eq!(pool.ready_count().await, 0);
+    assert_eq!(
+        upstream
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/reading/crypt/registerkey")
+            .count(),
+        1
+    );
+}
