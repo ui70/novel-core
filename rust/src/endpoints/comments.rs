@@ -6,7 +6,8 @@ use serde_json::{json, Value};
 
 use crate::endpoints::base::{
     reading724_large_screen_params, reading724_params, reading724_with, set_param, Upstream,
-    UpstreamMode, UpstreamRequestSpec, CONTENT_TYPE_JSON, HOST_FQNOVEL, HOST_FQNOVELC,
+    UpstreamMode, UpstreamRequestSpec, CONTENT_TYPE_JSON, HOST_FQNOVEL, HOST_FQNOVELA,
+    HOST_FQNOVELC,
 };
 use crate::endpoints::book::{reading_list_headers, KLINK_EGDI};
 use crate::endpoints::util::{clean_item_ids, default_val, int_default};
@@ -555,15 +556,23 @@ fn handle_playlet_danmaku<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a,
         if series_id.is_empty() {
             return Err(ApiError::BadRequest("缺少series_id参数".to_string()));
         }
-        let duration_ms = match params.get_str("playlet_item_duration") {
-            v if v.is_empty() => 0,
-            v => int_default(&v, 0).saturating_mul(1000),
+        // Playback often starts before the decoder reports its duration.
+        // A zero-length window can look like a successful terminal page.
+        let seconds = int_default(&params.get_str("playlet_item_duration"), 0);
+        let duration_ms = if seconds > 0 {
+            seconds.min(86_400) * 1000
+        } else {
+            3_600_000
         };
-        let mut body = json!({
+        let body = json!({
+            "aid": 8662,
+            "compliance_status": 0,
+            "cursor": params.get_str("cursor"),
             "business_param": {
                 "book_id": series_id,
                 "playlet_item_duration": duration_ms,
-                "start_offset_time": int_default(&params.get_str("start_offset_time"), 0),
+                "start_offset_time": int_default(&params.get_str("start_offset_time"), 0).max(0),
+                "need_danmaku_guide_type": [1, 3, 4, 2],
             },
             "comment_source": 601,
             "comment_type": 20,
@@ -573,15 +582,14 @@ fn handle_playlet_danmaku<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a,
             "server_channel": 1000,
             "sort": 1,
         });
-        set_if_nonempty(&mut body, "cursor", &params.get_str("cursor"));
-
-        Upstream::new(ctx.up.clone())
-            .device_post_json(
-                format!("{BOOK_REVIEWS_PATH}{}/v1/", go_path_escape(&vid)),
-                reading724_params(),
-                &body,
-            )
-            .await
+        let path = format!("{BOOK_REVIEWS_PATH}{}/v1/", go_path_escape(&vid));
+        // This list belongs to the short-video client. Using the ordinary
+        // reading transport can yield HTTP 200 with Code=110001 and no data.
+        let bytes = serde_json::to_vec(&body).map_err(|e| ApiError::Internal(e.to_string()))?;
+        let raw = Upstream::new(ctx.up.clone())
+            .v5_playback(&format!("{HOST_FQNOVELA}{path}"), &bytes)
+            .await?;
+        crate::endpoints::util::raw_json(&raw)
     })
 }
 
