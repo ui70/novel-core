@@ -869,3 +869,45 @@ async fn comic_refusals_keep_only_safe_codes_on_both_paths() {
         }
     }
 }
+
+#[tokio::test]
+async fn two_empty_book_routes_use_image_reader_once_and_validate_before_download() {
+    for (id, code, expected) in [("2", 0, 200), ("3", 0, 500), ("2", 110, 500)] {
+        let dir = TempDir::new("manga-reader");
+        let mock = MockUpstream::start(move |req| {
+            if req.path.contains("/origin/") {
+                return MockReply {
+                    body: fixture_bytes(&fixture()["manga_image"], "large_wire_b64"),
+                    ..MockReply::status(200)
+                };
+            }
+            if req.path == "/api/novel/book/reader/content/v1" {
+                let f = fixture();
+                let image = &f["manga_image"];
+                let payload = serde_json::json!({
+                    "book_id": "23", "item_id": id, "encrypt_key": image["key_hex"],
+                    "picInfos": [{"picUrl": image["url_png"]}]
+                });
+                return MockReply::json(serde_json::json!({
+                    "code": code, "data": {"content": payload.to_string()}
+                }));
+            }
+            MockReply::status(200)
+        })
+        .await;
+        let server = build_server(&dir, Some(mock.origin.clone()), &[], &[], &pool_json(5)).await;
+        let (status, body) = body_string(&server, &request("/api/v1/manga/2", "book_id=23")).await;
+        assert_eq!(status, expected, "{body}");
+        let calls = mock.requests();
+        assert_eq!(calls.len(), if expected == 200 { 4 } else { 3 });
+        assert_eq!(calls[2].path, "/api/novel/book/reader/content/v1");
+        assert!(calls[2].query.contains("item_id=2"));
+        if expected == 200 {
+            assert!(body.contains("/src/"), "{body}");
+        } else if code == 110 {
+            assert!(body.contains("code=110"), "{body}");
+        } else {
+            assert!(body.contains("chapter mismatch"), "{body}");
+        }
+    }
+}

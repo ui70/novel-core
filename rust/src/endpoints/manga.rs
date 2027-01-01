@@ -939,6 +939,45 @@ async fn fallback_from_full_chapter(
     if !matches!(result, Ok(None)) {
         diagnostics::record(trace, "fallback", bytes, result.as_ref().err());
     }
+    // Both book endpoints can return HTTP 200 with no chapter at all.
+    // Only then try the image-capable reader already used by content.
+    // Never route around a refusal, missing identity or transport failure.
+    if failure.message() == "manga chapter: empty response"
+        && bytes == Some(0)
+        && result
+            .as_ref()
+            .is_err_and(|e| e.message() == "manga chapter: empty response")
+    {
+        let reader = async {
+            let root = super::dhcontent::fetch_novel_reader_content(ctx, item_id)
+                .await
+                .map_err(|err| match err.message() {
+                    "HTTP 401" | "HTTP 403" | "HTTP 429" => ApiError::internal(format!(
+                        "manga chapter: upstream rejected request (code={})",
+                        &err.message()[5..]
+                    )),
+                    _ => ApiError::internal("manga chapter: reader unavailable"),
+                })?;
+            let item = response::primary(&root, item_id, book_id)?;
+            let content = item["content"].as_str().ok_or_else(|| failure.clone())?;
+            // Reader also serves prose. Only accept a structured comic chapter.
+            let payload = chapter_payload(content).ok_or_else(|| failure.clone())?;
+            response::check_item(&payload, item_id, book_id)?;
+            let pages = parse_and_download(ctx, payload, show_html)
+                .await
+                .ok_or_else(|| ApiError::internal("manga images: no usable pages"))?;
+            if let Some(missing) = pages["failed_pages"].as_array() {
+                log::warn!(
+                    "manga trace request={trace} stage=reader missing_pages={}",
+                    missing.len()
+                );
+            }
+            Ok(pages)
+        }
+        .await;
+        diagnostics::record(trace, "reader", None, reader.as_ref().err());
+        return reader;
+    }
     result?.ok_or(failure)
 }
 
