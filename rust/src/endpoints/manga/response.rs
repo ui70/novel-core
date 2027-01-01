@@ -15,6 +15,7 @@ pub(super) fn parse(raw: &[u8]) -> ApiResult<Value> {
 }
 
 fn check_status(value: &Value) -> ApiResult<()> {
+    let mut refusal = None;
     let mut rejected = value["success"] == false;
     for envelope in [value, &value["BaseResp"], &value["base_resp"]] {
         for key in ["code", "Code", "StatusCode", "status_code"] {
@@ -30,9 +31,15 @@ fn check_status(value: &Value) -> ApiResult<()> {
                         "manga chapter: upstream rejected request (code=110)",
                     ))
                 }
+                Some(n @ (401 | 403 | 429)) => refusal = Some(n),
                 _ => rejected = true,
             }
         }
+    }
+    if let Some(code) = refusal {
+        return Err(ApiError::internal(format!(
+            "manga chapter: upstream rejected request (code={code})"
+        )));
     }
     if rejected {
         return Err(ApiError::internal(

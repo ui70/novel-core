@@ -20,8 +20,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::endpoints::base::{
-    dragon_read_headers, Upstream, UpstreamMode, UpstreamRequestSpec, HOST_FQNOVELC,
-    UA_WINDOWS_BROWSER,
+    dragon_read_headers, Upstream, UpstreamMode, UpstreamRequestSpec, UA_WINDOWS_BROWSER,
 };
 use crate::endpoints::content::build_content_url;
 use crate::endpoints::full;
@@ -841,18 +840,28 @@ static NAMED_ENTITIES: Lazy<HashMap<String, String>> = Lazy::new(|| {
 });
 
 fn chapter_url(item_id: &str, book_id: &str, api_type: &str) -> String {
-    let legacy = build_content_url(&go_query_escape(item_id), api_type);
+    let item = go_query_escape(item_id);
     if book_id.is_empty() {
-        return legacy;
+        return build_content_url(&item, api_type);
     }
-    let book = go_query_escape(book_id);
     if api_type != "full" {
-        return legacy.replacen("&book_id=0&", &format!("&book_id={book}&"), 1);
+        let book = go_query_escape(book_id);
+        return build_content_url(&item, api_type).replacen(
+            "&book_id=0&",
+            &format!("&book_id={book}&"),
+            1,
+        );
     }
-    // Reuse the device-bound query template. The book-aware reader has
-    // a distinct host and no trailing slash; both matter before signing.
-    let (_, query) = legacy.split_once('?').expect("content URL template");
-    format!("{HOST_FQNOVELC}/reading/reader/full/v?{query}&book_id={book}&req_type=0")
+    let base = super::book::comic_url(
+        "/reading/reader/full/v",
+        book_id,
+        &[
+            ("req_type", "0"),
+            ("unlock_mode", "0"),
+            ("key_register_ts", "0"),
+        ],
+    );
+    format!("{base}&item_id={item}")
 }
 
 async fn chapter_images(
@@ -1004,8 +1013,9 @@ mod manga_image_fixture {
             url.starts_with("https://api5-normal-sinfonlinec.fqnovel.com/reading/reader/full/v?")
         );
         assert!(url.contains("&device_id={device_id}&"));
-        assert!(url.contains("&item_id=2%26item_id%3D1&"));
-        assert!(url.ends_with("&book_id=23%26req_type%3D1&req_type=0"));
+        assert!(url.ends_with("&book_id=23%26req_type%3D1&item_id=2%26item_id%3D1"));
+        assert!(chapter_url("{device_id}", "{cdid}", "full")
+            .ends_with("&book_id=%7Bcdid%7D&item_id=%7Bdevice_id%7D"));
     }
 
     fn fixture() -> Value {

@@ -66,17 +66,23 @@ fn random_chars(alphabet: &[u8], n: usize) -> String {
     String::from_utf8(bytes).unwrap_or_default()
 }
 
-// Both comic metadata calls use the existing signed reading client. Keep the
-// request shape separate from legacy novel/audio directories (book_type=0).
+// Append caller-controlled IDs after expanding the fixed query template.
+// encode_query restores device placeholders, which IDs must never introduce.
+pub(super) fn comic_url(path: &str, book_id: &str, fields: &[(&str, &str)]) -> String {
+    let mut params = reading724_with(&[("klink_egdi", KLINK_EGDI), ("cdid", "{cdid}")]);
+    params.extend(fields.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())));
+    let base = crate::endpoints::util::build_upstream_url(HOST_FQNOVELC, path, &params);
+    format!("{base}&book_id={}", go_query_escape(book_id))
+}
+
 fn comic_book_request(book_id: &str, directory: bool) -> UpstreamRequestSpec {
-    let mut query = vec![
-        ("book_id", book_id),
-        ("klink_egdi", KLINK_EGDI),
-        ("cdid", "{cdid}"),
-    ];
+    let mut query = vec![];
     let path = if directory {
         query.extend([
             ("book_type", "1"),
+            ("book_info_md5", ""),
+            ("catalog_data_md5", ""),
+            ("item_data_list_md5", ""),
             ("need_version", "false"),
             ("unlock_mode", "0"),
             ("ug_lock_mode", "0"),
@@ -88,9 +94,7 @@ fn comic_book_request(book_id: &str, directory: bool) -> UpstreamRequestSpec {
     };
     UpstreamRequestSpec {
         mode: UpstreamMode::DeviceSigned,
-        host: HOST_FQNOVELC.to_string(),
-        path: path.to_string(),
-        params: reading724_with(&query),
+        raw_url: Some(comic_url(path, book_id, &query)),
         headers: reading_list_headers(),
         ..Default::default()
     }

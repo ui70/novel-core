@@ -629,6 +629,16 @@ async fn chapter_exchange(
             assert_eq!(calls[0].path, "/reading/reader/full/v");
             check_param("item_id", "2");
             check_param("req_type", "0");
+            check_param("unlock_mode", "0");
+            check_param("key_register_ts", "0");
+            for name in ["iid", "device_id", "cdid", "klink_egdi", "version_name"] {
+                assert!(
+                    params
+                        .iter()
+                        .any(|(k, v)| k == name && !v.is_empty() && !v.contains('{')),
+                    "{name}"
+                );
+            }
         }
     } else {
         assert_eq!(calls[0].path, "/reading/reader/full/v/");
@@ -833,4 +843,25 @@ async fn conflicting_book_or_nested_chapter_ids_stop_before_images_or_retry() {
         chapter_exchange("book_id=23", MockReply::status(200), Some(fallback)).await;
     assert_eq!(status, 500, "{body}");
     assert!(body.contains("book mismatch") && !body.contains("private-page"));
+}
+
+#[tokio::test]
+async fn comic_refusals_keep_only_safe_codes_on_both_paths() {
+    for code in [401, 403, 429] {
+        let refused = serde_json::json!({"base_resp":{"status_code":code.to_string()}, "message":"private", "content":PAGE});
+        for (primary, fallback) in [
+            (MockReply::json(serde_json::json!({"data":refused})), None),
+            (
+                MockReply::status(200),
+                Some(MockReply::json(
+                    serde_json::json!({"data":{"item_infos":{"2":refused}}}),
+                )),
+            ),
+        ] {
+            let (status, body) = chapter_exchange("book_id=23", primary, fallback).await;
+            assert_eq!(status, 500);
+            assert!(body.contains(&format!("upstream rejected request (code={code})")));
+            assert!(!body.contains("private"));
+        }
+    }
 }

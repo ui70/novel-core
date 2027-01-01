@@ -328,6 +328,9 @@ async fn comic_metadata_uses_signed_detail_and_ordered_comic_directory() {
         } else {
             assert_eq!(q["book_type"], "1");
             assert_eq!(q["need_version"], "false");
+            for name in ["book_info_md5", "catalog_data_md5", "item_data_list_md5"] {
+                assert_eq!(q[name], "");
+            }
             assert_eq!(q["ug_lock_mode"], "0");
             assert_eq!(q["unlock_mode"], "0");
         }

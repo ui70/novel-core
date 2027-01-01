@@ -452,10 +452,12 @@ impl Registrar {
         let raw = resp.body;
         let rd: Value = serde_json::from_slice(&raw)
             .map_err(|_| "json: invalid registration response".to_string())?;
-        let device_id = pick_str(&rd, &["device_id_str", "device_id"]);
-        let install_id = pick_str(&rd, &["install_id_str", "install_id"]);
+        let device_id = registration_id(&rd, &["device_id_str", "device_id"]);
+        let install_id = registration_id(&rd, &["install_id_str", "install_id"]);
+        // Both IDs are interpolated into subsequent registration queries.
+        // Validate the upstream response before sending either value onward.
         if device_id.is_empty() || install_id.is_empty() {
-            return Err("bad response: missing device identity".to_string().into());
+            return Err("bad response: invalid device identity".to_string().into());
         }
         Ok((device_id, install_id))
     }
@@ -679,23 +681,37 @@ pub fn md5_hex(s: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
-fn pick_str(v: &Value, keys: &[&str]) -> String {
-    for k in keys {
-        if let Some(val) = v.get(*k) {
-            if let Some(s) = val.as_str() {
-                if !s.is_empty() {
-                    return s.to_string();
-                }
-                continue;
+fn registration_id(v: &Value, keys: &[&str]) -> String {
+    for key in keys {
+        match v.get(*key) {
+            None | Some(Value::Null) => continue,
+            Some(Value::String(id)) if id.is_empty() => continue,
+            Some(Value::String(id))
+                if id.len() <= 32
+                    && id.bytes().all(|b| b.is_ascii_digit())
+                    && id.bytes().any(|b| b != b'0') =>
+            {
+                return id.clone();
             }
-            if let Some(s) = crate::json::value_to_string(val) {
-                if !s.is_empty() {
-                    return s;
-                }
+            Some(Value::Number(n)) if n.as_u64().is_some_and(|id| id > 0) => {
+                return n.to_string();
             }
+            _ => break,
         }
     }
     String::new()
+}
+
+#[test]
+fn registration_ids_preserve_integer_fallback_without_truncating_floats() {
+    let keys = &["device_id_str", "device_id"];
+    assert_eq!(
+        registration_id(&json!({"device_id_str":"", "device_id":u64::MAX}), keys),
+        u64::MAX.to_string()
+    );
+    for invalid in [json!(1.5), json!(-1), json!("1".repeat(33)), json!("000")] {
+        assert!(registration_id(&json!({"device_id":invalid}), keys).is_empty());
+    }
 }
 
 #[test]

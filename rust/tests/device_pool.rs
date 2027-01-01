@@ -441,3 +441,37 @@ async fn key_registration_rate_limit_is_reported_once_and_never_cached_as_a_devi
         1
     );
 }
+
+#[tokio::test]
+async fn invalid_registration_ids_stop_before_follow_up_requests() {
+    for (device, install) in [("0", "123"), ("123", "45&extra=private")] {
+        let upstream = MockUpstream::start(move |_| {
+            MockReply::json(serde_json::json!({
+                "device_id_str": device,
+                "install_id_str": install,
+            }))
+        })
+        .await;
+        let dir = TempDir::new("invalid-registration-id");
+        let pool = DevicePool::with_mock_origin(dir.join("pool.json"), upstream.origin.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            pool.get().await.unwrap_err(),
+            "device_register: bad response: invalid device identity"
+        );
+        assert_eq!(upstream.requests().len(), 1);
+        assert_eq!(pool.ready_count().await, 0);
+        assert!(!pool
+            .get_by_id("private")
+            .await
+            .unwrap_err()
+            .contains("private"));
+        assert!(!pool
+            .get_excluding("private")
+            .await
+            .unwrap_err()
+            .contains("private"));
+        upstream.shutdown();
+    }
+}
