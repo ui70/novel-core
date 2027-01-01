@@ -45,6 +45,8 @@ pub(super) async fn download_pictures(
     key_bytes: &[u8],
     pic_infos: &[MangaPicInfo],
 ) -> Vec<Option<(usize, String)>> {
+    // Bound additional gateway retries across all pages, even on a CDN outage.
+    let extra = &std::sync::atomic::AtomicUsize::new(12);
     let indexed: Vec<(usize, &MangaPicInfo)> = pic_infos.iter().enumerate().collect();
     bounded_map(
         &indexed,
@@ -53,7 +55,7 @@ pub(super) async fn download_pictures(
             if pic.pic_url.is_empty() {
                 return None;
             }
-            let enc = download_image(ctx, &pic.pic_url).await?;
+            let enc = download_image(ctx, &pic.pic_url, extra).await?;
             let dec = decrypt_manga_image(&enc, key_bytes).ok()?;
             if dec.is_empty() {
                 return None;

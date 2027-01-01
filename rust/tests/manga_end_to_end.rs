@@ -911,3 +911,47 @@ async fn two_empty_book_routes_use_image_reader_once_and_validate_before_downloa
         }
     }
 }
+
+#[tokio::test]
+async fn only_missing_gateway_pages_retry_and_attempts_are_bounded() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let f = &fixture()["manga_image"];
+    let image = fixture_bytes(f, "wire_b64");
+    let chapter = chapter_body(
+        &[
+            "https://p3-novel.byteimg.com/origin/good",
+            "https://p3-novel.byteimg.com/origin/busy",
+            "https://p3-novel.byteimg.com/origin/down",
+            "https://p3-novel.byteimg.com/origin/denied",
+        ],
+        f["key_hex"].as_str().unwrap(),
+    );
+    let busy = AtomicUsize::new(0);
+    let mock = MockUpstream::start(move |req| match req.path.as_str() {
+        "/origin/busy" if busy.fetch_add(1, Ordering::Relaxed) < 2 => MockReply::status(503),
+        "/origin/down" => MockReply::status(502),
+        "/origin/denied" => MockReply::status(403),
+        "/origin/good" | "/origin/busy" => MockReply {
+            body: image.clone(),
+            ..MockReply::status(200)
+        },
+        _ => MockReply::json(serde_json::json!({"data":{"content":chapter}})),
+    })
+    .await;
+    let dir = TempDir::new("manga-gateway");
+    let server = build_server(&dir, Some(mock.origin.clone()), &[], &[], &pool_json(5)).await;
+    let (status, body) = body_string(&server, &request("/api/v1/manga/1", "")).await;
+    assert_eq!(status, 200, "{body}");
+    let data: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(data["failed_pages"], serde_json::json!([3, 4]));
+    let calls = mock.requests();
+    for (path, expected) in [("good", 1), ("busy", 3), ("down", 4), ("denied", 1)] {
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|r| r.path == format!("/origin/{path}"))
+                .count(),
+            expected
+        );
+    }
+}

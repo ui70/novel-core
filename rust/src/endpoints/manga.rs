@@ -289,11 +289,17 @@ async fn write_image_once(path: &std::path::Path, image: &[u8]) -> Result<(), St
     Ok(())
 }
 
-/// Retry a transient CDN failure once under the existing deadline. CDN
+/// Keep retries inside the request deadline and the chapter budget. CDN
 /// authorization errors must never trigger device retirement or a retry of
 /// the same rejected URL. Keep signed URLs out of logs and error responses.
-async fn download_image(ctx: &Ctx, url: &str) -> Option<Vec<u8>> {
+async fn download_image(
+    ctx: &Ctx,
+    url: &str,
+    extra: &std::sync::atomic::AtomicUsize,
+) -> Option<Vec<u8>> {
     use crate::upstream::client::{ClientError, UpstreamRequest};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
     let req = UpstreamRequest {
         url: url.to_owned(),
         no_sign: true,
@@ -304,15 +310,29 @@ async fn download_image(ctx: &Ctx, url: &str) -> Option<Vec<u8>> {
         ctx.up
             .do_request_capped(&req, crate::upstream::http::API_BODY_LIMIT_BYTES)
     };
-    let wait = match fetch().await {
-        Ok((bytes, _)) => return Some(bytes),
-        Err(ClientError::Transient { retry_after, .. }) => {
-            retry_after.unwrap_or(std::time::Duration::from_millis(200))
+    for delay in [200, 800, 2000] {
+        let (message, retry_after) = match fetch().await {
+            Ok((bytes, _)) => return Some(bytes),
+            Err(ClientError::Transient {
+                message,
+                retry_after,
+            }) => (message, retry_after),
+            Err(_) => return None,
+        };
+        // Keep the original single retry for rate limits and transport errors.
+        // Only short-lived gateway failures justify more attempts.
+        if delay != 200
+            && (!matches!(message.as_str(), "HTTP 502" | "HTTP 503" | "HTTP 504")
+                || extra
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .is_err())
+        {
+            return None;
         }
-        Err(_) => return None,
-    };
-    if !crate::upstream::budget::retry_pause(wait).await {
-        return None;
+        let wait = Duration::from_millis(delay).max(retry_after.unwrap_or_default());
+        if !crate::upstream::budget::retry_pause(wait).await {
+            return None;
+        }
     }
     fetch().await.ok().map(|(bytes, _)| bytes)
 }
@@ -975,7 +995,9 @@ async fn fallback_from_full_chapter(
             Ok(pages)
         }
         .await;
-        diagnostics::record(trace, "reader", None, reader.as_ref().err());
+        if !matches!(&reader, Ok(pages) if pages["failed_pages"].is_array()) {
+            diagnostics::record(trace, "reader", None, reader.as_ref().err());
+        }
         return reader;
     }
     result?.ok_or(failure)
