@@ -12,16 +12,16 @@ const points = computed(() => {
     return samples.get(minute) ?? { minute, requests: 0, errors: 0 }
   })
 })
-const ceiling = computed(() => Math.max(1, Math.ceil(Math.max(...points.value.map(p => p.requests)) / 4)) * 4)
-const x = (index: number) => index * 100 / (range.value - 1)
-const y = (value: number) => 100 - value * 100 / ceiling.value
-const line = (field: 'requests' | 'errors') => points.value.map((p, i) => x(i) + ',' + y(p[field])).join(' ')
+const peak = computed(() => Math.max(...points.value.map(p => p.requests)))
+const ceiling = computed(() => Math.max(1, Math.ceil(peak.value / 4)) * 4)
+const x = (index: number) => (index + 0.5) * 100 / range.value
+const height = (value: number) => value ? 'max(2px, ' + value * 100 / ceiling.value + '%)' : '0'
 const labels = computed(() => [0, 1, 2, 3, 4].map(i => Math.round(i * (range.value - 1) / 4)))
 const point = computed(() => cursor.value === undefined ? undefined : points.value[cursor.value])
 
 function locate(event: PointerEvent) {
   const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
-  cursor.value = Math.round((event.clientX - rect.left) / rect.width * (range.value - 1))
+  cursor.value = Math.max(0, Math.min(range.value - 1, Math.floor((event.clientX - rect.left) / rect.width * range.value)))
 }
 
 function step(direction: number) {
@@ -47,17 +47,12 @@ function step(direction: number) {
       <div v-for="n in [0, 1, 2, 3, 4]" :key="n" class="gridline" :style="{bottom: n * 25 + '%'}">
         <small>{{ Intl.NumberFormat('en', {notation:'compact'}).format(ceiling * n / 4) }}</small>
       </div>
-      <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-        <defs>
-          <linearGradient id="fill" x1="0" x2="0" y1="0" y2="1">
-            <stop stop-color="currentColor" stop-opacity=".24" />
-            <stop offset="1" stop-color="currentColor" stop-opacity=".02" />
-          </linearGradient>
-        </defs>
-        <polygon fill="url(#fill)" :points="'0,100 ' + line('requests') + ' 100,100'" />
-        <polyline :points="line('requests')" stroke="currentColor" />
-        <polyline v-if="!errorsOnly && points.some(p => p.errors)" :points="line('errors')" stroke="var(--red)" />
-      </svg>
+      <div class="bars" aria-hidden="true">
+        <div v-for="(sample, i) in points" :key="sample.minute" :class="{highlight: i === cursor || sample.requests === peak}">
+          <i v-if="!errorsOnly" :style="{height:height(sample.requests)}" />
+          <i class="failed" :style="{height:height(sample.errors)}" />
+        </div>
+      </div>
       <small v-for="i in labels" :key="i" class="tick" :style="{left:x(i)+'%'}">
         {{ time(points[i].minute, false) }}
       </small>
@@ -74,15 +69,20 @@ function step(direction: number) {
 </template>
 
 <style scoped>
-.legend, .legend span { display:flex; align-items:center; gap:18px; color:var(--muted); font-size:12px }
+.legend, .legend span { display:flex; align-items:center; gap:16px; color:var(--muted); font-size:12px }
 .legend span { gap:6px }
-.legend span::before { content:''; background:var(--accent); width:8px; height:8px; border-radius:50% }
+.legend span::before { content:''; background:var(--accent); width:6px; height:12px; border-radius:2px }
 .legend .error-key::before { background:var(--red) }
-.plot.errors svg { color:var(--red) }
+.plot.errors { --accent:var(--red) }
 .legend small { margin-left:auto }
-.plot { position:relative; height:174px; margin:29px 19px 32px 35px; cursor:crosshair; touch-action:pan-y }
-.plot svg { position:absolute; width:100%; height:100%; color:var(--accent); overflow:visible }
-polyline { fill:none; stroke-width:2; stroke-linejoin:round; vector-effect:non-scaling-stroke }
+.plot { position:relative; height:164px; margin:32px 16px 32px 36px; cursor:crosshair; touch-action:pan-y }
+.bars { position:absolute; inset:0; display:flex }
+.bars div { position:relative; flex:1 }
+.bars i { position:absolute; bottom:0; inset-inline:0; margin:auto; width:min(65%,12px); border-radius:4px 4px 0 0;
+  background:color-mix(in srgb,var(--accent) 55%,var(--panel)) }
+.highlight i { background:var(--accent) }
+.bars .failed { background:var(--red) }
+.errors .bars div:not(.highlight) i { opacity:.6 }
 .gridline { position:absolute; width:100%; border-top:1px dashed var(--line) }
 .plot small { white-space:nowrap }
 .gridline small { position:absolute; right:calc(100% + 10px); transform:translateY(-50%) }

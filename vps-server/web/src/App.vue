@@ -24,18 +24,21 @@ import Security from './Security.vue'
 import MonitorPage from './Monitor.vue'
 
 const nav = [
-  { id: 'overview', name: '运行概览', icon: LayoutDashboard, keywords: '首页 卡片 趋势 安装面板' },
-  { id: 'monitor', name: '监控看板', icon: Activity, keywords: '请求 流量 延迟 上游 资源 可用率 趋势' },
-  { id: 'instances', name: '实例管理', icon: Layers, keywords: '访问策略 限流 封禁 备注' },
-  { id: 'devices', name: '设备池', icon: Smartphone, keywords: '设备池监控 设备状态 健康 容量 补充 趋势 事件日志 诊断' },
-  { id: 'requests', name: '请求统计', icon: ChartNoAxesCombined, keywords: '历史对比 接口性能 上游调用 熔断器 错误分析 流量 资源排行' },
-  { id: 'cache', name: '缓存管理', icon: HardDrive, keywords: '媒体 清理 磁盘空间' },
-  { id: 'system', name: '系统监控', icon: Monitor, keywords: 'CPU 内存 磁盘 网络' },
-  { id: 'logs', name: '日志中心', icon: ScrollText, keywords: '请求日志 异常日志 告警历史 通知记录 操作审计' },
-  { id: 'operations', name: '运维中心', icon: Wrench, keywords: '服务可用率 排空 过载 诊断 备份 恢复 迁移 自动化任务 重启记录' },
-  { id: 'security', name: '管理员安全', icon: ShieldCheck, keywords: '密码 两步验证 会话 登录保护 IP 封禁 解封' },
-  { id: 'settings', name: '服务设置', icon: Settings2, keywords: '停用服务 限流 并发 排队 超时 告警 配置版本 Telegram 日报 每日运行报告 出口 IP 代理 HTTP HTTPS SOCKS5 SOCKS5h' },
+  { id: 'overview', group: '概览', name: '运行概览', icon: LayoutDashboard, keywords: '首页 卡片 趋势 安装面板' },
+  { id: 'monitor', group: '概览', name: '监控看板', icon: Activity, keywords: '请求 流量 延迟 上游 资源 可用率 趋势' },
+  { id: 'instances', group: '资源管理', name: '实例管理', icon: Layers, keywords: '访问策略 限流 封禁 备注' },
+  { id: 'devices', group: '资源管理', name: '设备池', icon: Smartphone, keywords: '设备池监控 设备状态 健康 容量 补充 趋势 事件日志 诊断' },
+  { id: 'requests', group: '监控与运维', name: '请求统计', icon: ChartNoAxesCombined, keywords: '历史对比 接口性能 上游调用 熔断器 错误分析 流量 资源排行' },
+  { id: 'cache', group: '资源管理', name: '缓存管理', icon: HardDrive, keywords: '媒体 清理 磁盘空间' },
+  { id: 'system', group: '监控与运维', name: '系统监控', icon: Monitor, keywords: 'CPU 内存 磁盘 网络' },
+  { id: 'logs', group: '监控与运维', name: '日志中心', icon: ScrollText, keywords: '请求日志 异常日志 告警历史 通知记录 操作审计' },
+  { id: 'operations', group: '监控与运维', name: '运维中心', icon: Wrench, keywords: '服务可用率 排空 过载 诊断 备份 恢复 迁移 自动化任务 重启记录' },
+  { id: 'security', group: '系统设置', name: '管理员安全', icon: ShieldCheck, keywords: '密码 两步验证 会话 登录保护 IP 封禁 解封' },
+  { id: 'settings', group: '系统设置', name: '服务设置', icon: Settings2, keywords: '停用服务 限流 并发 排队 超时 告警 配置版本 Telegram 日报 每日运行报告 出口 IP 代理 HTTP HTTPS SOCKS5 SOCKS5h' },
 ]
+const sections = [...new Set(nav.map(page => page.group))].map(name => ({
+  name, pages:nav.filter(page => page.group === name),
+}))
 const narrow = window.matchMedia('(max-width:980px)')
 const mobile = ref(narrow.matches)
 function resize() { mobile.value = narrow.matches }
@@ -100,9 +103,12 @@ function confirmToggle() {
     <aside v-else-if="data">
       <div class="brand"><span class="logo"></span>Novel Core</div>
       <nav aria-label="主导航">
-        <a v-for="n in nav" :key="n.id" :href="'#' + n.id" :aria-current="current.id === n.id ? 'page' : undefined">
-          <component :is="n.icon" />{{ n.name }}
-        </a>
+        <div v-for="section in sections" :key="section.name" class="nav-group">
+          <span>{{ section.name }}</span>
+          <a v-for="n in section.pages" :key="n.id" :href="'#' + n.id" :aria-current="current.id === n.id ? 'page' : undefined">
+            <component :is="n.icon" />{{ n.name }}
+          </a>
+        </div>
       </nav>
       <div class="server"><Server /><div>novel-core-server<small>版本 {{ data.version }}</small></div></div>
     </aside>

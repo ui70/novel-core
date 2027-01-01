@@ -61,8 +61,8 @@ function save() {
   <header class="overview-title">
     <h1>运行概览</h1>
     <div>
-      <InstallPanel v-if="!mobile" />
-      <button :class="mobile ? 'link' : 'secondary'" aria-label="自定义卡片" @click="reset(visible); editing = true">
+      <InstallPanel v-if="!mobile" labeled />
+      <button :class="mobile ? 'link' : 'primary'" aria-label="自定义卡片" @click="reset(visible); editing = true">
         <component :is="mobile ? SlidersHorizontal : LayoutGrid" />{{ mobile ? '自定义' : '自定义卡片' }}
       </button>
     </div>

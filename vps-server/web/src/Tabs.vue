@@ -12,19 +12,14 @@ defineProps<{options: string[]; label: string; compact?:Record<string,string>}>(
 </template>
 
 <style scoped>
-.tabs { display:flex; gap:4px; flex-wrap:wrap; padding:4px; border-radius:12px; background:color-mix(in srgb,var(--line) 60%,var(--bg)); width:fit-content }
-button { font-weight:500; color:var(--muted); font-size:13px; padding:8px 16px; border-radius:9px }
-button:hover { color:var(--accent) }
-button[aria-pressed="true"] { color:var(--accent); background:var(--panel); font-weight:650; box-shadow:0 1px 4px #16274412 }
+.tabs { display:flex; gap:20px; overflow-x:auto; border-bottom:1px solid var(--line); scrollbar-width:thin }
+button { flex:none; padding:8px 0 12px; font-weight:500; color:var(--muted); border-bottom:2px solid transparent }
+button:focus-visible { outline-offset:-2px }
+button[aria-pressed="true"] { color:var(--ink); border-color:var(--accent) }
 .short { display:none }
-@media(max-width:980px) {
-  .tabs { display:flex; width:100%; min-width:0; flex-wrap:nowrap;
-    gap:4px; padding:4px; background:color-mix(in srgb,var(--line) 78%,var(--bg)); border-radius:14px }
-  .tabs button { flex:1 1 0; font-size:clamp(13px,.95rem,5vw); padding:8px 1px; min-height:39px; border-radius:11px }
-  .tabs button:focus-visible { outline-offset:-2px }
-  .tabs button[aria-pressed="true"] { color:var(--accent); background:var(--panel) }
-}
 @media(max-width:650px) {
+  .tabs { gap:16px }
+  button { min-height:44px }
   .full { display:none }
   .short { display:inline }
 }

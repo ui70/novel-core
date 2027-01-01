@@ -83,7 +83,7 @@ function usage(key: string) {
           <b>{{ row.note || shortKey(row.key) }}</b>
           <small>{{ fmt(row.requests) }} 次请求 · {{ !row.last_seen ? '未访问' : data.now - row.last_seen < 10 ? '刚刚' : duration(data.now - row.last_seen) + '前' }}</small>
         </span>
-        <span class="badge" :class="{idle: !row.banned && activity(row.key) !== '活跃', warn:row.banned}">{{ row.banned ? '已封禁' : activity(row.key) }}</span>
+        <span class="badge" :class="{idle: !row.banned && activity(row.key) !== '活跃', bad:row.banned}">{{ row.banned ? '已封禁' : activity(row.key) }}</span>
         <ChevronRight class="chevron" />
       </button>
     </div>
@@ -96,7 +96,7 @@ function usage(key: string) {
               <button class="key" @click="selected = row.key">{{ shortKey(row.key) }}</button>
               <small v-if="row.note" :title="row.note">{{ row.note }}</small>
             </td>
-            <td><span class="badge" :class="{idle: !row.banned && activity(row.key) !== '活跃', warn:row.banned}">{{ row.banned ? '已封禁' : activity(row.key) }}</span></td>
+            <td><span class="badge" :class="{idle: !row.banned && activity(row.key) !== '活跃', bad:row.banned}">{{ row.banned ? '已封禁' : activity(row.key) }}</span></td>
             <td>{{ fmt(row.requests) }}</td>
             <td>{{ loadedOnly ? loaded.get(row.key)?.devices : bytes(row.media_bytes) }}</td>
             <td>{{ usage(row.key) }}</td>
@@ -113,6 +113,9 @@ function usage(key: string) {
 </template>
 
 <style scoped>
+.instances :is(th,td):nth-child(n+3) { text-align:right }
+.key { font-weight:500 }
+
 td small { display:block; max-width:14ch; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
 .instance-rows { display:none }
 @media(max-width:740px) {

@@ -44,17 +44,17 @@ watch(() => current, () => open.value = false)
 </template>
 
 <style scoped>
-.dock { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); position:fixed; inset:auto 0 0; z-index:5;
+.dock { display:grid; grid-template-columns:repeat(5,minmax(64px,1fr)); position:fixed; inset:auto 0 0; z-index:5;
   padding:5px max(5px,env(safe-area-inset-right)) calc(5px + env(safe-area-inset-bottom)) max(5px,env(safe-area-inset-left));
-  border-top:1px solid var(--line); background:var(--panel); box-shadow:0 -4px 20px #16274305 }
+  border-top:1px solid var(--line); background:var(--panel); overflow-x:auto }
 .dock :is(a,button) { min-height:53px; color:var(--muted); font-size:max(12px,.82rem); padding:4px; gap:4px; flex-direction:column; line-height:1.25; background:transparent }
 .dock svg { width:22px; height:22px }
 .dock :is([aria-current],.selected) { color:var(--accent); font-weight:700 }
 .dock [aria-current] svg, .dock .selected svg { stroke-width:2.3; fill:var(--tint) }
-.shortcuts { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px }
-.shortcuts a { background:var(--bg); padding:16px 3px 13px; border-radius:16px; flex-direction:column; font-size:.92rem; text-align:center; font-weight:550 }
+.shortcuts { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px }
+.shortcuts a { background:var(--surface); padding:16px 4px 12px; border-radius:10px; flex-direction:column; font-size:.92rem; text-align:center; font-weight:550 }
 .shortcuts a[aria-current] { background:var(--tint); color:var(--accent) }
-.shortcuts svg { width:24px; height:24px; color:var(--accent) }
+.shortcuts svg { width:20px; height:20px; color:var(--muted) }
 .options { display:grid; margin:16px 0 10px }
 .options :deep(button) { min-height:50px; justify-content:start; border-bottom:1px solid var(--line); gap:13px }
 .options .signout { color:var(--red) }

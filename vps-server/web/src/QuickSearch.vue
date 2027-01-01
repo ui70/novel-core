@@ -96,8 +96,8 @@ onUnmounted(() => window.removeEventListener('keydown', shortcut))
 #matches small { display:block }
 .quick span { display:none }
 @media(min-width:981px) {
-  .quick { width:auto; padding:0 10px; background:var(--bg); font-size:13px }
-  .quick span { display:inline }
-  kbd { margin-left:6px; font-size:11px }
+  .quick { width:clamp(200px,20vw,320px); padding:0 12px; background:var(--surface); font-size:13px }
+  .quick span { display:flex; align-items:center; justify-content:space-between; flex:1 }
+  kbd { background:var(--panel); padding:2px 6px; border:1px solid var(--line); border-radius:4px; font:11px Inter,sans-serif }
 }
 </style>
