@@ -79,6 +79,11 @@ pub fn build_router_with_state(state: AppState) -> Router {
 }
 
 pub fn timeout_for_path(path: &str, base_timeout_secs: u64) -> Duration {
+    let base = media_timeout(path, base_timeout_secs);
+    fqapi_core::server::manga_chapter_timeout(path).map_or(base, |limit| base.max(limit))
+}
+
+fn media_timeout(path: &str, base_timeout_secs: u64) -> Duration {
     let secs = if path.starts_with("/api/v1/manga/") || path.starts_with("/api/v1/videos/") {
         base_timeout_secs.max(MEDIA_ROUTE_MIN_TIMEOUT_SECS)
     } else {
@@ -693,13 +698,15 @@ async fn process_request(
         }
     };
 
-    let timeout = timeout_for_path(
-        &dispatch_req.path,
-        state
-            .control
-            .as_ref()
-            .map_or(state.config.request_timeout_secs, |c| c.timeout()),
-    );
+    let base = state
+        .control
+        .as_ref()
+        .map_or(state.config.request_timeout_secs, |c| c.timeout());
+    let timeout = if dispatch_req.method == "GET" {
+        timeout_for_path(&dispatch_req.path, base)
+    } else {
+        media_timeout(&dispatch_req.path, base)
+    };
     let shutdown = state.shutdown.clone();
     *outcome = Outcome::Dispatched;
     stages.begin("核心处理");

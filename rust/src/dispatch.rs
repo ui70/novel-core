@@ -230,7 +230,7 @@ pub async fn dispatch(server: &Server, req: &Request) -> Response {
     }
 
     if path == "/health" {
-        let devices = ctx.pool.count().await;
+        let devices = ctx.pool.ready_count().await;
         return Response::json(200, &json!({ "status": "ok", "devices": devices }));
     }
 
@@ -354,6 +354,7 @@ pub fn mime_for(path: &Path) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "heic" => "image/heic",
         "svg" => "image/svg+xml",
         "woff" => "font/woff",
         "woff2" => "font/woff2",

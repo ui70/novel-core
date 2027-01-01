@@ -3,7 +3,7 @@
 //! Deliberately does NOT use reqwest's gzip feature: the reference implementation only
 //! decompresses when the transport itself asked for gzip (or when the body
 //! carries the gzip magic), and some endpoints set `Accept-Encoding` by hand.
-//! Redirect policy and business-error handling therefore stay identical too.
+//! Registration is restricted to same-origin redirects.
 //! In addition to optional task-scoped transport metrics, while a playback trace
 //! scope is active the redirect decision, the response shape and the inflate
 //! result are logged as lengths, booleans and enums. Outside the scope nothing
@@ -162,48 +162,78 @@ pub fn set_server_proxy(proxy: Option<reqwest::Proxy>) -> Result<(), String> {
     crate::network::set_server_proxy(proxy)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransportMode {
+    Standard,
+    Account,
+    Registration,
+}
+
 pub struct HttpTransport {
-    client: ClientCache<reqwest::Client>,
-    no_redirects: bool,
+    // Keep the route with its client. An in-flight request may finish after
+    // a proxy switch and must still report the original connection failure.
+    client: ClientCache<(reqwest::Client, bool)>,
+    mode: TransportMode,
     timeout: Duration,
 }
 
 impl HttpTransport {
     pub fn new(timeout_secs: u64) -> Result<Self, String> {
-        Self::build(timeout_secs, false)
+        Self::build_with_policy(
+            timeout_secs,
+            TransportMode::Standard,
+            &crate::network::policy(),
+        )
     }
 
-    fn build(timeout_secs: u64, no_redirects: bool) -> Result<Self, String> {
-        Self::build_with_policy(timeout_secs, no_redirects, &crate::network::policy())
+    /// Scope error redaction to the whole registration flow, including the
+    /// follow-up key request and any configured mock origin. Both stages put
+    /// private device metadata in the URL; reqwest errors may print that URL.
+    pub(crate) fn for_registration(timeout_secs: u64) -> Result<Self, String> {
+        Self::build_with_policy(
+            timeout_secs,
+            TransportMode::Registration,
+            &crate::network::policy(),
+        )
+    }
+
+    fn network_failure(&self, error: reqwest::Error, explicit_proxy: bool) -> TransportError {
+        if self.mode == TransportMode::Registration {
+            TransportError::Network(registration_error_class(&error, explicit_proxy).to_owned())
+        } else {
+            TransportError::Network(error.to_string())
+        }
     }
 
     fn build_with_policy(
         timeout_secs: u64,
-        no_redirects: bool,
+        mode: TransportMode,
         policy: &Policy,
     ) -> Result<Self, String> {
-        let client = Self::build_client(no_redirects, policy)?;
+        let client = Self::build_client(mode, policy)?;
         Ok(Self {
             client: ClientCache::seeded(policy, client),
-            no_redirects,
+            mode,
             timeout: Duration::from_secs(timeout_secs),
         })
     }
 
-    fn build_client(no_redirects: bool, policy: &Policy) -> Result<reqwest::Client, String> {
+    fn build_client(
+        mode: TransportMode,
+        policy: &Policy,
+    ) -> Result<(reqwest::Client, bool), String> {
         ensure_crypto_provider();
         let tls = build_tls_config()?;
         let mut builder =
             policy.configure(reqwest::Client::builder().tls_backend_preconfigured(tls));
-        if no_redirects {
+        if mode == TransportMode::Account {
             builder = builder.redirect(reqwest::redirect::Policy::none());
         } else {
-            // `Policy::custom` is used purely to observe; the decision it
-            // returns is the same one `Policy::limited(10)` makes.
-            builder = builder.redirect(observing_redirect_policy());
+            builder = builder.redirect(observing_redirect_policy(mode));
         }
         builder
             .build()
+            .map(|client| (client, policy.uses_explicit_proxy()))
             .map_err(|e| format!("build http client: {e}"))
     }
 
@@ -297,9 +327,9 @@ impl HttpTransport {
         if let Some(context) = trace.as_ref() {
             context.record_method(m.as_str());
         }
-        let client = self
+        let (client, explicit_proxy) = self
             .client
-            .get(|policy| Self::build_client(self.no_redirects, policy))
+            .get(|policy| Self::build_client(self.mode, policy))
             .map_err(TransportError::Network)?;
         let mut builder = client.request(m, url).timeout(timeout);
         if !headers.is_empty() {
@@ -326,7 +356,7 @@ impl HttpTransport {
                 let mut metrics = HttpTraceMetrics::new(send_error_class(&e), request_body_len);
                 metrics.head = started.map(|s| s.elapsed());
                 log_http_trace(&trace, metrics);
-                return Err(TransportError::Network(e.to_string()));
+                return Err(self.network_failure(e, explicit_proxy));
             }
         };
         let head = started.map(|s| s.elapsed());
@@ -373,7 +403,7 @@ impl HttpTransport {
                     metrics.raw_bytes = Some(raw.len());
                     metrics.raw_chunks = Some(raw_chunks);
                     log_http_trace(&trace, metrics);
-                    return Err(TransportError::Network(e.to_string()));
+                    return Err(self.network_failure(e, explicit_proxy));
                 }
             };
             if let Some(limit) = body_limit {
@@ -470,13 +500,23 @@ impl HttpTransport {
 /// Default `reqwest` following, plus an in-scope hop/method record.
 ///
 /// The decision itself is delegated to `Policy::limited(10)`, so the wire
-/// behaviour is exactly the default. Only while the playback scope is active
+/// behaviour for ordinary requests is exactly the default. Only while the playback scope is active
 /// and the default would follow (at most ten URLs in the chain) are the hop
 /// count and the method rewrite recorded; a request outside the scope, or a
 /// chain the default rejects, records nothing.
-fn observing_redirect_policy() -> reqwest::redirect::Policy {
+fn observing_redirect_policy(mode: TransportMode) -> reqwest::redirect::Policy {
     let default = reqwest::redirect::Policy::limited(10);
     reqwest::redirect::Policy::custom(move |attempt| {
+        // Do not replay a registration body or disclose the referring URL
+        // on another host, port, or scheme. Preserve same-origin moves.
+        if mode == TransportMode::Registration
+            && attempt
+                .previous()
+                .first()
+                .is_none_or(|first| first.origin() != attempt.url().origin())
+        {
+            return attempt.stop();
+        }
         let previous_len = attempt.previous().len();
         if previous_len <= 10 {
             if let Some(context) = super::playback_trace::current() {
@@ -601,6 +641,42 @@ fn log_http_trace(
     );
 }
 
+// Only this fixed vocabulary crosses the registration error boundary.
+fn registration_error_class(error: &reqwest::Error, explicit_proxy: bool) -> &'static str {
+    if error.is_timeout() {
+        return "timeout";
+    }
+    let mut source = std::error::Error::source(error);
+    let mut code = if error.is_connect() {
+        "connect"
+    } else {
+        "transport"
+    };
+    while let Some(cause) = source {
+        let text = cause.to_string().to_ascii_lowercase();
+        if text.contains("dns")
+            || text.contains("name resolution")
+            || text.contains("lookup address")
+        {
+            code = "dns";
+            break;
+        }
+        if cause.is::<rustls::Error>() || text.contains("certificate") || text.contains("tls") {
+            code = "tls";
+            break;
+        }
+        if text.contains("proxy") || text.contains("tunnel") || text.contains("socks") {
+            code = "proxy";
+        }
+        source = cause.source();
+    }
+    if explicit_proxy && matches!(code, "connect" | "dns") {
+        "proxy"
+    } else {
+        code
+    }
+}
+
 /// Connection-failure category only; the message may carry a URL and is never
 /// logged here.
 fn send_error_class(error: &reqwest::Error) -> &'static str {
@@ -676,7 +752,9 @@ fn opt_str(value: Option<&'static str>) -> &'static str {
 /// all) just for that. Reuse one pool per core generation, and retry failed builds.
 pub fn account_transport() -> Result<Arc<HttpTransport>, String> {
     static ACCOUNT_TRANSPORT: ClientCache<Arc<HttpTransport>> = ClientCache::new();
-    ACCOUNT_TRANSPORT.get(|policy| HttpTransport::build_with_policy(20, true, policy).map(Arc::new))
+    ACCOUNT_TRANSPORT.get(|policy| {
+        HttpTransport::build_with_policy(20, TransportMode::Account, policy).map(Arc::new)
+    })
 }
 
 /// reqwest is built with `rustls-no-provider` so exactly one TLS backend is
@@ -734,6 +812,26 @@ mod body_cap_tests {
             .build()
             .expect("runtime")
             .block_on(f)
+    }
+
+    #[test]
+    fn registration_timeouts_never_report_identity_urls() {
+        run(async {
+            let http = HttpTransport::for_registration(2).unwrap();
+            // Keep a local listening socket open without replying. This
+            // exercises reqwest send errors with a real URL and no upstream.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            for path in ["service/2/device_register/", "reading/crypt/registerkey"] {
+                let url = format!(
+                    "http://{}/{path}?device_id=private-device&iid=private-install",
+                    listener.local_addr().unwrap(),
+                );
+                let result = http
+                    .request("POST", &url, &[], None, Some(Duration::from_millis(100)))
+                    .await;
+                assert!(matches!(result, Err(TransportError::Network(code)) if code == "timeout"));
+            }
+        });
     }
 
     #[test]

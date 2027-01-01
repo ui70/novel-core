@@ -7,7 +7,7 @@ use crate::config::NetworkProxy;
 
 #[derive(Clone, Default)]
 pub(crate) struct Policy {
-    generation: u64,
+    pub(crate) generation: u64,
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     proxy: Option<reqwest::Proxy>,
 }
@@ -87,6 +87,17 @@ pub(crate) fn policy() -> Policy {
 }
 
 impl Policy {
+    pub(crate) fn uses_explicit_proxy(&self) -> bool {
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        {
+            self.proxy.is_some()
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     pub(crate) fn configure(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
         builder

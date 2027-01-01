@@ -62,6 +62,17 @@ async fn own_hosts_are_served() {
     // The capability rides in the path so this stays a pure Host-guard test:
     // on a bare target the session gate answers 401 instead of the dispatcher.
     let target = lb.scoped_path("/health");
+    let diagnostic = format!("{target}?device_pool=1");
+    let (status, body) = raw(
+        lb.port,
+        &format!(
+            "GET {diagnostic} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            lb.port
+        ),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(!body.contains("device_pool"));
 
     for host in [
         format!("127.0.0.1:{}", lb.port),

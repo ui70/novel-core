@@ -22,8 +22,9 @@
 //! .agents/notes/implemented/bug-fix/2026-10-07-loopback-session.md.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{Body, HttpBody};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -211,6 +212,31 @@ fn refuse(status: StatusCode, message: &str) -> Response {
         .unwrap_or_else(|_| status.into_response())
 }
 
+/// The reader waits for every page before receiving the chapter manifest.
+/// Match the Flutter budget, excluding the separate manga/videos route.
+pub fn manga_chapter_timeout(path: &str) -> Option<Duration> {
+    let tail = path.strip_prefix("/api/v1/manga/")?;
+    let id = tail.strip_suffix('/').unwrap_or(tail);
+    (!id.is_empty() && !id.contains('/')).then_some(Duration::from_secs(240))
+}
+
+fn session_path<'a>(path: &'a str, token: &str) -> Option<&'a str> {
+    path.strip_prefix("/_session/")?
+        .strip_prefix(token)
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn request_timeout(req: &axum::extract::Request, token: &str) -> Duration {
+    // Do not extend the body-drain deadline for uploads or slow senders.
+    if req.method() == axum::http::Method::GET && req.body().is_end_stream() {
+        let path = req.uri().path();
+        if let Some(timeout) = manga_chapter_timeout(session_path(path, token).unwrap_or(path)) {
+            return timeout;
+        }
+    }
+    crate::upstream::budget::HTTP_REQUEST_TIMEOUT
+}
+
 async fn handler(State(state): State<AppState>, req: axum::extract::Request) -> Response {
     use crate::api::{race_dispatch, RaceOutcome};
     use futures::StreamExt;
@@ -220,7 +246,7 @@ async fn handler(State(state): State<AppState>, req: axum::extract::Request) -> 
     // The returned stream observes shutdown, not a whole-file time limit.
     match race_dispatch(
         &token,
-        Some(crate::upstream::budget::HTTP_REQUEST_TIMEOUT),
+        Some(request_timeout(&req, &state.token)),
         handle_request(state, req),
     )
     .await
@@ -240,11 +266,8 @@ async fn handle_request(state: AppState, req: axum::extract::Request) -> Respons
     if let Some(reason) = refusal(req.headers(), state.port, state.mode) {
         return refuse(StatusCode::FORBIDDEN, reason);
     }
-    let prefix = format!("/_session/{}", state.token);
     let path = req.uri().path();
-    let scoped = path
-        .strip_prefix(&prefix)
-        .filter(|rest| rest.is_empty() || rest.starts_with('/'));
+    let scoped = session_path(path, &state.token);
     let bearer = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -492,6 +515,36 @@ mod tests {
     use axum::body::Bytes;
     use futures::stream;
     use std::convert::Infallible;
+
+    #[test]
+    fn long_deadline_is_scoped_to_bodyless_comic_reads() {
+        let timeout = |method: &str, path: &str, body| {
+            let req = axum::http::Request::builder()
+                .method(method)
+                .uri(path)
+                .body(body)
+                .unwrap();
+            request_timeout(&req, "session")
+        };
+        let normal = Duration::from_secs(20);
+        let chapter = Duration::from_secs(240);
+        let path = "/api/v1/manga/123?book_id=456";
+        assert_eq!(timeout("GET", path, Body::empty()), chapter);
+        assert_eq!(
+            timeout("GET", "/_session/session/api/v1/manga/123/", Body::empty()),
+            chapter
+        );
+        assert_eq!(timeout("POST", path, Body::empty()), normal);
+        assert_eq!(timeout("GET", path, Body::from("data")), normal);
+        for other in [
+            "/api/v1/manga/",
+            "/api/v1/manga/videos/123",
+            "/api/v1/chapters/123",
+            "/_session/session2/api/v1/manga/123",
+        ] {
+            assert_eq!(timeout("GET", other, Body::empty()), normal, "{other}");
+        }
+    }
 
     #[tokio::test]
     async fn chunked_body_over_limit_is_rejected_without_buffering_the_whole_body() {

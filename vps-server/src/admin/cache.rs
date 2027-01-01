@@ -561,7 +561,7 @@ fn candidate(src: &Path, key: &str, name: &str, meta: fs::Metadata) -> Option<It
                 Err(_) => return None,
             }
         }
-        "jpg" | "gif" | "png" | "webp" => {
+        "jpg" | "gif" | "png" | "webp" | "heic" => {
             let hash = stem.strip_prefix("img_")?;
             if hash.len() != 64
                 || !hash
@@ -734,6 +734,25 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn heic_cleanup_only_targets_content_addressed_comic_pages() {
+        let root = Fixture::new();
+        let dir = root.src(A);
+        let image = format!("img_{}.heic", "1".repeat(64));
+        fs::write(dir.join(&image), [1u8; 10]).unwrap();
+        fs::write(dir.join("img_private.heic"), [2u8; 5]).unwrap();
+        let cache = Cache::default();
+        let preview = cache.preview(&root.0, Some(A)).await.unwrap();
+        assert_eq!(preview["files"], 1);
+        assert_eq!(preview["bytes"], 10);
+        cache
+            .clean(&root.0, Some(A), preview["token"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert!(!dir.join(&image).exists());
+        assert!(dir.join("img_private.heic").is_file());
     }
 
     #[tokio::test]

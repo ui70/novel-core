@@ -51,7 +51,7 @@ async fn get_rotates_through_the_least_recently_used_device() {
         let device = pool.get().await.expect("device");
         assert_eq!(
             device.device_id,
-            format!("{expected:016}"),
+            common::fixture_device_id(expected),
             "LRU rotation step {expected}"
         );
     }
@@ -164,7 +164,7 @@ fn empty_key_pool_json(count: usize) -> String {
     let devices: Vec<serde_json::Value> = (0..count)
         .map(|i| {
             serde_json::json!({
-                "device_id": format!("{i:016}"),
+                "device_id": common::fixture_device_id(i),
                 "install_id": format!("{}", 9_000_000_000_000_000_000u64 + i as u64),
                 "secret_key": "",
                 "platform": "android",
@@ -259,4 +259,219 @@ async fn concurrent_gets_on_a_degraded_pool_stay_safe() {
         );
     }
     upstream.shutdown();
+}
+
+#[tokio::test]
+async fn cold_failure_is_shared_and_immediate_retries_do_not_register_again() {
+    let upstream = MockUpstream::start(|_| MockReply::status(503)).await;
+    let dir = TempDir::new("cold-backoff");
+    let pool = DevicePool::with_mock_origin(dir.join("pool.json"), upstream.origin.clone())
+        .await
+        .unwrap();
+    let (a, b, c) = tokio::join!(pool.get(), pool.get(), pool.get());
+    for result in [a, b, c] {
+        assert!(result.unwrap_err().contains("device_register: HTTP 503"));
+    }
+    assert!(pool.get().await.unwrap_err().contains("retry_after="));
+    assert_eq!(upstream.requests().len(), 1);
+    assert_eq!(pool.status().await["ready"], 0);
+    tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
+    assert!(pool.get().await.is_err());
+    assert_eq!(upstream.requests().len(), 2);
+    upstream.shutdown();
+}
+
+#[tokio::test]
+async fn incomplete_oldest_never_masks_a_ready_device_or_a_pin_miss() {
+    let upstream = MockUpstream::start(|_| MockReply::status(503)).await;
+    let dir = TempDir::new("mixed-history");
+    let mut seed: serde_json::Value = serde_json::from_str(&pool_json(5)).unwrap();
+    seed["android"][0]["secret_key"] = serde_json::json!("");
+    let file = dir.write("pool.json", &seed.to_string());
+    let pool = DevicePool::with_mock_origin(file, upstream.origin.clone())
+        .await
+        .unwrap();
+    assert!(pool.get_by_id(common::FIRST_DEVICE_ID).await.is_err());
+    assert_eq!(pool.get().await.unwrap().device_id, "0000000000000001");
+    let status = pool.status().await;
+    assert_eq!(status["ready"], 4);
+    assert_eq!(status["pending_repair"], 1);
+    assert_eq!(status["android_count"], 5);
+    upstream.shutdown();
+}
+
+#[tokio::test]
+async fn first_success_replaces_placeholder_without_filling_the_entire_pool() {
+    let upstream = MockUpstream::start(|r| match r.path.as_str() {
+        "/service/2/device_register/" => MockReply::json(serde_json::json!({
+            "device_id_str": "7276663560427471412","install_id_str":"7276663560427471000"
+        })),
+        "/reading/crypt/registerkey" => {
+            MockReply::json(serde_json::json!({"data":{"key":REGISTERKEY_INPUT_B64}}))
+        }
+        _ => MockReply::status(200),
+    })
+    .await;
+    let dir = TempDir::new("cold-start");
+    let file = dir.write("pool.json", &empty_key_pool_json(1));
+    let pool = DevicePool::with_mock_origin(&file, upstream.origin.clone())
+        .await
+        .unwrap();
+    let dev = pool.get().await.unwrap();
+    assert_eq!(dev.secret_key, REGISTERKEY_HEX);
+    assert_eq!(pool.count().await, 1);
+    assert_eq!(
+        upstream
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/service/2/device_register/")
+            .count(),
+        1
+    );
+    let reopened = DevicePool::with_mock_origin(file, upstream.origin.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        reopened.get_by_id(&dev.device_id).await.unwrap().secret_key,
+        REGISTERKEY_HEX
+    );
+    upstream.shutdown();
+}
+
+#[tokio::test]
+async fn ambiguous_rotation_shares_backoff_and_keeps_the_original_pin() {
+    let upstream = MockUpstream::start(|_| MockReply::status(503)).await;
+    let dir = TempDir::new("rotation-backoff");
+    let path = dir.write("pool.json", &pool_json(1));
+    let pool = DevicePool::with_mock_origin(path, upstream.origin.clone())
+        .await
+        .unwrap();
+    let id = common::FIRST_DEVICE_ID;
+    let (a, b) = tokio::join!(pool.replace_failed(id), pool.replace_failed(id));
+    assert!(a.is_err() && b.is_err());
+    assert_eq!(upstream.requests().len(), 1);
+    assert!(pool.get_by_id(id).await.is_ok());
+    upstream.shutdown();
+}
+
+#[tokio::test]
+async fn cancelling_registration_does_not_start_a_second_immediate_attempt() {
+    use std::time::Duration;
+    let upstream = MockUpstream::start_with_delay(
+        |_| MockReply::status(503),
+        |_| Some(Duration::from_secs(10)),
+    )
+    .await;
+    let dir = TempDir::new("cancel-backoff");
+    let pool = DevicePool::with_mock_origin(dir.join("pool.json"), upstream.origin.clone())
+        .await
+        .unwrap();
+    let task = tokio::spawn({
+        let pool = pool.clone();
+        async move { pool.get().await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while upstream.requests().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(pool.get().await.unwrap_err().contains("retry_after="));
+    assert_eq!(upstream.requests().len(), 1);
+    upstream.shutdown();
+}
+
+#[tokio::test]
+async fn registration_follows_same_origin_but_never_replays_identity_to_another_origin() {
+    let other = MockUpstream::start(|_| MockReply::status(200)).await;
+    let target = other.origin.clone();
+    let upstream = MockUpstream::start(move |req| {
+        let next = match req.path.as_str() {
+            common::DEVICE_REGISTER_PATH => "/moved".to_string(),
+            "/moved" => format!("{target}/cross-origin"),
+            _ => return MockReply::status(404),
+        };
+        MockReply {
+            status: 307,
+            headers: vec![("Location".to_string(), next)],
+            body: Vec::new(),
+        }
+    })
+    .await;
+    let dir = TempDir::new("registration-redirect");
+    let pool = DevicePool::with_mock_origin(dir.join("pool.json"), upstream.origin.clone())
+        .await
+        .unwrap();
+    assert_eq!(pool.get().await.unwrap_err(), "device_register: HTTP 307");
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].path, "/moved");
+    assert!(other.requests().is_empty());
+}
+
+#[tokio::test]
+async fn key_registration_rate_limit_is_reported_once_and_never_cached_as_a_device() {
+    let upstream = MockUpstream::start(|req| match req.path.as_str() {
+        "/reading/crypt/registerkey" => MockReply {
+            status: 429,
+            headers: Vec::new(),
+            body: b"private-response".to_vec(),
+        },
+        _ => common::identity_setup_reply(req).unwrap_or_else(|| MockReply::status(200)),
+    })
+    .await;
+    let dir = TempDir::new("registration-rate-limit");
+    let pool = DevicePool::with_mock_origin(dir.join("pool.json"), upstream.origin.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        pool.get().await.unwrap_err(),
+        "registered device has no secret key: register_key: HTTP 429"
+    );
+    assert_eq!(pool.ready_count().await, 0);
+    assert_eq!(
+        upstream
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/reading/crypt/registerkey")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn invalid_registration_ids_stop_before_follow_up_requests() {
+    for (device, install) in [("0", "123"), ("123", "45&extra=private")] {
+        let upstream = MockUpstream::start(move |_| {
+            MockReply::json(serde_json::json!({
+                "device_id_str": device,
+                "install_id_str": install,
+            }))
+        })
+        .await;
+        let dir = TempDir::new("invalid-registration-id");
+        let pool = DevicePool::with_mock_origin(dir.join("pool.json"), upstream.origin.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            pool.get().await.unwrap_err(),
+            "device_register: bad response: invalid device identity"
+        );
+        assert_eq!(upstream.requests().len(), 1);
+        assert_eq!(pool.ready_count().await, 0);
+        assert!(!pool
+            .get_by_id("private")
+            .await
+            .unwrap_err()
+            .contains("private"));
+        assert!(!pool
+            .get_excluding("private")
+            .await
+            .unwrap_err()
+            .contains("private"));
+        upstream.shutdown();
+    }
 }

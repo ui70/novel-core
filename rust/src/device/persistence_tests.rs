@@ -26,7 +26,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn pool_json(n: usize) -> String {
     let android = (0..n)
         .map(|i| {
-            let device_id = format!("{i:016}");
+            let device_id = format!("1{i:015}");
             Device {
                 device_id: device_id.clone(),
                 install_id: format!("{}", 9_000_000_000_000_000_000u64 + i as u64),
@@ -288,7 +288,7 @@ async fn a_full_pool_hands_out_devices_while_maintenance_is_running() {
         .await
         .expect("get() must not wait for maintenance while a device is available")
         .expect("pick");
-    assert_eq!(device.device_id, "0000000000000000");
+    assert_eq!(device.device_id, "1000000000000000");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -470,7 +470,7 @@ async fn usage_only_picks_are_debounced_until_a_structural_save() {
     for _ in 0..4 {
         pool.get().await.expect("pick");
     }
-    pool.get_by_id("0000000000000000")
+    pool.get_by_id("1000000000000000")
         .await
         .expect("pinned pick");
 
@@ -530,6 +530,15 @@ fn linux_runtime_pool_preserves_ciphertext_on_key_failure() {
                 .is_err()
         );
         pool_crypto::provision_pool_key(vec![7; 32]).unwrap();
+        let malformed = br#"{"android":"private-pool-value"}"#;
+        tokio::fs::write(&path, malformed).await.unwrap();
+        let error = DevicePool::build_with_policy(&path, None, String::new(), true)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.starts_with("Linux device pool invalid"));
+        assert!(!error.contains("private-pool-value"));
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), malformed);
         let original = pool_crypto::encrypt_pool_file(pool_json(2).as_bytes()).unwrap();
         tokio::fs::write(&path, &original).await.unwrap();
         let pool = DevicePool::build_with_policy(&path, None, String::new(), true)
@@ -545,4 +554,219 @@ fn linux_runtime_pool_preserves_ciphertext_on_key_failure() {
         assert_eq!(tokio::fs::read(&path).await.unwrap(), original);
         std::fs::remove_dir_all(dir).unwrap();
     });
+}
+
+#[test]
+fn automatic_failures_back_off_and_recover() {
+    let now = Instant::now();
+    let mut retry = RetryWindow::default();
+    for seconds in [1, 2, 4, 8, 16, 30, 30] {
+        retry.fail(
+            now,
+            crate::network::policy().generation,
+            "offline".to_string(),
+        );
+        assert_eq!(retry.remaining(now), seconds);
+        assert_eq!(retry.remaining(now + Duration::from_secs(seconds)), 0);
+    }
+}
+
+#[tokio::test]
+async fn invalid_version_is_filtered_before_capacity_and_never_revived() {
+    let dir = temp_dir("filter-before-cap");
+    let mut data: PoolFile = serde_json::from_str(&pool_json(MAX_POOL_SIZE + 1)).unwrap();
+    for d in &mut data.android[..MAX_POOL_SIZE] {
+        d.registered_version_code = "old".into();
+    }
+    let path = dir.join("pool.json");
+    tokio::fs::write(&path, serde_json::to_vec(&data).unwrap())
+        .await
+        .unwrap();
+    let pool = DevicePool::build_with_version(&path, None, "new".into())
+        .await
+        .unwrap();
+    let status = pool.status().await;
+    assert_eq!(status["retired_versions"], MAX_POOL_SIZE);
+    assert_eq!(status["ready"], 1);
+    let _maintenance = pool.maintenance_lock.lock().await;
+    assert_eq!(
+        pool.get().await.unwrap().device_id,
+        data.android[MAX_POOL_SIZE].device_id
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn unreadable_storage_does_not_start_an_empty_pool() {
+    let dir = temp_dir("read-error");
+    let error = DevicePool::new(&dir).await.err().unwrap();
+    assert!(error.starts_with("pool_storage: read failed"));
+    assert!(!error.contains(&dir.display().to_string()));
+    assert!(dir.is_dir());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn backup_failure_blocks_replacement_and_preserves_originals() {
+    let dir = temp_dir("pool-backup");
+    let path = dir.join("device_pool.json");
+    assert!(DevicePool::backup_corrupt_file(&path, "test")
+        .await
+        .unwrap_err()
+        .contains("pool_storage: backup failed"));
+    for original in ["first", "second"] {
+        tokio::fs::write(&path, original).await.unwrap();
+        DevicePool::backup_corrupt_file(&path, "test")
+            .await
+            .unwrap();
+    }
+    let mut saved: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|p| std::fs::read_to_string(p.unwrap().path()).unwrap())
+        .collect();
+    saved.sort();
+    assert_eq!(saved, ["first", "second"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn malformed_keys_and_inactive_records_are_not_ready() {
+    let mut d = serde_json::from_str::<PoolFile>(&pool_json(1))
+        .unwrap()
+        .android
+        .remove(0);
+    for key in ["AB".repeat(16), "ef".repeat(16)] {
+        d.secret_key = key;
+        assert!(d.usable());
+    }
+    d.status = "inactive".into();
+    assert!(!d.usable());
+    d.status = "active".into();
+    for key in [
+        "00".repeat(15),
+        "ff".repeat(17),
+        "gg".repeat(16),
+        format!(" {}", "a".repeat(31)),
+    ] {
+        d.secret_key = key;
+        assert!(!d.usable());
+    }
+}
+
+#[tokio::test]
+async fn failed_or_pending_commit_never_publishes_a_new_identity() {
+    let dir = temp_dir("candidate-failure");
+    let path = dir.join("pool.json");
+    let mut seed = serde_json::from_str::<PoolFile>(&pool_json(1)).unwrap();
+    let candidate = seed.android[0].clone();
+    seed.android[0].secret_key.clear();
+    std::fs::write(&path, serde_json::to_vec(&seed).unwrap()).unwrap();
+    let pool = DevicePool::new(&path).await.unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let guard = pool.commit.lock.lock().await;
+    let permit = Arc::new(pool.maintenance_lock.clone().lock_owned().await);
+    let mut pending = Box::pin(pool.persist(Some((candidate.clone(), permit.clone()))));
+    assert!(futures::poll!(&mut pending).is_pending());
+    assert_eq!(pool.ready_count().await, 0);
+    drop(guard);
+    assert!(pending.await.is_err());
+    assert!(pool.get_by_id(&candidate.device_id).await.is_err());
+    assert_eq!(pool.status().await["pending_repair"], 1);
+    std::fs::remove_dir(&path).unwrap();
+    pool.persist(Some((candidate.clone(), permit.clone())))
+        .await
+        .unwrap();
+    assert!(pool.persist(Some((candidate, permit))).await.is_err());
+    assert_eq!(pool.ready_count().await, 1);
+    assert_eq!(DevicePool::new(&path).await.unwrap().ready_count().await, 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn historical_zero_ids_are_repairable_but_never_selected() {
+    let dir = temp_dir("zero-id");
+    let path = dir.join("pool.json");
+    let mut data = serde_json::from_str::<PoolFile>(&pool_json(4)).unwrap();
+    data.android[0].device_id = "0".into();
+    data.android[1].install_id = " 000 ".into();
+    data.android[2].device_id = "0000000000000000".into();
+    data.android[3].device_id = "00001".into();
+    data.android[3].install_id = "legacy-id".into();
+    std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+    let pool = DevicePool::new(&path).await.unwrap();
+    let _maintenance = pool.maintenance_lock.lock().await;
+    assert_eq!(pool.status().await["pending_repair"], 3);
+    assert_eq!(pool.ready_count().await, 1);
+    for bad in &data.android[..3] {
+        assert!(pool.get_by_id(&bad.device_id).await.is_err());
+    }
+    assert_eq!(pool.pick_ready().await.unwrap().device_id, "00001");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn history_deduplicates_before_capacity_and_pin_counters_saturate() {
+    let dir = temp_dir("duplicate-id");
+    let path = dir.join("pool.json");
+    let mut data = serde_json::from_str::<PoolFile>(&pool_json(2)).unwrap();
+    let mut bad = data.android[0].clone();
+    bad.secret_key.clear();
+    data.android[0].use_count = i64::MAX;
+    let mut repeated = vec![bad; MAX_POOL_SIZE];
+    repeated.extend(data.android.clone());
+    repeated.extend(data.android);
+    data.android = repeated;
+    std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+    let pool = DevicePool::new(&path).await.unwrap();
+    let _maintenance = pool.maintenance_lock.lock().await;
+    assert_eq!(pool.ready_count().await, 2);
+    let id = &data.android[0].device_id;
+    assert_eq!(pool.get_by_id(id).await.unwrap().use_count, i64::MAX);
+    assert!(pool.quarantine(id).await);
+    assert!(pool.get_by_id(id).await.is_err());
+    assert_eq!(pool.ready_count().await, 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn cancelled_registration_records_backoff_even_while_state_is_busy() {
+    let dir = temp_dir("busy-cancel");
+    let pool = DevicePool::new(dir.join("pool.json")).await.unwrap();
+    let state = pool.state.lock().await;
+    drop(RegistrationAttempt {
+        retry: &pool.retry,
+        generation: crate::network::policy().generation,
+        armed: true,
+    });
+    let window = retry_window(&pool.retry);
+    assert_eq!(window.failures, 1);
+    assert!(window.until.is_some());
+    drop(state);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn cancelled_candidate_keeps_maintenance_until_publication() {
+    let dir = temp_dir("cancel-publication");
+    let pool = DevicePool::new(dir.join("pool.json")).await.unwrap();
+    let candidate = serde_json::from_str::<PoolFile>(&pool_json(1))
+        .unwrap()
+        .android
+        .remove(0);
+    let gate = pool.commit.lock.lock().await;
+    let mut caller = Box::pin(async {
+        let permit = Arc::new(pool.maintenance_lock.clone().lock_owned().await);
+        pool.persist(Some((candidate, permit.clone()))).await
+    });
+    assert!(futures::poll!(&mut caller).is_pending());
+    drop(caller);
+    assert_eq!(pool.ready_count().await, 0);
+    assert!(pool.maintenance_lock.try_lock().is_err());
+    drop(gate);
+    let _waiter = tokio::time::timeout(Duration::from_secs(5), pool.maintenance_lock.lock())
+        .await
+        .unwrap();
+    assert_eq!(pool.ready_count().await, 1);
+    let _ = std::fs::remove_dir_all(dir);
 }

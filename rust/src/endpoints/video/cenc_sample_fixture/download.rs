@@ -32,13 +32,21 @@ fn src_cache_prune_evicts_oldest_manga_images_too() {
     let empty_image = write_at("img_empty.webp", 0, 10);
 
     // At the exact budget, neither directories nor empty files add to the total.
-    prune_src_cache_with_budget(&dir.to_string_lossy(), &new_image, 180);
+    prune_src_cache_with_budget(
+        &dir.to_string_lossy(),
+        &HashSet::from([new_image.clone()]),
+        180,
+    );
     assert!(old_video.exists() && old_image.exists() && new_image.exists());
 
     // Total counted = 180 (video + 2 images); budget 100 forces eviction
     // of the oldest first: old video, then old image. The kept (newest)
     // image, the in-flight part file, and the unrelated file survive.
-    prune_src_cache_with_budget(&dir.to_string_lossy(), &new_image, 100);
+    prune_src_cache_with_budget(
+        &dir.to_string_lossy(),
+        &HashSet::from([new_image.clone()]),
+        100,
+    );
 
     assert!(!old_video.exists(), "oldest video must be evicted");
     assert!(!old_image.exists(), "oldest manga image must be evicted");
@@ -47,6 +55,15 @@ fn src_cache_prune_evicts_oldest_manga_images_too() {
     assert!(empty_image.exists());
     assert!(in_flight.exists(), "in-flight .part must never be deleted");
     assert!(unrelated.exists(), "unrelated files must never be deleted");
+    let reused = write_at("img_reused.heic", 60, 1);
+    let unrelated_page = write_at("img_stale.heic", 60, 2);
+    prune_src_cache_with_budget(
+        &dir.to_string_lossy(),
+        &HashSet::from([reused.clone(), new_image.clone()]),
+        120,
+    );
+    assert!(reused.exists() && new_image.exists());
+    assert!(!unrelated_page.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -79,7 +96,7 @@ async fn scheduled_prune_runs_in_the_background_and_never_overlaps() {
     // Hold the pass lock: a scheduled pass must skip while one is
     // already running instead of queueing behind it.
     let guard = PRUNE_LOCK.lock().await;
-    schedule_prune_src_cache_with_budget(&src_dir, new_video.clone(), 100);
+    schedule_prune_src_cache_with_budget(&src_dir, HashSet::from([new_video.clone()]), 100);
     for _ in 0..50 {
         tokio::task::yield_now().await;
     }
@@ -93,7 +110,7 @@ async fn scheduled_prune_runs_in_the_background_and_never_overlaps() {
     // other tests in this binary share the same pass lock.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     while old_video.exists() && tokio::time::Instant::now() < deadline {
-        schedule_prune_src_cache_with_budget(&src_dir, new_video.clone(), 100);
+        schedule_prune_src_cache_with_budget(&src_dir, HashSet::from([new_video.clone()]), 100);
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert!(

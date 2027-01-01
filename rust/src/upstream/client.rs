@@ -437,7 +437,7 @@ impl UpstreamClient {
                         if super::budget::remaining().is_some_and(|left| left.is_zero()) {
                             return Err(err);
                         }
-                        let _ = self.pool.replace_failed(&dev.device_id).await;
+                        self.pool.quarantine(&dev.device_id).await;
                         pin = None;
                         if !super::budget::retry_pause(Duration::from_millis(100)).await {
                             return Err(err);
@@ -549,7 +549,7 @@ impl UpstreamClient {
                         if super::budget::remaining().is_some_and(|left| left.is_zero()) {
                             return Err(err);
                         }
-                        let _ = self.pool.replace_failed(&dev.device_id).await;
+                        self.pool.quarantine(&dev.device_id).await;
                         if !super::budget::retry_pause(Duration::from_millis(100)).await {
                             return Err(err);
                         }
@@ -622,7 +622,7 @@ impl UpstreamClient {
                         if super::budget::remaining().is_some_and(|left| left.is_zero()) {
                             return Err(err);
                         }
-                        let _ = self.pool.replace_failed(&dev.device_id).await;
+                        self.pool.quarantine(&dev.device_id).await;
                         if !super::budget::retry_pause(Duration::from_millis(100)).await {
                             return Err(err);
                         }

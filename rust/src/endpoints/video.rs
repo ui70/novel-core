@@ -3607,7 +3607,7 @@ async fn download_and_save(
     .map_err(|e| e.to_string())??;
     // Eviction walks the whole cache directory, so it must not run on the
     // request path; schedule it instead of awaiting it.
-    schedule_prune_src_cache(&src_dir, fp);
+    schedule_prune_src_cache(&src_dir, HashSet::from([fp]));
 
     Ok(format!("/src/{filename}"))
 }
@@ -3673,14 +3673,14 @@ static PRUNE_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mute
 /// not run on an async worker or hold up the response; it is spawned and
 /// never awaited. At most one pass runs at a time; a request that arrives
 /// while a pass is in flight is skipped (the next download schedules again).
-pub(crate) fn schedule_prune_src_cache(src_dir: &str, keep: PathBuf) {
+pub(crate) fn schedule_prune_src_cache(src_dir: &str, keep: HashSet<PathBuf>) {
     if externally_managed(Path::new(src_dir)) {
         return;
     }
     schedule_prune_src_cache_with_budget(src_dir, keep, MAX_VIDEO_CACHE_BYTES);
 }
 
-fn schedule_prune_src_cache_with_budget(src_dir: &str, keep: PathBuf, max_bytes: i64) {
+fn schedule_prune_src_cache_with_budget(src_dir: &str, keep: HashSet<PathBuf>, max_bytes: i64) {
     let src_dir = src_dir.to_string();
     tokio::spawn(async move {
         let Ok(_guard) = PRUNE_LOCK.try_lock() else {
@@ -3701,7 +3701,7 @@ fn schedule_prune_src_cache_with_budget(src_dir: &str, keep: PathBuf, max_bytes:
 /// same budget: manga images are the content-addressed `img_<sha256>.<ext>`
 /// files, and they are evictable like videos (re-downloadable on demand).
 /// In-flight downloads (`.part` / `.tmp`) are never counted or deleted.
-fn prune_src_cache_with_budget(src_dir: &str, keep: &Path, max_bytes: i64) {
+fn prune_src_cache_with_budget(src_dir: &str, keep: &HashSet<PathBuf>, max_bytes: i64) {
     let Ok(entries) = std::fs::read_dir(src_dir) else {
         return;
     };
@@ -3738,10 +3738,10 @@ fn prune_src_cache_with_budget(src_dir: &str, keep: &Path, max_bytes: i64) {
             .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
         let is_video = ext == "mp4" || ext == "m4s" || ext == "ts";
-        // Manga images are written as `img_<sha256>.<jpg|png|gif|webp>`; the
+        // Manga images are written as `img_<sha256>.<jpg|png|gif|webp|heic>`; the
         // `img_` prefix keeps unrelated files out of the eviction set.
         let is_manga_image = name.starts_with("img_")
-            && (ext == "jpg" || ext == "png" || ext == "gif" || ext == "webp");
+            && matches!(ext.as_str(), "jpg" | "png" | "gif" | "webp" | "heic");
         if !is_video && !is_manga_image {
             continue;
         }
@@ -3774,7 +3774,7 @@ fn prune_src_cache_with_budget(src_dir: &str, keep: &Path, max_bytes: i64) {
         if total <= max_bytes {
             continue;
         }
-        if item.path.as_path() == keep {
+        if keep.contains(&item.path) {
             continue;
         }
         let Ok(_guard) = cache_entry_lock(&item.path).try_lock_owned() else {

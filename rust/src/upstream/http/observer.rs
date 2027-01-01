@@ -151,6 +151,16 @@ pub async fn with_gate<F: Future>(
     OBSERVER.scope(observer, work).await
 }
 
+/// Capture admission policy before spawning detached maintenance. The
+/// request's diagnostics sink and deadline must stay with the foreground task.
+pub(crate) fn background_with_gate<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    let gate = OBSERVER
+        .try_with(|observer| observer.gate.clone())
+        .ok()
+        .flatten();
+    with_gate(|_| {}, gate, work)
+}
+
 struct Active {
     callback: Callback,
     admission: Option<(Arc<dyn Gate>, u64)>,

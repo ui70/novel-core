@@ -289,3 +289,50 @@ async fn invalid_id_lists_are_rejected_before_any_upstream_call() {
 
     upstream.shutdown();
 }
+
+#[tokio::test]
+async fn comic_metadata_uses_signed_detail_and_ordered_comic_directory() {
+    const DETAIL: &str = "/reading/bookapi/comic_tab/comic_detail/v";
+    const DIRECTORY: &str = "/reading/bookapi/directory/all_items/v";
+    let upstream = MockUpstream::start(|r: &Recorded| {
+        let data = match r.path.as_str() {
+            DETAIL => json!({"comic_data":{"book_id":"42","book_name":"Fixture"},"rec_data":{}}),
+            DIRECTORY => json!({"item_list":null,"item_data_list":[
+                {"item_id":"52","title":"Start"},{"item_id":"51","title":"Next"}
+            ]}),
+            _ => json!({}),
+        };
+        MockReply::json(json!({"code":0,"data":data}))
+    })
+    .await;
+    let dir = TempDir::new("comic-metadata");
+    let srv = server(&dir, &upstream.origin).await;
+    let query = [("book_id", "42"), ("api_type", "manga")];
+    let detail = call(&srv, "book_detail_legacy", &query).await;
+    assert_eq!(detail["data"]["comic_data"]["book_id"], "42");
+    let catalogue = call(&srv, "directory", &query).await;
+    assert_eq!(catalogue["data"]["item_data_list"][1]["item_id"], "51");
+    let requests: Vec<_> = upstream
+        .requests()
+        .into_iter()
+        .filter(|r| matches!(r.path.as_str(), DETAIL | DIRECTORY))
+        .collect();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let q = query_map(&request.query);
+        assert_eq!(q["book_id"], "42");
+        assert_eq!(q["cdid"], "cdid-0");
+        assert!(!q.contains_key("api_type"));
+        if request.path == DETAIL {
+            assert_eq!(q["lite"], "false");
+        } else {
+            assert_eq!(q["book_type"], "1");
+            assert_eq!(q["need_version"], "false");
+            for name in ["book_info_md5", "catalog_data_md5", "item_data_list_md5"] {
+                assert_eq!(q[name], "");
+            }
+            assert_eq!(q["ug_lock_mode"], "0");
+            assert_eq!(q["unlock_mode"], "0");
+        }
+    }
+}

@@ -271,7 +271,7 @@ async fn a_recorded_session_pins_its_device_across_pages() {
     let pinned = server
         .ctx
         .pool
-        .get_by_id("0000000000000000")
+        .get_by_id(common::FIRST_DEVICE_ID)
         .await
         .expect("device 0");
     session::record_device_session("session-A", &pinned.device_id);
@@ -279,10 +279,10 @@ async fn a_recorded_session_pins_its_device_across_pages() {
     // The router resolves the echoed session to the pinned device.
     let mut params = Params::from_pairs(vec![("session_id".to_string(), "session-A".to_string())]);
     let resolved = router::pin_from_session(&mut params, &server.ctx.pool).await;
-    assert_eq!(resolved.as_deref(), Some("0000000000000000"));
+    assert_eq!(resolved.as_deref(), Some(common::FIRST_DEVICE_ID));
     assert_eq!(
         params.get(INTERNAL_DEVICE_PIN_KEY),
-        Some("0000000000000000")
+        Some(common::FIRST_DEVICE_ID)
     );
 
     // And the endpoint really sends that device to the upstream.
@@ -303,7 +303,7 @@ async fn a_recorded_session_pins_its_device_across_pages() {
     let query = query_map(&recorded.query);
     assert_eq!(
         query.get("device_id").map(String::as_str),
-        Some("0000000000000000"),
+        Some(common::FIRST_DEVICE_ID),
         "page N+1 must reuse the device that opened the session"
     );
     assert_eq!(

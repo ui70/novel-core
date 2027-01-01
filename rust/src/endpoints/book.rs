@@ -66,11 +66,50 @@ fn random_chars(alphabet: &[u8], n: usize) -> String {
     String::from_utf8(bytes).unwrap_or_default()
 }
 
+// Append caller-controlled IDs after expanding the fixed query template.
+// encode_query restores device placeholders, which IDs must never introduce.
+pub(super) fn comic_url(path: &str, book_id: &str, fields: &[(&str, &str)]) -> String {
+    let mut params = reading724_with(&[("klink_egdi", KLINK_EGDI), ("cdid", "{cdid}")]);
+    params.extend(fields.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())));
+    let base = crate::endpoints::util::build_upstream_url(HOST_FQNOVELC, path, &params);
+    format!("{base}&book_id={}", go_query_escape(book_id))
+}
+
+fn comic_book_request(book_id: &str, directory: bool) -> UpstreamRequestSpec {
+    let mut query = vec![];
+    let path = if directory {
+        query.extend([
+            ("book_type", "1"),
+            ("book_info_md5", ""),
+            ("catalog_data_md5", ""),
+            ("item_data_list_md5", ""),
+            ("need_version", "false"),
+            ("unlock_mode", "0"),
+            ("ug_lock_mode", "0"),
+        ]);
+        DIRECTORY_READING_PATH
+    } else {
+        query.push(("lite", "false"));
+        "/reading/bookapi/comic_tab/comic_detail/v"
+    };
+    UpstreamRequestSpec {
+        mode: UpstreamMode::DeviceSigned,
+        raw_url: Some(comic_url(path, book_id, &query)),
+        headers: reading_list_headers(),
+        ..Default::default()
+    }
+}
+
 fn book_detail_legacy<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
     Box::pin(async move {
         let book_id = params.get_str("book_id");
         if book_id.is_empty() {
             return Err(ApiError::BadRequest("缺少book_id参数".to_string()));
+        }
+        if params.get_str("api_type") == "manga" {
+            return Upstream::new(ctx.up.clone())
+                .json(&comic_book_request(&book_id, false))
+                .await;
         }
         let u = format!(
             "{HOST_FQNOVEL}{BOOK_DETAIL_LEGACY_PATH}?book_id={}{BOOK_DETAIL_LEGACY_QUERY_SUFFIX}",
@@ -133,6 +172,9 @@ async fn directory_bytes(ctx: &Ctx, params: &Params) -> ApiResult<Vec<u8>> {
         ));
     }
     let up = Upstream::new(ctx.up.clone());
+    if params.get_str("api_type") == "manga" {
+        return up.raw(&comic_book_request(&book_id, true)).await;
+    }
     if params.get_str("api_type") == "novel" {
         let device_id = random_chars(b"0123456789", 16);
         let u = format!(

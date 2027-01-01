@@ -45,6 +45,8 @@ pub(super) async fn download_pictures(
     key_bytes: &[u8],
     pic_infos: &[MangaPicInfo],
 ) -> Vec<Option<(usize, String)>> {
+    // Bound additional gateway retries across all pages, even on a CDN outage.
+    let extra = &std::sync::atomic::AtomicUsize::new(12);
     let indexed: Vec<(usize, &MangaPicInfo)> = pic_infos.iter().enumerate().collect();
     bounded_map(
         &indexed,
@@ -53,17 +55,20 @@ pub(super) async fn download_pictures(
             if pic.pic_url.is_empty() {
                 return None;
             }
-            let enc = download_image(ctx, &pic.pic_url).await.ok()?;
-            if enc.len() <= 100 {
+            let enc = download_image(ctx, &pic.pic_url, extra).await?;
+            let dec = decrypt_manga_image(&enc, key_bytes).ok()?;
+            if dec.is_empty() {
                 return None;
             }
-            let dec = decrypt_manga_image(&enc, key_bytes).ok()?;
             let format = detect_image_format(&dec, &pic.pic_url);
             // Note: content-addressed manga files prevent chapter URL basename
             // collisions; see .agents/notes/implemented/bug-fix/2026-09-28-manga-image-collisions.md.
             let name = image_file_name(&dec, &format);
             let fp = std::path::Path::new(&ctx.src_dir).join(&name);
-            write_image_once(&fp, &dec).await.ok()?;
+            tokio::task::spawn_blocking(move || write_image_once(&fp, &dec))
+                .await
+                .ok()?
+                .ok()?;
             Some((i, name))
         },
     )
@@ -118,5 +123,25 @@ mod tests {
         let items = [1usize, 2, 3, 4];
         let out = bounded_map(&items, 2, |&i| async move { (i % 2 == 1).then_some(i) }).await;
         assert_eq!(out, vec![Some(1), None, Some(3), None]);
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    #[test]
+    fn cache_hits_require_exact_bytes_and_regular_files() {
+        let dir = std::env::temp_dir().join(format!("manga-cache-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("page.png");
+        for bad in [b"".as_slice(), b"abc", b"corrupt"] {
+            std::fs::write(&path, bad).unwrap();
+            write_image_once(&path, b"correct").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"correct");
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_image_once(&path, b"correct").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

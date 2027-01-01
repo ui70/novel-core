@@ -2,7 +2,7 @@
 //!
 //! Differences from the Go original (recorded in the migration contract):
 //! registration is never performed while the pool lock is held, and saves are
-//! version-guarded so an in-flight registration cannot overwrite newer state.
+//! serialized from snapshot through publication under the retirement gate.
 
 pub mod crypto;
 pub mod pool_crypto;
@@ -67,29 +67,13 @@ impl CommitGate {
         self.retired.load(Ordering::SeqCst)
     }
 
-    /// Commits `data` as the pool file unless the pool is retired or a newer
-    /// snapshot exists.
-    ///
-    /// `plaintext_without_key` says the payload was written without a pool key
-    /// (the documented fallback). Taking the gate is still the first thing this
-    /// does, and the encrypted-file backup runs under it, so a backup and its
-    /// write are one unit against a racing `retire()`.
-    async fn commit(
+    // Caller owns the retirement gate for the snapshot, write and publication.
+    async fn write_locked(
         &self,
         file: &Path,
-        state: &Mutex<PoolState>,
-        version: u64,
         data: &[u8],
         plaintext_without_key: bool,
     ) -> Result<(), String> {
-        let _guard = self.lock.lock().await;
-        if self.is_retired() {
-            return Ok(());
-        }
-        if state.lock().await.version != version {
-            // A newer snapshot landed while this one was being serialized.
-            return Ok(());
-        }
         // pool_crypto's contract is that an encrypted pool file is never
         // silently overwritten with plaintext - that would destroy the device
         // identities with no way back. The pool is deliberately *left in place*
@@ -98,7 +82,7 @@ impl CommitGate {
         // move-aside is self-limiting: once the path is gone the check stops
         // matching and the documented plaintext fallback proceeds.
         if plaintext_without_key {
-            back_up_encrypted_pool_file(file).await;
+            back_up_encrypted_pool_file(file).await?;
         }
         if let Some(parent) = file.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
@@ -127,12 +111,14 @@ impl CommitGate {
 
 /// Moves an encrypted pool file aside just before a plaintext save would
 /// clobber it; a no-op when the file is missing or already plaintext.
-async fn back_up_encrypted_pool_file(file: &Path) {
-    let Ok(data) = tokio::fs::read(file).await else {
-        return;
-    };
-    if pool_crypto::pool_file_is_encrypted(&data) {
-        DevicePool::backup_corrupt_file(file, "is encrypted but the save has no key").await;
+async fn back_up_encrypted_pool_file(file: &Path) -> Result<(), String> {
+    match tokio::fs::read(file).await {
+        Ok(data) if pool_crypto::pool_file_is_encrypted(&data) => {
+            DevicePool::backup_corrupt_file(file, "encrypted without a key").await
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("pool_storage: read failed ({:?})", e.kind())),
     }
 }
 
@@ -178,6 +164,7 @@ struct PoolFile {
 #[derive(Debug, Default)]
 struct PoolState {
     devices: Vec<Device>,
+    retired_versions: usize,
     version: u64,
     last_update: String,
     /// Usage counters changed since the last snapshot was taken.
@@ -187,11 +174,113 @@ struct PoolState {
     last_save: Option<Instant>,
 }
 
+// Only automatic registration shares this window. Manual maintenance and
+// upstream admission control retain their own semantics. Never persist errors.
+#[derive(Debug, Default)]
+struct RetryWindow {
+    failures: u32,
+    generation: u64,
+    until: Option<Instant>,
+    reason: String,
+}
+
+impl RetryWindow {
+    fn fail(&mut self, now: Instant, generation: u64, reason: String) {
+        if self.generation != generation {
+            self.failures = 0;
+        }
+        let seconds = (1_u64 << self.failures.min(5)).min(30);
+        self.failures = self.failures.saturating_add(1);
+        self.generation = generation;
+        self.until = Some(now + Duration::from_secs(seconds));
+        self.reason = reason;
+    }
+
+    fn remaining(&self, now: Instant) -> u64 {
+        if self.generation != crate::network::policy().generation {
+            return 0;
+        }
+        self.until
+            .and_then(|until| until.checked_duration_since(now))
+            .filter(|d| !d.is_zero())
+            .map_or(0, |d| d.as_secs() + u64::from(d.subsec_nanos() != 0))
+    }
+}
+
+fn retry_window(lock: &std::sync::Mutex<RetryWindow>) -> std::sync::MutexGuard<'_, RetryWindow> {
+    lock.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct RegistrationAttempt<'a> {
+    retry: &'a std::sync::Mutex<RetryWindow>,
+    generation: u64,
+    armed: bool,
+}
+
+impl Drop for RegistrationAttempt<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            retry_window(self.retry).fail(
+                Instant::now(),
+                self.generation,
+                "registration interrupted".into(),
+            );
+        }
+    }
+}
+
+impl Device {
+    fn usable(&self) -> bool {
+        // Old pools may use opaque identifiers. Reject blank and all-zero
+        // registration placeholders without reformatting existing pins.
+        let has_id = |id: &str| id.trim().bytes().any(|b| b != b'0');
+        self.status == "active"
+            && self.secret_key.len() == 32
+            && self.secret_key.bytes().all(|b| b.is_ascii_hexdigit())
+            && has_id(&self.device_id)
+            && has_id(&self.install_id)
+    }
+}
+
+impl PoolState {
+    /// Apply the same insertion to a private snapshot and, only after
+    /// successful persistence, to the live list. Existing entries may have
+    /// accumulated usage or been quarantined during the write.
+    fn insert(devices: &mut Vec<Device>, device: Device) -> Result<(), String> {
+        if let Some(old) = devices.iter_mut().find(|d| d.device_id == device.device_id) {
+            if old.usable() {
+                return Err("duplicate registered device".into());
+            }
+            *old = device;
+        } else if let Some(slot) = devices.iter_mut().find(|d| !d.usable()) {
+            *slot = device;
+        } else if devices.len() < MAX_POOL_SIZE {
+            devices.push(device);
+        } else {
+            return Err("device pool at capacity".into());
+        }
+        Ok(())
+    }
+
+    fn ready(&self) -> usize {
+        self.devices.iter().filter(|d| d.usable()).count()
+    }
+}
+
+// A caller and its detached candidate commit share one maintenance permit.
+// If the caller is cancelled, a waiter still has to observe publication (or
+// failure) before deciding whether another registration is needed.
+type MaintenancePermit = Arc<tokio::sync::OwnedMutexGuard<()>>;
+
 pub struct DevicePool {
     file: PathBuf,
     strict_key: Option<zeroize::Zeroizing<[u8; 32]>>,
-    /// Shared with the commit task, which re-checks the snapshot version.
+    /// Shared with detached commits so a cancelled caller cannot strand a write.
     state: Arc<Mutex<PoolState>>,
+    // Drop cannot await the pool lock. Hold this lock only for synchronous
+    // cooldown bookkeeping, never across an await or while acquiring state.
+    retry: Arc<std::sync::Mutex<RetryWindow>>,
     registrar: Registrar,
     /// Serializes network registration without holding the pool lock.
     register_lock: Mutex<()>,
@@ -227,21 +316,19 @@ impl DevicePool {
         Self::build(file, Some(origin.into())).await
     }
 
-    /// Renames `file` to `<file>.corrupt-<unix-seconds>` and logs `reason`.
-    /// Best effort: a failed rename leaves the file for the next save to
-    /// overwrite.
-    async fn backup_corrupt_file(file: &Path, reason: &str) {
+    /// Do not permit a subsequent save to overwrite an unprotected original.
+    async fn backup_corrupt_file(file: &Path, reason: &str) -> Result<(), String> {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let backup = PathBuf::from(format!("{}.corrupt-{stamp}", file.display()));
-        match tokio::fs::rename(file, &backup).await {
-            Ok(()) => log::warn!("device pool {reason}, backed up to {}", backup.display()),
-            Err(rename_err) => {
-                log::warn!("device pool {reason}, backup failed: {rename_err}")
-            }
-        }
+        let mut backup = file.as_os_str().to_os_string();
+        backup.push(format!(".corrupt-{stamp}-{}", rand::random::<u64>()));
+        tokio::fs::rename(file, PathBuf::from(backup))
+            .await
+            .map_err(|e| format!("pool_storage: backup failed ({:?})", e.kind()))?;
+        log::warn!("device pool {reason}, original backed up");
+        Ok(())
     }
 
     async fn build(
@@ -279,26 +366,23 @@ impl DevicePool {
             None
         };
         let mut devices = Vec::new();
-        if strict {
-            match tokio::fs::read(&file).await {
-                Ok(data) => {
-                    let plain = if pool_crypto::pool_file_is_encrypted(&data) {
-                        pool_crypto::decrypt_pool_file_with_key(
-                            &data,
-                            strict_key.as_ref().unwrap(),
-                        )?
-                    } else {
-                        data
-                    };
-                    devices = serde_json::from_slice::<PoolFile>(&plain)
-                        .map_err(|e| format!("Linux device pool invalid: {e}"))?
-                        .android;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.to_string()),
-            }
-        } else if let Ok(data) = tokio::fs::read(&file).await {
-            if pool_crypto::pool_file_is_encrypted(&data) {
+        let on_disk = match tokio::fs::read(&file).await {
+            Ok(data) => Some(data),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("pool_storage: read failed ({:?})", e.kind())),
+        };
+        if let Some(data) = on_disk {
+            if strict {
+                let plain = if pool_crypto::pool_file_is_encrypted(&data) {
+                    pool_crypto::decrypt_pool_file_with_key(&data, strict_key.as_ref().unwrap())?
+                } else {
+                    data
+                };
+                devices = serde_json::from_slice::<PoolFile>(&plain)
+                    // A serde type error may quote values from the pool.
+                    .map_err(|_| "Linux device pool invalid: malformed JSON".to_owned())?
+                    .android;
+            } else if pool_crypto::pool_file_is_encrypted(&data) {
                 // P1-2: encrypted pool file. Decrypt with the provisioned
                 // key; an undecryptable file (wrong key, tampering) is
                 // backed up per P2-14 and the pool starts empty. With no
@@ -312,21 +396,13 @@ impl DevicePool {
                         Ok(pf) => {
                             devices = pf.android;
                         }
-                        Err(e) => {
-                            Self::backup_corrupt_file(
-                                &file,
-                                &format!("decrypted pool JSON invalid: {e}"),
-                            )
-                            .await;
+                        Err(_) => {
+                            Self::backup_corrupt_file(&file, "decrypted pool JSON invalid").await?;
                         }
                     },
-                    Err(e) => {
+                    Err(_) => {
                         if pool_crypto::pool_key().is_some() {
-                            Self::backup_corrupt_file(
-                                &file,
-                                &format!("pool file undecryptable: {e}"),
-                            )
-                            .await;
+                            Self::backup_corrupt_file(&file, "pool file undecryptable").await?;
                         } else {
                             log::warn!(
                                 "device pool file is encrypted but no pool key provisioned; starting empty"
@@ -342,21 +418,13 @@ impl DevicePool {
                     Ok(pf) => {
                         devices = pf.android;
                     }
-                    Err(e) => {
-                        // P2-14: a corrupt pool file (torn write,
-                        // truncation, garbage) must never be silently
-                        // discarded. Back it up next to the original with
-                        // a timestamp, log the parse failure, and start
-                        // empty; the pool refills by re-registering. If
-                        // the rename itself fails, the corrupt file stays
-                        // and the next save overwrites it.
-                        Self::backup_corrupt_file(&file, &format!("pool file unparseable: {e}"))
-                            .await;
+                    Err(_) => {
+                        Self::backup_corrupt_file(&file, "pool file unparseable").await?;
                     }
                 }
             }
         }
-        devices.truncate(MAX_POOL_SIZE);
+        let mut retired_versions = 0;
         // A changed upstream identity retires the devices that were registered
         // under the previous version: handing them out would make the app
         // report a version they never claimed.
@@ -375,19 +443,26 @@ impl DevicePool {
             devices.retain(|d| {
                 d.registered_version_code.is_empty() || d.registered_version_code == current_version
             });
-            let retired = before - devices.len();
-            if retired > 0 {
+            retired_versions = before - devices.len();
+            if retired_versions > 0 {
                 log::warn!(
-                    "retired {retired} device(s) registered under a different upstream version \
+                    "retired {retired_versions} device(s) registered under a different upstream version \
                      (now {current_version})"
                 );
             }
         }
+        // Prefer a complete record over an older placeholder with the same ID.
+        devices.sort_by_key(|d| !d.usable());
+        let mut ids = std::collections::HashSet::new();
+        devices.retain(|d| ids.len() < MAX_POOL_SIZE && ids.insert(d.device_id.clone()));
+
         Ok(Arc::new(DevicePool {
             file,
             strict_key,
+            retry: Arc::default(),
             state: Arc::new(Mutex::new(PoolState {
                 devices,
+                retired_versions,
                 version: 0,
                 last_update: String::new(),
                 dirty: false,
@@ -417,10 +492,10 @@ impl DevicePool {
             s.devices.sort_by(|a, b| a.last_used.cmp(&b.last_used));
             s.devices
                 .iter()
-                .find(|device| device.device_id != device_id && !device.secret_key.is_empty())
+                .find(|device| device.device_id != device_id && device.usable())
                 .cloned()
         };
-        picked.ok_or_else(|| format!("no alternate device besides {device_id}"))
+        picked.ok_or_else(|| "no alternate device available".to_owned())
     }
 
     /// Least-recently-used device, refilling the pool when needed.
@@ -431,132 +506,56 @@ impl DevicePool {
     /// pacing delay, so a request must not queue behind it while a usable
     /// device exists.
     pub async fn get(self: &Arc<Self>) -> Result<Device, String> {
-        let (empty, below_min) = {
-            let s = self.state.lock().await;
-            (s.devices.is_empty(), s.devices.len() < MIN_POOL_SIZE)
-        };
-        let mut refill_err = None;
-        if empty {
-            // Nothing to hand out: this caller waits for at least one device.
-            refill_err = self.check_and_refill().await.err();
-        } else if below_min {
+        if let Some(device) = self.pick_ready().await {
             self.schedule_refill();
+            return Ok(device);
         }
-
-        // Least-recently-used selection, with the emptiness check and the pick
-        // inside ONE lock scope. These used to be two separate `state` locks,
-        // and the empty-key branch below can drain the pool in between (it
-        // `retain`s the selected device away and then re-registers it over a
-        // multi-second network round trip), so `devices[0]` could index an
-        // empty vec and panic the whole call.
-        let mut dev = {
-            let mut s = self.state.lock().await;
-            s.devices.sort_by(|a, b| a.last_used.cmp(&b.last_used));
-            match s.devices.first().cloned() {
-                Some(dev) => dev,
-                None => {
-                    return Err(match refill_err {
-                        Some(e) => e,
-                        None => "device pool empty".to_string(),
-                    });
-                }
-            }
-        };
-
-        if dev.secret_key.is_empty() {
-            let _maintenance = self.maintenance_lock.lock().await;
-            let current = {
-                self.state
-                    .lock()
-                    .await
-                    .devices
-                    .iter()
-                    .find(|d| d.device_id == dev.device_id)
-                    .cloned()
-            };
-            match current {
-                Some(current) if !current.secret_key.is_empty() => dev = current,
-                Some(current) => {
-                    self.state
-                        .lock()
-                        .await
-                        .devices
-                        .retain(|d| d.device_id != current.device_id);
-                    // `register()`-level success is not the same as a usable
-                    // device: when `registerKey` fails it still returns
-                    // `Ok(Device { secret_key: "" })` (register.rs). Handing
-                    // that out makes every decrypting request fail with
-                    // "bad secret key" and persists the bad device, so mirror
-                    // the `replace_failed` guard and fail instead.
-                    let new_dev = match self.register_one().await {
-                        Ok(device) if !device.secret_key.is_empty() => device,
-                        Ok(_) => {
-                            self.state.lock().await.devices.push(current);
-                            return Err(
-                                "re-register empty-key device: replacement has no secret key"
-                                    .to_string(),
-                            );
-                        }
-                        Err(error) => {
-                            self.state.lock().await.devices.push(current);
-                            return Err(format!("re-register empty-key device: {error}"));
-                        }
-                    };
-                    self.state.lock().await.devices.push(new_dev.clone());
-                    self.save()
-                        .await
-                        .map_err(|error| format!("persist re-registered device: {error}"))?;
-                    dev = new_dev;
-                }
-                None => {
-                    let mut s = self.state.lock().await;
-                    s.devices.sort_by(|a, b| a.last_used.cmp(&b.last_used));
-                    dev = s
-                        .devices
-                        .iter()
-                        .find(|device| !device.secret_key.is_empty())
-                        .cloned()
-                        .ok_or_else(|| "device pool has no usable device".to_string())?;
-                }
-            }
+        // One demand registration per empty pool. Waiters recheck readiness
+        // and the failure window after acquiring the maintenance permit.
+        let maintenance = Arc::new(self.maintenance_lock.clone().lock_owned().await);
+        if let Some(device) = self.pick_ready().await {
+            return Ok(device);
         }
-
-        let flush_usage = {
-            let mut s = self.state.lock().await;
-            let updated =
-                if let Some(d) = s.devices.iter_mut().find(|d| d.device_id == dev.device_id) {
-                    d.last_used = crate::timeutil::now_string();
-                    d.use_count += 1;
-                    dev = d.clone();
-                    true
-                } else {
-                    false
-                };
-            if updated {
-                s.dirty = true;
-            }
-            updated && Self::usage_save_due(&s)
-        };
-        if flush_usage {
-            // Usage counters are rotation hints; failing to persist them must
-            // not fail the request that just got a device.
-            let _ = self.save().await;
-        }
-        Ok(dev)
+        self.add_one(&maintenance).await?;
+        self.pick_ready()
+            .await
+            .ok_or_else(|| "device pool has no usable device".into())
     }
 
-    /// Returns the pooled device with the given id without touching rotation
-    /// order. Recommendation sessions are bound to the device that opened them.
+    async fn pick_ready(&self) -> Option<Device> {
+        let (device, flush) = {
+            let mut state = self.state.lock().await;
+            let index = state
+                .devices
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| d.usable())
+                .min_by_key(|(_, d)| &d.last_used)?
+                .0;
+            // Move the winner behind ties even when timestamps are second-resolution.
+            let mut device = state.devices.remove(index);
+            device.last_used = crate::timeutil::now_string();
+            device.use_count = device.use_count.saturating_add(1);
+            state.devices.push(device.clone());
+            state.dirty = true;
+            (device, Self::usage_save_due(&state))
+        };
+        if flush {
+            let _ = self.save().await;
+        }
+        Some(device)
+    }
+
     pub async fn get_by_id(&self, device_id: &str) -> Result<Device, String> {
         let (found, flush_usage) = {
             let mut s = self.state.lock().await;
             let found = s
                 .devices
                 .iter_mut()
-                .find(|d| d.device_id == device_id)
+                .find(|d| d.device_id == device_id && d.usable())
                 .map(|d| {
                     d.last_used = crate::timeutil::now_string();
-                    d.use_count += 1;
+                    d.use_count = d.use_count.saturating_add(1);
                     d.clone()
                 });
             let flush_usage = if found.is_some() {
@@ -574,70 +573,22 @@ impl DevicePool {
                 }
                 Ok(d)
             }
-            None => Err(format!("device {device_id} not found in pool")),
+            None => Err("device not found in pool".to_owned()),
         }
     }
 
-    /// Registers a fresh device and swaps it in for a failed one.
+    /// A playback rotation after ambiguous empty content must not evict
+    /// a still working identity. A concurrent refill may have provided a spare.
     pub async fn replace_failed(&self, device_id: &str) -> Result<Device, String> {
-        let _maintenance = self.maintenance_lock.lock().await;
-        const MAX_ATTEMPTS: usize = 5;
-        for attempt in 1..=MAX_ATTEMPTS {
-            match self.register_one().await {
-                Ok(nd) if !nd.secret_key.is_empty() => {
-                    let previous = {
-                        let mut s = self.state.lock().await;
-                        match s.devices.iter().position(|d| d.device_id == device_id) {
-                            Some(idx) => {
-                                let previous = s.devices[idx].clone();
-                                s.devices[idx] = nd.clone();
-                                Some(previous)
-                            }
-                            None if s.devices.len() < MAX_POOL_SIZE => {
-                                s.devices.push(nd.clone());
-                                None
-                            }
-                            None => {
-                                return Err(format!(
-                                    "replace device {device_id}: pool is at capacity"
-                                ));
-                            }
-                        }
-                    };
-                    if let Err(error) = self.save().await {
-                        let mut s = self.state.lock().await;
-                        match previous {
-                            Some(old) => {
-                                if let Some(current) = s
-                                    .devices
-                                    .iter_mut()
-                                    .find(|device| device.device_id == nd.device_id)
-                                {
-                                    *current = old;
-                                }
-                            }
-                            None => s.devices.retain(|device| device.device_id != nd.device_id),
-                        }
-                        return Err(format!(
-                            "replace device {device_id}: failed to persist replacement: {error}"
-                        ));
-                    }
-                    return Ok(nd);
-                }
-                Err(RegistrationError::CircuitOpen(reason)) => return Err(reason.to_owned()),
-                _ => {
-                    let backoff = attempt.min(5);
-                    tokio::time::sleep(std::time::Duration::from_secs(backoff as u64)).await;
-                }
-            }
+        let maintenance = Arc::new(self.maintenance_lock.clone().lock_owned().await);
+        if let Ok(ready) = self.get_excluding(device_id).await {
+            return Ok(ready);
         }
-        Err(format!("replace device {device_id}: exhausted retries"))
+        self.add_one(&maintenance).await?;
+        self.get_excluding(device_id).await
     }
 
-    /// Removes a device that upstream silently rejected and tops the pool up in
-    /// the background. Unlike `replace_failed`, this does not wait for a new
-    /// registration, so a request that already has another usable stream can
-    /// finish without paying another device-registration round trip.
+    /// Only an explicit upstream rejection should invalidate a pin.
     pub async fn quarantine(self: &Arc<Self>, device_id: &str) -> bool {
         let removed = {
             let mut state = self.state.lock().await;
@@ -660,7 +611,9 @@ impl DevicePool {
         if let Err(error) = self.save().await {
             log::warn!("quarantine device: failed to persist pool: {error}");
         }
-        self.schedule_refill();
+        if self.ready_count().await > 0 {
+            self.schedule_refill();
+        }
         true
     }
 
@@ -681,12 +634,22 @@ impl DevicePool {
 
     /// Reports pool counts for the device_pool admin view and /health.
     pub async fn status(&self) -> serde_json::Value {
-        let count = self.state.lock().await.devices.len();
+        let s = self.state.lock().await;
+        let count = s.devices.len();
+        let ready = s.ready();
         serde_json::json!({
             "android_count": count,
+            "ready": ready,
+            "pending_repair": count - ready,
+            "retired_versions": s.retired_versions,
+            "retry_after_seconds": retry_window(&self.retry).remaining(Instant::now()),
             "min_pool_size": MIN_POOL_SIZE,
             "max_pool_size": MAX_POOL_SIZE,
         })
+    }
+
+    pub async fn ready_count(&self) -> usize {
+        self.state.lock().await.ready()
     }
 
     pub async fn count(&self) -> usize {
@@ -695,13 +658,13 @@ impl DevicePool {
 
     /// Manually adds `count` devices to the pool.
     pub async fn refill(&self, count: usize) -> Result<(), String> {
-        let _maintenance = self.maintenance_lock.lock().await;
+        let maintenance = Arc::new(self.maintenance_lock.clone().lock_owned().await);
         let room = {
             let s = self.state.lock().await;
-            MAX_POOL_SIZE.saturating_sub(s.devices.len()).min(count)
+            MAX_POOL_SIZE.saturating_sub(s.ready()).min(count)
         };
-        let last_err = self.register_batch(room).await;
-        if !self.state.lock().await.devices.is_empty() {
+        let last_err = self.register_batch(room, &maintenance).await;
+        if room == 0 && !self.state.lock().await.devices.is_empty() {
             self.save().await?;
         }
         match last_err {
@@ -712,18 +675,18 @@ impl DevicePool {
 
     // Both manual and automatic refills must stop on a local refusal, while
     // preserving any devices already added for the caller to persist.
-    async fn register_batch(&self, count: usize) -> Option<String> {
+    async fn register_batch(
+        &self,
+        count: usize,
+        maintenance: &MaintenancePermit,
+    ) -> Option<String> {
         let mut last_err = None;
         for _ in 0..count {
             match self.register_one().await {
-                // Registration can "succeed" with an empty `secret_key` when
-                // `registerKey` fails (register.rs). Such a device still takes
-                // a pool slot under MAX_POOL_SIZE and counts as healthy in
-                // `status()`, while every decrypting request against it fails,
-                // so it is reported as an error instead of admitted.
-                Ok(dev) if !dev.secret_key.is_empty() => {
-                    let mut s = self.state.lock().await;
-                    s.devices.push(dev);
+                Ok(dev) if dev.usable() => {
+                    if let Err(e) = self.persist(Some((dev, maintenance.clone()))).await {
+                        return Some(e);
+                    }
                 }
                 Ok(_) => last_err = Some("registered device has no secret key".to_string()),
                 Err(RegistrationError::CircuitOpen(reason)) => return Some(reason.to_owned()),
@@ -733,65 +696,82 @@ impl DevicePool {
         last_err
     }
 
-    /// Number of registrations needed to bring the pool back to
-    /// `MIN_POOL_SIZE`.
     async fn missing_devices(&self) -> usize {
-        let s = self.state.lock().await;
-        MIN_POOL_SIZE
-            .saturating_sub(s.devices.len())
-            .min(MAX_POOL_SIZE.saturating_sub(s.devices.len()))
+        MIN_POOL_SIZE.saturating_sub(self.ready_count().await)
     }
 
-    async fn check_and_refill(&self) -> Result<(), String> {
-        // The need check happens before `maintenance_lock` is taken: a healthy
-        // pool must not queue behind a slow registration. The count is checked
-        // again under the lock because another maintenance path may have
-        // topped the pool up in the meantime.
-        if self.missing_devices().await == 0 {
-            return Ok(());
-        }
-        let _maintenance = self.maintenance_lock.lock().await;
-        self.refill_to_min().await
-    }
-
-    /// Queues a top-up while the caller keeps using the device it has.
-    ///
-    /// Taking `maintenance_lock` with `try_lock_owned` before spawning means
-    /// at most one top-up is outstanding, and the lock is released even if the
-    /// task unwinds.
+    // Top up by at most one on demand. Never hold the maintenance permit
+    // across a batch, and do not start a second registration on cold success.
     fn schedule_refill(self: &Arc<Self>) {
+        let Ok(state) = self.state.try_lock() else {
+            return;
+        };
+        if state.ready() >= MIN_POOL_SIZE || retry_window(&self.retry).remaining(Instant::now()) > 0
+        {
+            return;
+        }
+        drop(state);
         let Ok(maintenance) = Arc::clone(&self.maintenance_lock).try_lock_owned() else {
             return;
         };
         let pool = Arc::clone(self);
-        tokio::spawn(async move {
-            let _maintenance = maintenance;
-            if let Err(error) = pool.refill_to_min().await {
-                log::warn!("device pool background refill failed: {error}");
-            }
-        });
+        tokio::spawn(crate::upstream::http::observer::background_with_gate(
+            async move {
+                let maintenance = Arc::new(maintenance);
+                if pool.missing_devices().await > 0 && pool.add_one(&maintenance).await.is_err() {
+                    log::warn!("device pool background refill deferred");
+                }
+            },
+        ));
     }
 
-    /// Registers devices until the pool reaches `MIN_POOL_SIZE`. Callers must
-    /// hold `maintenance_lock`.
-    async fn refill_to_min(&self) -> Result<(), String> {
-        let need = self.missing_devices().await;
-        if need == 0 {
-            return Ok(());
+    // Caller owns maintenance_lock. Keep the old record in place until a
+    // replacement exists, including when the request future is cancelled.
+    async fn add_one(&self, maintenance: &MaintenancePermit) -> Result<(), String> {
+        if self.is_retired() {
+            return Err("device pool retired".into());
         }
-        let last_err = self.register_batch(need).await;
-        let has_any = {
-            let s = self.state.lock().await;
-            !s.devices.is_empty()
+        {
+            let retry = retry_window(&self.retry);
+            let wait = retry.remaining(Instant::now());
+            if wait > 0 {
+                return Err(format!("{} [retry_after={wait}]", retry.reason));
+            }
+        }
+        let generation = crate::network::policy().generation;
+        // A deadline may drop the registering future before it returns an
+        // error. Arm a short cooldown in Drop while still owning maintenance.
+        let mut attempt = RegistrationAttempt {
+            retry: &self.retry,
+            generation,
+            armed: true,
         };
-        if has_any {
-            self.save().await?;
-            return Ok(());
+        let registered = self.register_one().await;
+        attempt.armed = false;
+        let result = match registered {
+            Ok(d) if d.usable() => {
+                self.persist(Some((d, maintenance.clone())))
+                    .await
+                    .map_err(|e| {
+                        if e.contains("pool key changed") {
+                            "Linux device pool key changed".to_owned()
+                        } else if e.contains("encrypted pool file") {
+                            "encrypted pool file validation failed".to_owned()
+                        } else if e == "duplicate registered device" {
+                            e
+                        } else {
+                            "pool_storage: save failed".to_owned()
+                        }
+                    })
+            }
+            Ok(_) => Err("registered device has no secret key".to_owned()),
+            Err(RegistrationError::CircuitOpen(reason)) => return Err(reason.to_owned()),
+            Err(RegistrationError::Failed(e)) => Err(e),
+        };
+        if let Err(reason) = &result {
+            retry_window(&self.retry).fail(Instant::now(), generation, reason.clone());
         }
-        match last_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        result
     }
 
     async fn register_one(&self) -> Result<Device, RegistrationError> {
@@ -806,81 +786,85 @@ impl DevicePool {
                 .is_none_or(|at| at.elapsed() >= USAGE_SAVE_INTERVAL)
     }
 
-    /// Atomic write (temp file + rename), guarded by a version snapshot so an
-    /// in-flight registration cannot clobber newer state.
-    ///
-    /// Only in-memory work happens in the calling future: the snapshot is taken
-    /// here and the file commit is handed to a dedicated task. Dropping this
-    /// future - a cancelled request, an aborted dispatch - therefore detaches
-    /// the commit instead of releasing a lock while `tokio::fs` still has a
-    /// blocking write and rename queued. `retire()` synchronizes with that task
-    /// through the same gate lock.
     async fn save(&self) -> Result<(), String> {
-        if self.is_retired() {
-            return Ok(());
-        }
-        if let Some(key) = &self.strict_key {
-            if pool_crypto::pool_key().as_ref() != Some(&**key) {
-                return Err("Linux device pool key changed; refusing save".into());
-            }
-            // Preserve an externally replaced/wrong-key file rather than overwrite it.
-            match tokio::fs::read(&self.file).await {
-                Ok(data) if pool_crypto::pool_file_is_encrypted(&data) => {
-                    pool_crypto::decrypt_pool_file_with_key(&data, key)?;
-                }
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
-                _ => {}
-            }
-        }
-        // Clone the state under the lock, but serialize and encrypt outside it:
-        // every device pick takes this lock, and a full-pool JSON dump plus
-        // AES/HMAC is far more expensive than the pick itself.
-        let (version, snapshot) = {
-            let mut s = self.state.lock().await;
-            let now = crate::timeutil::now_string();
-            s.last_update = now.clone();
-            s.version += 1;
-            s.dirty = false;
-            s.last_save = Some(Instant::now());
-            (
-                s.version,
-                PoolFile {
-                    android: s.devices.clone(),
-                    last_update: now,
-                },
-            )
-        };
-        let json = serde_json::to_vec_pretty(&snapshot).map_err(|e| e.to_string())?;
-        // P1-2: encrypt the pool file when a key is provisioned; this
-        // is also what migrates a legacy plaintext file to encrypted
-        // on the first save after provisioning. With no key, keep
-        // the old plaintext behavior and warn once per process.
-        let (data, plaintext_without_key) = if let Some(key) = &self.strict_key {
-            (pool_crypto::encrypt_pool_file_with_key(&json, key)?, false)
-        } else if pool_crypto::pool_key().is_some() {
-            (pool_crypto::encrypt_pool_file(&json)?, false)
-        } else {
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| {
-                log::warn!("saving device pool unencrypted: no pool key provisioned");
-            });
-            (json, true)
-        };
+        self.persist(None).await
+    }
 
+    // One independent task owns the gate from snapshot through rename and
+    // publication. Cancelling a caller cannot expose uncommitted records or
+    // release the gate while a blocking rename is still queued.
+    async fn persist(&self, candidate: Option<(Device, MaintenancePermit)>) -> Result<(), String> {
         let gate = Arc::clone(&self.commit);
         let state = Arc::clone(&self.state);
+        let retry = Arc::clone(&self.retry);
         let file = self.file.clone();
-        let handle = tokio::spawn(async move {
-            gate.commit(&file, &state, version, &data, plaintext_without_key)
-                .await
-        });
-        match handle.await {
-            Ok(result) => result,
-            // The commit task is never aborted, but a panic or a cancelled
-            // handle must not be reported as a successful save.
-            Err(join) if join.is_cancelled() => Ok(()),
-            Err(join) => Err(join.to_string()),
-        }
+        let strict_key = self.strict_key.clone();
+        tokio::spawn(async move {
+            let _gate = gate.lock.lock().await;
+            if gate.is_retired() {
+                return if candidate.is_some() {
+                    Err("device pool retired".into())
+                } else {
+                    Ok(())
+                };
+            }
+            if let Some(key) = &strict_key {
+                if pool_crypto::pool_key().as_ref() != Some(&**key) {
+                    return Err("Linux device pool key changed; refusing save".into());
+                }
+                match tokio::fs::read(&file).await {
+                    Ok(data) if pool_crypto::pool_file_is_encrypted(&data) => {
+                        pool_crypto::decrypt_pool_file_with_key(&data, key)?;
+                    }
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+                    _ => {}
+                }
+            }
+            // Clone the state under the lock, but serialize and encrypt outside it:
+            // every device pick takes this lock, and a full-pool JSON dump plus
+            // AES/HMAC is far more expensive than the pick itself.
+            let mut snapshot = {
+                let s = state.lock().await;
+                PoolFile {
+                    android: s.devices.clone(),
+                    last_update: crate::timeutil::now_string(),
+                }
+            };
+            if let Some((d, _)) = &candidate {
+                PoolState::insert(&mut snapshot.android, d.clone())?;
+            }
+            let json = serde_json::to_vec_pretty(&snapshot).map_err(|e| e.to_string())?;
+            // P1-2: encrypt the pool file when a key is provisioned; this
+            // is also what migrates a legacy plaintext file to encrypted
+            // on the first save after provisioning. With no key, keep
+            // the old plaintext behavior and warn once per process.
+            let (data, plaintext_without_key) = if let Some(key) = &strict_key {
+                (pool_crypto::encrypt_pool_file_with_key(&json, key)?, false)
+            } else if pool_crypto::pool_key().is_some() {
+                (pool_crypto::encrypt_pool_file(&json)?, false)
+            } else {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    log::warn!("saving device pool unencrypted: no pool key provisioned");
+                });
+                (json, true)
+            };
+
+            gate.write_locked(&file, &data, plaintext_without_key)
+                .await?;
+            let mut s = state.lock().await;
+            if let Some((device, _permit)) = candidate {
+                PoolState::insert(&mut s.devices, device)?;
+                *retry_window(&retry) = RetryWindow::default();
+            }
+            s.dirty = s.devices != snapshot.android;
+            s.last_update = snapshot.last_update;
+            s.version += 1;
+            s.last_save = Some(Instant::now());
+            Ok(())
+        })
+        .await
+        .map_err(|join| join.to_string())?
     }
 }
 

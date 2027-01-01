@@ -75,7 +75,13 @@ pub fn set_device_pool_key(key: Vec<u8>) -> Result<(), String> {
 }
 
 pub fn version() -> String {
-    format!("fqapi_core {}", env!("CARGO_PKG_VERSION"))
+    let base = concat!("fqapi_core ", env!("CARGO_PKG_VERSION"));
+    match option_env!("GITHUB_SHA") {
+        Some(sha) if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            format!("{base} · {}", &sha[..12])
+        }
+        _ => base.to_owned(),
+    }
 }
 
 /// Resolves the runtime root (contains src/, web/, filters/).
@@ -116,7 +122,10 @@ pub async fn init(
     #[cfg(target_os = "android")]
     {
         crate::core_log::install(&resolve_runtime_dir(&config_path, &runtime_dir));
-        log::info!("core init: port={port} lan_share={lan_share} config={config_path}");
+        log::info!(
+            "core init: version={} port={port} lan_share={lan_share}",
+            version()
+        );
     }
     let mock = if mock_upstream_origin.trim().is_empty() {
         None
@@ -366,7 +375,18 @@ pub async fn request(
         None
     };
     let outcome = race_dispatch(&token, deadline, async {
-        let response = crate::dispatch::dispatch(&server, &req).await;
+        // Detailed diagnostics are for the in-process client only. A query
+        // parameter must not expose them to HTTP, LAN or remote VPS callers.
+        let response =
+            if req.method == "GET" && req.path == "/health" && req.query == "device_pool=1" {
+                let pool = server.ctx.pool.status().await;
+                Response::json(
+                    200,
+                    &serde_json::json!({"status":"ok","devices":pool["ready"],"device_pool":pool}),
+                )
+            } else {
+                crate::dispatch::dispatch(&server, &req).await
+            };
         let status = response.status;
         let content_type = response.content_type.clone();
         let body = response.into_bytes().await?;
